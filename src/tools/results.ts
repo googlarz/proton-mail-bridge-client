@@ -65,10 +65,13 @@ export function createTextResult(
   sources: CitationSource[] = [],
 ): ToolResult {
   const payload = withSources(value, sources);
+  // PROTONMAIL_RESOURCE_LINKS=false leaves the links out: some clients (OpenMausBot's API-model bots) count any
+  // non-text item as a failed call. The text already names every thread and message a link would point to.
+  const links = process.env.PROTONMAIL_RESOURCE_LINKS?.trim().toLowerCase() === "false" ? [] : sources;
   return {
     content: [
       { type: "text", text: typeof payload === "string" ? payload : stringifyForJson(payload) },
-      ...sources.map(citationToResourceLink),
+      ...links.map(citationToResourceLink),
     ],
     structuredContent: normalizeStructuredContent(payload),
     ...(isError ? { isError: true } : {}),
