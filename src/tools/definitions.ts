@@ -2341,8 +2341,38 @@ export const TOOLSET_TOOL_NAMES: Record<Exclude<Toolset, "full">, ReadonlySet<st
   reader: READER_TOOL_NAMES,
 };
 
-/** Whether the profile in effect lists (and so allows calling) this tool. */
+let warnedTools: string | undefined;
+
+/**
+ * PROTONMAIL_TOOLS: a comma-separated list of tool names and profile names (core, reader, full), e.g.
+ * "core,bulk_move,bulk_update_flags". When set it replaces PROTONMAIL_TOOLSET / PROTONMAIL_TOOL_TIER: exactly these tools
+ * are listed and callable. Unknown names are left out with a warning on stderr (once per value); a list of only unknown
+ * names lists nothing (fail-closed). Unset or empty: undefined, and the profile applies. Like a profile it only hides tools.
+ */
+export function resolveToolAllowlist(): ReadonlySet<string> | undefined {
+  const raw = process.env.PROTONMAIL_TOOLS?.trim();
+  // An unfilled "${user_config...}" from a host that did not substitute it is "not set".
+  if (!raw || raw.startsWith("${")) return undefined;
+  const known = new Set<string>(TOOLS.map((tool) => tool.name));
+  const names = new Set<string>();
+  const unknown: string[] = [];
+  for (const item of raw.split(",").map((part) => part.trim().toLowerCase()).filter(Boolean)) {
+    const profile = item === "full" ? known : item === "core" || item === "reader" ? TOOLSET_TOOL_NAMES[item] : undefined;
+    if (profile) for (const tool of profile) names.add(tool);
+    else if (known.has(item)) names.add(item);
+    else unknown.push(item);
+  }
+  if (unknown.length && warnedTools !== raw) {
+    warnedTools = raw;
+    logger.warn(`PROTONMAIL_TOOLS names no such tool or profile: ${unknown.join(", ")} (left out).`, "MCPServer");
+  }
+  return names;
+}
+
+/** Whether PROTONMAIL_TOOLS, or else the profile in effect, lists (and so allows calling) this tool. */
 export function isToolListed(name: string): boolean {
+  const allowlist = resolveToolAllowlist();
+  if (allowlist) return allowlist.has(name);
   const toolset = resolveToolset();
   return toolset === "full" || TOOLSET_TOOL_NAMES[toolset].has(name);
 }

@@ -65,9 +65,17 @@ export function tagAccountIds<T>(slug: string | undefined, value: T): T {
 // from the end and reported via truncatedForSize/nextOffset so the caller can page on.
 export const THREAD_LIST_RESPONSE_BUDGET_CHARS = 60_000;
 
+// PROTONMAIL_THREAD_LIST_MAX_CHARS lowers (or raises) that cap for a client with a smaller tool-output limit (OpenCode cuts
+// at 51,200 bytes) or a model with a small context. Not a whole number: the default. Kept within 5,000-1,000,000.
+export function threadListBudgetChars(): number {
+  const raw = process.env.PROTONMAIL_THREAD_LIST_MAX_CHARS?.trim();
+  const value = raw && /^\d+$/.test(raw) ? Number(raw) : THREAD_LIST_RESPONSE_BUDGET_CHARS;
+  return Math.min(1_000_000, Math.max(5_000, value));
+}
+
 export function trimThreadsToBudget<T>(
   threads: T[],
-  budgetChars = THREAD_LIST_RESPONSE_BUDGET_CHARS,
+  budgetChars = threadListBudgetChars(),
 ): { threads: T[]; trimmed: number } {
   let used = 0;
   const kept: T[] = [];

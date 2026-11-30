@@ -977,8 +977,10 @@ export function labelMatchesFolder(folder: string, label: string): boolean {
   return path === needle || path === `labels/${needle}` || path === `folders/${needle}`;
 }
 
+// Compact, not indented: a model reads it as well either way, indentation costs about a third more tokens, and clients that
+// cut tool output by lines (OpenCode: 2,000) would cut an indented list long before its size limit.
 export function stringifyForJson(value: unknown): string {
-  return JSON.stringify(normalizeJsonValue(value), null, 2);
+  return JSON.stringify(normalizeJsonValue(value));
 }
 
 export function normalizeJsonValue(value: unknown): unknown {

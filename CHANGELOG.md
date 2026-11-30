@@ -4,6 +4,16 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- **`PROTONMAIL_TOOLS`: list exactly the tools you want.** A comma-separated list of tool names and profile names, e.g. `core,bulk_move,bulk_update_flags`. It wins over `PROTONMAIL_TOOLSET` and `PROTONMAIL_TOOL_TIER`. Unknown names are left out with a warning on stderr. Like a profile, it only hides tools: `PROTONMAIL_MODE`, approval and the risk gate still apply. Useful for local models, where all 129 tools cost about 40k tokens but `core` has no bulk tools, so a cleanup becomes one call per message.
+- **`PROTONMAIL_THREAD_LIST_MAX_CHARS`** sets the size cap on thread lists (default 60,000, as before), so they fit a client's tool-output limit (OpenCode cuts at 51,200 bytes).
+
+### Changed
+
+- **Tool results are compact JSON.** The text of a result was indented; it is now one line, about a third smaller, and no longer runs into clients that cut output by line count (OpenCode: 2,000 lines). `structuredContent` and the CLI's printed output are unchanged.
+- The README said `core` has 25 tools in two places; it has 22.
+
 ## [2.21.1] — 2026-11-30
 
 ### Changed

@@ -692,7 +692,7 @@ A mode is a floor: the individual flags below can make things stricter (`PROTONM
 All flags work in both the MCP server and CLI:
 
 ```bash
-PROTONMAIL_TOOL_TIER=core            # expose 25 core tools instead of all 129 — saves context window
+PROTONMAIL_TOOL_TIER=core            # expose 22 core tools instead of all 129 — saves context window
 PROTONMAIL_READ_ONLY=true            # disable all write operations
 PROTONMAIL_ALLOW_SEND=false          # disable SMTP sends only (other writes still work)
 PROTONMAIL_CONFIRM_DESTRUCTIVE=true  # require confirmed:true on send, reply, forward, delete
@@ -736,8 +736,10 @@ PROTONMAIL_PASSWORD_COMMAND='pass proton/password'
 PROTONMAIL_DATA_DIR="$HOME/.proton-mail-bridge-client"
 
 # Tools
-PROTONMAIL_TOOL_TIER='full'          # 'core' exposes 25 essential tools, incl. draft review/edit and list_accounts (saves context window); 'full' exposes all 129
+PROTONMAIL_TOOL_TIER='full'          # 'core' exposes 22 essential tools, incl. draft review/edit and list_accounts (saves context window); 'full' exposes all 129
 PROTONMAIL_TOOLSET='full'            # 'full' (all tools), 'core' (the same 22 as TOOL_TIER=core) or 'reader' (read-only tools only, nothing that writes or sends); hides tools and refuses calls to them, never widens PROTONMAIL_MODE; wins over TOOL_TIER; invalid -> full
+PROTONMAIL_TOOLS=''                   # comma-separated tool and profile names, e.g. 'core,bulk_move,bulk_update_flags': exactly these tools are listed; wins over TOOLSET and TOOL_TIER; unknown names are left out with a warning; like a profile it never widens PROTONMAIL_MODE
+PROTONMAIL_THREAD_LIST_MAX_CHARS='60000' # largest thread list (get_threads, get_actionable_threads, get_inbox_digest, get_follow_up_candidates) before rows are dropped and nextOffset is given; 5000-1000000; set it under your client's tool-output limit (OpenCode: 51,200 bytes, so about 45000)
 
 # Safety
 PROTONMAIL_READ_ONLY='false'
