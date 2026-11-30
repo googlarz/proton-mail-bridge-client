@@ -75,17 +75,17 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.31.0",
     "better-sqlite3": "^13.2.0",
-    "imapflow": "2.12.1",
+    "imapflow": "2.12.2",
     "mailparser": "^3.15.0",
     "nodemailer": "^10.0.15",
     "sanitize-html": "^2.18.2",
     "turndown": "^7.2.5",
-    "unpdf": "2.2.1"
+    "unpdf": "2.2.2"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.8",
+    "@biomejs/biome": "2.6.9",
     "@types/better-sqlite3": "^9.6.0",
-    "@types/node": "^24.19.1",
+    "@types/node": "^24.19.4",
     "@types/sanitize-html": "^2.16.1",
     "@types/turndown": "^5.0.6",
     "typescript": "^7.0.2"
