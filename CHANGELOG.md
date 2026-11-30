@@ -4,6 +4,12 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [2.21.1] — 2026-11-30
+
+### Changed
+
+- **Dependency updates, no change to what the tools do.** mailparser 3.14.5 → 3.15.0 (adds an opt-in `defaultTextCharset` option and dependency updates), nodemailer 10.6.0 → 10.6.1, imapflow 2.12.1 → 2.12.2, unpdf 2.2.1 → 2.2.2, @types/node 24.19.2 → 24.19.4 and @biomejs/biome 2.6.8 → 2.6.9 (development only). Checked by the test suite and the packed-install smoke test, not against a real Bridge.
+
 ## [2.21.0] — 2026-11-25
 
 ### Changed
