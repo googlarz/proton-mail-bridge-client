@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [2.21.3] — 2026-11-30
+
 ### Security
 
 - Moving mail to Trash with `move_email`, `bulk_move`, `move_thread`, `restore_email` or a `move` batch or thread action is held for confirmation (and approval) after a high-risk message was read, as `trash_email` is.
