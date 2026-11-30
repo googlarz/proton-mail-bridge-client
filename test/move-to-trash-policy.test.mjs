@@ -78,11 +78,11 @@ for (const [tool, args] of [
 
 test("moving to an ordinary folder, including one that is only named Trash, still works with move allowed", async () => {
   await withServer(["move"], async (client, moved) => {
-    for (const target of ["Archive", "Folders/Trash", "Folders/Receipts"]) {
+    for (const target of ["Folders/Trash", "Folders/Receipts"]) {
       const result = await run(client, "move_email", { emailId: "INBOX::1", targetFolder: target });
       assert.equal(result.error, false, `${target}: ${result.text}`);
     }
-    assert.deepEqual(moved, ["Archive", "Folders/Trash", "Folders/Receipts"]);
+    assert.deepEqual(moved, ["Folders/Trash", "Folders/Receipts"]);
   });
 });
 
@@ -140,7 +140,7 @@ test("an unreadable folder list refuses a move when trash is not allowed, and al
     assert.equal(await imapService.isTrashFolder("Folders/Receipts"), undefined);
     assert.equal(await imapService.isTrashFolder("Trash"), true, "the standard name needs no folder list");
   });
-  await withServer(["move", "trash"], async (client, moved, imapService) => {
+  await withServer(["move", "trash", "archive"], async (client, moved, imapService) => {
     imapService.getFolderStructure = async () => { throw new Error("no bridge"); };
     const result = await run(client, "move_email", { emailId: "INBOX::1", targetFolder: "Folders/Receipts" });
     assert.equal(result.error, false, result.text);

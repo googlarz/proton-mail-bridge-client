@@ -135,19 +135,11 @@ test("a profile does not widen the mode: core still obeys read-only", async () =
   });
 });
 
-test("an invalid value falls back to full with a warning on stderr", async () => {
-  const writes = [];
-  const original = process.stderr.write.bind(process.stderr);
-  process.stderr.write = (chunk, ...rest) => { writes.push(String(chunk)); return typeof rest.at(-1) === "function" ? rest.at(-1)() : true; };
-  try {
-    await withEnv({ PROTONMAIL_TOOLSET: "tiny-profile" }, async () => {
-      assert.equal(resolveToolset(), "full");
-      assert.equal(listedTools().length, TOOLS.length);
-    });
-  } finally {
-    process.stderr.write = original;
-  }
-  assert.ok(writes.some((line) => /PROTONMAIL_TOOLSET must be one of: full, core, reader/.test(line)), "no warning on stderr");
+test("an invalid value is refused instead of falling back to full", async () => {
+  await withEnv({ PROTONMAIL_TOOLSET: "tiny-profile" }, async () => {
+    assert.throws(() => resolveToolset(), /PROTONMAIL_TOOLSET must be one of: full, core, reader/);
+    assert.throws(() => listedTools(), /PROTONMAIL_TOOLSET/);
+  });
 });
 
 test("an unfilled host placeholder counts as not set", async () => {

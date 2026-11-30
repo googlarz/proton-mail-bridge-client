@@ -1,5 +1,6 @@
 import { PACKAGE_VERSION } from "../package-info.js";
 import { paginateRecentRecords } from "./merge.js";
+import { parseBooleanEnv } from "../config-env.js";
 import { logger } from "../utils/logger.js";
 import { optionalString } from "./args.js";
 import { describeImapError, isLikelyAuthenticationError, isLikelyCertificateError, isLikelyTlsMismatchError, isLikelyConnectionError } from "../services/simple-imap-service.js";
@@ -19,7 +20,7 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
   const { config, accountManager, primaryBundle, smtpService, imapService, analyticsService, auditService, localIndexService, draftStore, backgroundSyncService, resolveAccountArg } = ctx;
   switch (name) {
     case "get_connection_status": {
-      const includeRawConnectionErrors = process.env.PROTONMAIL_DEBUG === "true";
+      const includeRawConnectionErrors = parseBooleanEnv("PROTONMAIL_DEBUG", false);
       const [smtpStatus, imapStatus] = await Promise.allSettled([
         smtpService.verifyConnection(),
         imapService.ping(),
@@ -188,7 +189,7 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
     }
 
     case "run_doctor": {
-      const includeRawConnectionErrors = process.env.PROTONMAIL_DEBUG === "true";
+      const includeRawConnectionErrors = parseBooleanEnv("PROTONMAIL_DEBUG", false);
       const includeSmtp = normalizeBoolean(args.includeSmtp, true);
       const includeImap = normalizeBoolean(args.includeImap, true);
       const includeIdleProbe = normalizeBoolean(args.includeIdleProbe, false);

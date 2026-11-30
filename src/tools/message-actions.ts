@@ -4,7 +4,7 @@ import { type BatchActionResult, type BatchActionEntry, type BulkMatchCriteria, 
 import { bulkFolderOfIds, ensureBulkBatchSize, ensureBulkExpectedCount, getBulkExpectedCount, getBulkMaxBatchSize, groupEmailIdsByAccount, BulkExcludedEmailId, getBulkNotFoundEmailIds, withBulkNotFound, prefixBulkResult, prefixNotFound, mergeBulkResults } from "./bulk.js";
 import { buildEmailResourceUri, emailSource, threadSource } from "./resources.js";
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
-import { ensureMoveTargetAllowed, isMissingTargetFolderError, applyBatchEmailAction, emailSourceFromActionResult } from "./actions.js";
+import { ensureMoveTargetAllowed, ensureRestoreSourceAllowed, isMissingTargetFolderError, applyBatchEmailAction, emailSourceFromActionResult } from "./actions.js";
 import { withAudit } from "./audit.js";
 import { createTextResult } from "./results.js";
 import { runWithUndo, undoResponse, type BulkJournalParams } from "./undo.js";
@@ -152,6 +152,7 @@ export async function handleMessageActionTool(name: string, args: Record<string,
       ensureEmailActionAllowed(config.runtime, "restore");
       const rawEmailId = requireString(args, "emailId");
       const { bundle, rest: emailId } = resolveAccountForEmailId(rawEmailId);
+      await ensureRestoreSourceAllowed(config.runtime, bundle.imapService, [emailId]);
       await ensureMoveTargetAllowed(config.runtime, bundle.imapService, optionalString(args, "targetFolder"));
       const uidValidity = parseEmailId(emailId).uidValidity;
       const result = await withAudit(auditService, name, args, async () =>
@@ -221,6 +222,9 @@ export async function handleMessageActionTool(name: string, args: Record<string,
         await ensureMoveTargetAllowed(config.runtime, accountManager.all().map((entry) => entry.imapService), targetFolder);
       }
       const groups = groupEmailIdsByAccount(accountManager, emailIds);
+      if (action === "restore") {
+        for (const group of groups.values()) await ensureRestoreSourceAllowed(config.runtime, group.bundle.imapService, group.restIds);
+      }
 
       const groupResults: Array<{ slug: string | undefined; result: BatchActionResult }> = [];
       for (const [slug, group] of groups) {
@@ -764,6 +768,7 @@ export async function handleMessageActionTool(name: string, args: Record<string,
       // it, a thread with an arbitrarily large message count would be
       // processed in full with no size limit at all.
       ensureBulkBatchSize(emailIds.length, getBulkMaxBatchSize(args));
+      if (action === "restore") await ensureRestoreSourceAllowed(config.runtime, bundle.imapService, emailIds);
       if (action === "delete") {
         ensureDestructiveConfirmed(config.runtime, (normalizeBoolean(args.confirmed, false) || normalizeBoolean(args.dryRun, false)), `Permanently delete ${emailIds.length} email(s) in thread (cannot be recovered)`);
       }

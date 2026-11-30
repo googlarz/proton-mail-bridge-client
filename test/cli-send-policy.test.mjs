@@ -26,7 +26,7 @@ test("CLI reply/forward delegate to the MCP handlers instead of calling SMTP dir
 // delete_label. Structural check, same style as the reply/forward test
 // above: no server is spun up here, this pins that the right gate is wired
 // into the right command.
-test("CLI move/delete go through the MCP handlers (policy enforced there); delete-folder keeps its own gate", async () => {
+test("CLI move/delete/delete-folder go through the MCP handlers (policy and approval enforced there)", async () => {
   const source = await readFile(new URL("../dist/cli.js", import.meta.url), "utf8");
   const body = (start, end) => source.slice(source.indexOf(start), source.indexOf(end));
 
@@ -41,6 +41,7 @@ test("CLI move/delete go through the MCP handlers (policy enforced there); delet
   assert.match(deleteBody, /"delete_email"/);
   assert.doesNotMatch(deleteBody, /imapService/);
 
-  const deleteFolderBody = source.slice(source.indexOf("async function runDeleteFolder"));
-  assert.match(deleteFolderBody, /ensureEmailActionAllowed\(config\.runtime, "delete"\)/);
+  const deleteFolderBody = body("async function runDeleteFolder", "async function runEmptyFolder");
+  assert.match(deleteFolderBody, /"delete_folder"/);
+  assert.doesNotMatch(deleteFolderBody, /imapService/);
 });

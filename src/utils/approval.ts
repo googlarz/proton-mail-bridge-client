@@ -16,7 +16,7 @@ import { CONTACT_NAME_MAX, CONTACT_NOTES_MAX } from "./vcard.js";
 import type { AutoresponderRule } from "../services/autoresponder-service.js";
 import { cleanContactText, wellFormed } from "./contact-text.js";
 import { normalizeBoolean } from "./helpers.js";
-import { isGatedAction } from "./mail-security.js";
+import { FLAG_TOOLS, addsDeletedFlag, isGatedAction } from "./mail-security.js";
 
 export type ApprovalMode = "off" | "elicit" | "require";
 
@@ -32,7 +32,6 @@ export function parseApprovalEnv(name: string): ApprovalMode {
 
 // confirmed-gated tools that the taint gate does not list.
 const ALSO_APPROVED = new Set(["approve_plan", "send_test_email", "delete_draft", "delete_template", "delete_label"]);
-const FLAG_TOOLS = new Set(["update_message_flags", "bulk_update_flags", "flag_thread"]);
 
 const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.map(String) : typeof value === "string" && value ? [value] : []);
@@ -44,7 +43,7 @@ export function needsApproval(name: string, args: Record<string, unknown>, decla
   // time approval is on, whatever the taint gate says: an import, and a set_contact that sets aliases, a name or a merge.
   if (name === "import_contacts") return true;
   if (name === "set_contact" && (args.aliases !== undefined || args.displayName !== undefined || (typeof args.mergeWith === "string" && args.mergeWith.trim() !== ""))) return true;
-  if (FLAG_TOOLS.has(name)) return strings(args.flagsToAdd).some((flag) => flag.toLowerCase() === "\\deleted");
+  if (FLAG_TOOLS.has(name)) return addsDeletedFlag(strings(args.flagsToAdd));
   if (!isGatedAction(name, args, declared)) return false;
   // A rule only sends mail when it forwards. With actions given they decide; without, they come from a proposal or the stored rule.
   if (name === "set_rule" && isRecord(args.actions)) return strings(args.actions.forwardTo).length > 0;
@@ -358,6 +357,7 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
         : "nothing: the message has no List-Unsubscribe header");
       break;
     }
+    case "trash_email":
     case "delete_email":
       await message("Message", args.emailId);
       break;

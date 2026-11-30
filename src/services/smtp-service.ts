@@ -1,4 +1,5 @@
 import { tlsOptionsFor } from "../utils/tls.js";
+import { parseBooleanEnv } from "../config-env.js";
 import { randomUUID } from "node:crypto";
 import nodemailer, { type Transporter } from "nodemailer";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
@@ -443,7 +444,7 @@ export class SMTPService {
       ? `"${fromName}" <${fromAddress}>`
       : fromAddress;
 
-    const unsafeHtmlAllowed = process.env.PROTONMAIL_ALLOW_UNSAFE_HTML === "true";
+    const unsafeHtmlAllowed = parseBooleanEnv("PROTONMAIL_ALLOW_UNSAFE_HTML", false);
     if (input.sanitizeHtml === false && !unsafeHtmlAllowed) {
       logger.warn(
         "sanitizeHtml=false was suppressed because PROTONMAIL_ALLOW_UNSAFE_HTML is not true.",

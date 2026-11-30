@@ -37,10 +37,10 @@ test("withAudit handles a very deep object and class instances without overflowi
 
 test("existing audit redaction is unchanged (secrets, bodies, long strings, attachments)", async () => {
   const audit = recorder();
-  await withAudit(audit, "t", { body: "secret text", apiToken: "x", note: "y".repeat(400), attachments: [{ filename: "f", contentType: "c", content: "AAAA" }] }, async () => "ok");
+  await withAudit(audit, "t", { body: "secret text", apiToken: "x", description: "y".repeat(400), attachments: [{ filename: "f", contentType: "c", content: "AAAA" }] }, async () => "ok");
   const input = audit.records[0].input;
   assert.equal(input.body, "[redacted]");
   assert.equal(input.apiToken, "[redacted]");
-  assert.match(input.note, /^\[redacted:400 chars\]$/);
+  assert.match(input.description, /^\[redacted:400 chars\]$/);
   assert.deepEqual(input.attachments, [{ filename: "f", contentType: "c", cid: undefined }]);
 });
