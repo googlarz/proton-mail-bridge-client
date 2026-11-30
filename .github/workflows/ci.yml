@@ -55,6 +55,14 @@ jobs:
       - name: Run test suite
         run: npm test
 
+      # Times without an offset, "today" and daily caps follow the computer's time zone: run the tests again far
+      # west and far east of UTC (dist is already built by the step above).
+      - name: Run tests in other time zones
+        if: matrix.os == 'ubuntu-latest' && matrix.node-version == 24
+        run: |
+          TZ=America/Los_Angeles node --test test/*.test.mjs
+          TZ=Pacific/Kiritimati node --test test/*.test.mjs
+
       # Packs the project, installs the tarball into an empty project (production dependencies only)
       # and starts the installed server and CLI. The test suite above runs against the repo's own
       # node_modules, so it cannot see a dependency that is missing from the published package.

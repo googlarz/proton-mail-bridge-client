@@ -774,23 +774,6 @@ export function normalizeBoolean(value: unknown, defaultValue: boolean): boolean
   throw new InvalidArgumentError(`Expected true or false but got ${JSON.stringify(value)}.`);
 }
 
-export function parseDateInput(value?: string): Date | undefined {
-  if (!value) {
-    return undefined;
-  }
-
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    throw new Error(`Invalid date value: ${value}`);
-  }
-
-  return date;
-}
-
-export function nextDay(date: Date): Date {
-  return new Date(date.getTime() + 24 * 60 * 60 * 1000);
-}
-
 // ---- Non-ASCII search criteria --------------------------------------------------------------
 // Proton Bridge's IMAP SEARCH never matches a non-ASCII value (verified live: "Pelcová", "für",
 // "książki", "Prägung" all return nothing, on any imapflow version, even for mail that plainly
@@ -1278,7 +1261,7 @@ export function classifyAttachment(input: {
 
 // Splits "NAME;PARAM=x:value" at the first colon that is not inside a quoted parameter value
 // (ORGANIZER;CN="Doe: John":mailto:j@x.com), returning the upper-case name and the value.
-function splitIcsProperty(line: string): { name: string; value: string } | undefined {
+function splitIcsProperty(line: string): { name: string; value: string; tzid?: string } | undefined {
   let quoted = false;
   for (let index = 0; index < line.length; index += 1) {
     const char = line[index];
@@ -1286,7 +1269,9 @@ function splitIcsProperty(line: string): { name: string; value: string } | undef
       quoted = !quoted;
     } else if (char === ":" && !quoted) {
       if (index === 0) return undefined;
-      return { name: line.slice(0, index).split(";")[0].trim().toUpperCase(), value: line.slice(index + 1).trim() };
+      const head = line.slice(0, index);
+      const zone = /;TZID=(?:"([^"]*)"|([^;"]*))/i.exec(head);
+      return { name: head.split(";")[0].trim().toUpperCase(), value: line.slice(index + 1).trim(), tzid: (zone?.[1] ?? zone?.[2])?.trim() || undefined };
     }
   }
   return undefined;
@@ -1306,6 +1291,7 @@ export function summarizeCalendarText(value: string): string | undefined {
   // A line that starts with a space or tab continues the previous one (RFC 5545 line folding).
   const lines = normalized.replace(/\n[ \t]/g, "").split("\n");
   const fields = new Map<string, string>();
+  const zones = new Map<string, string>();
   const componentStack: string[] = [];
   // How many open components are not the event itself; kept as a count so each property line is O(1).
   let nonEventOpen = 0;
@@ -1344,15 +1330,25 @@ export function summarizeCalendarText(value: string): string | undefined {
     if (hasEvent && (seenEvent || top !== "VEVENT")) continue;
     if (property.value && !fields.has(property.name)) {
       fields.set(property.name, ICS_TEXT_FIELDS.has(property.name) ? unescapeIcsText(property.value) : property.value);
+      if (property.tzid) zones.set(property.name, property.tzid);
     }
   }
 
   const cancelled = method === "CANCEL" || fields.get("STATUS")?.toUpperCase() === "CANCELLED";
+  // The DTEND of an all-day event is the day after its last day.
+  const [starts, ends] = [fields.get("DTSTART"), fields.get("DTEND")];
+  if (starts && ends && /^\d{8}$/.test(starts) && /^\d{8}$/.test(ends) && ends > starts) {
+    const last = new Date(Date.UTC(+ends.slice(0, 4), +ends.slice(4, 6) - 1, +ends.slice(6) - 1));
+    fields.set("DTEND", last.toISOString().slice(0, 10).replaceAll("-", ""));
+  }
+  // A time with a TZID is a clock reading in that zone, so the zone stays with it.
+  const when = (name: string) => `${fields.get(name)}${zones.has(name) ? ` (${zones.get(name)})` : ""}`;
+
   const summary = [
     fields.get("SUMMARY") ? `${cancelled ? "[Cancelled] " : ""}${fields.get("SUMMARY")}` : cancelled ? "[Cancelled]" : undefined,
     fields.get("ORGANIZER"),
-    fields.get("DTSTART") ? `Starts ${fields.get("DTSTART")}` : undefined,
-    fields.get("DTEND") ? `Ends ${fields.get("DTEND")}` : undefined,
+    fields.get("DTSTART") ? `Starts ${when("DTSTART")}` : undefined,
+    fields.get("DTEND") ? `Ends ${when("DTEND")}` : undefined,
     fields.get("LOCATION") ? `Location ${fields.get("LOCATION")}` : undefined,
     eventCount > 1 ? `+${eventCount - 1} more event${eventCount === 2 ? "" : "s"}` : undefined,
   ]

@@ -524,7 +524,7 @@ test("expiry is read as a span from now or a timestamp, and nothing else", () =>
   assert.equal(parseGrantExpiry("12h", now).toISOString(), "2026-10-30T00:00:00.000Z");
   assert.equal(parseGrantExpiry("7d", now).toISOString(), "2026-11-05T12:00:00.000Z");
   assert.equal(parseGrantExpiry("2026-11-05T18:00:00Z", now).toISOString(), "2026-11-05T18:00:00.000Z");
-  assert.equal(parseGrantExpiry("2026-11-05", now).toISOString(), "2026-11-05T00:00:00.000Z");
+  assert.equal(parseGrantExpiry("2026-11-05", now).toISOString(), new Date(2026, 10, 5).toISOString(), "a bare date is local midnight");
   for (const bad of ["", "soon", "7", "7w", "-1d", "1.5d", "d7", "tomorrow", "12345d"]) assert.throws(() => parseGrantExpiry(bad, now), /--expires must be/, bad);
 });
 

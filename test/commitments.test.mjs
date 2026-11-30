@@ -11,7 +11,7 @@ import { CommitmentService } from "../dist/services/commitment-service.js";
 import { closeTrackedIndexes } from "./helpers/close-indexes.mjs";
 import { createMessage, makeCertificate, startFakeBridge } from "./helpers/fake-bridge.mjs";
 
-const WEDNESDAY = new Date("2026-10-21T10:00:00Z");
+const WEDNESDAY = new Date(2026, 9, 21, 10); // local time: "today" is the computer's day
 
 test("dates named in a sentence are read in English, Polish and German", () => {
   assert.equal(parseDue("I'll send it by Friday.", WEDNESDAY), "2026-10-23");

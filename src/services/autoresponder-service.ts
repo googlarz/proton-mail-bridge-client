@@ -3,6 +3,7 @@ import { readRegularFile } from "../utils/regular-file.js";
 import { dirname, join } from "node:path";
 import type { EmailSummary, ProtonMailConfig } from "../types/index.js";
 import { writeFileAtomic } from "../utils/atomic-write.js";
+import { addToday, isZonelessDateTime, localDay, parseWhen, startOfDay, usedToday, type DayCount } from "../utils/dates.js";
 import { isFileNotFound, setAsideCorruptStore } from "../utils/corrupt-store.js";
 import { withFileLock } from "../utils/file-lock.js";
 import { InvalidArgumentError } from "../utils/helpers.js";
@@ -56,6 +57,9 @@ export interface AutoresponderRule {
   /** Only mail that arrived inside this window is answered, and the outgoing note shows only inside it. */
   startsAt?: string;
   endsAt?: string;
+  /** The bound as given when it had no UTC offset, so a later time zone change reads it again. */
+  startsAtClock?: string;
+  endsAtClock?: string;
   /** A sender gets at most one reply in this many days. */
   replyEveryDays: number;
   /** Appended to every mail sent from this address while the rule is active. */
@@ -95,7 +99,7 @@ export interface AutoresponderState {
   replies: Record<string, string>;
   /** Message-Ids already dealt with, newest last. */
   handled: string[];
-  daily: { date: string; count: number };
+  daily: DayCount;
   sentTotal: number;
   draftedTotal?: number;
   log?: AutoresponderLogEntry[];
@@ -142,42 +146,21 @@ function emptyState(): AutoresponderState {
   return { version: 2, replies: {}, handled: [], daily: { date: "", count: 0 }, sentTotal: 0 };
 }
 
-// The first instant of a plain date in `timezone` (the host's when unset). Date.parse would give UTC midnight, which west
-// of UTC is still the day before.
-function startOfDay(date: string, timezone: string | undefined): number {
-  const [year, month, day] = date.split("-").map(Number);
-  if (!timezone) return new Date(year, month - 1, day).getTime();
-  const utc = Date.UTC(year, month - 1, day);
-  // Midnight under the offset before and after any clock change that day. Where midnight is skipped, only the later one
-  // falls on the date; where it happens twice, the earlier one does.
-  const candidates = [-86_400_000, 86_400_000].map((shift) => utc - (wallClock(utc + shift, timezone) - (utc + shift))).sort((a, b) => a - b);
-  return candidates.find((time) => new Date(wallClock(time, timezone)).toISOString().startsWith(date)) ?? candidates[1];
-}
-
-/** The clock reading in `timezone` at `time`, written as if it were UTC. */
-function wallClock(time: number, timezone: string | undefined): number {
-  const format = new Intl.DateTimeFormat("en-US", { timeZone: timezone, year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric", hourCycle: "h23" });
-  const parts = Object.fromEntries(format.formatToParts(new Date(time)).map((part) => [part.type, Number(part.value)]));
-  return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
-}
-
 // A stored value that is the start of a day keeps meaning that day when the rule's time zone changes.
 function moveStartOfDay(iso: string | undefined, from: string | undefined, to: string | undefined): string | undefined {
   if (!iso) return iso;
-  const date = new Date(wallClock(Date.parse(iso), from)).toISOString().slice(0, 10);
-  return startOfDay(date, from) === Date.parse(iso) ? new Date(startOfDay(date, to)).toISOString() : iso;
+  const date = localDay(Date.parse(iso), from);
+  return startOfDay(date, from).getTime() === Date.parse(iso) ? startOfDay(date, to).toISOString() : iso;
 }
 
 function parseDate(value: string | undefined, name: string, timezone: string | undefined): string | undefined {
   const text = value?.trim();
   if (!text) return undefined;
-  const time = Date.parse(text);
-  const plain = PLAIN_DATE.test(text);
-  // Date.parse rolls 2026-02-30 over into March.
-  if (!Number.isFinite(time) || (plain && !new Date(time).toISOString().startsWith(text))) {
+  const time = parseWhen(text, timezone);
+  if (!time) {
     throw new InvalidArgumentError(`${name} must be a date, for example 2026-12-24 or 2026-12-24T18:00:00+01:00.`);
   }
-  return new Date(plain ? startOfDay(text, timezone) : time).toISOString();
+  return time.toISOString();
 }
 
 const WEEKDAYS: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
@@ -247,8 +230,7 @@ export function skipReason(
   if (!direct && !delivered) return "not-addressed-to-us";
   const last = state.replies[sender];
   if (last && now - Date.parse(last) < rule.replyEveryDays * 24 * 60 * 60 * 1000) return "replied-recently";
-  const today = new Date(now).toISOString().slice(0, 10);
-  if (state.daily.date === today && state.daily.count >= (rule.dailyLimit ?? AUTORESPONDER_MAX_PER_DAY)) return "daily-limit";
+  if (usedToday(state.daily, now, rule.timezone) >= (rule.dailyLimit ?? AUTORESPONDER_MAX_PER_DAY)) return "daily-limit";
   return undefined;
 }
 
@@ -568,6 +550,8 @@ function mergePatch(before: AutoresponderRule | undefined, patch: AutoresponderP
     backupContact: before?.backupContact,
     startsAt: before?.startsAt,
     endsAt: before?.endsAt,
+    startsAtClock: before?.startsAtClock,
+    endsAtClock: before?.endsAtClock,
     replyEveryDays: before?.replyEveryDays ?? 7,
     outgoingNote: before?.outgoingNote,
     updatedAt: new Date(now).toISOString(),
@@ -623,13 +607,19 @@ function mergePatch(before: AutoresponderRule | undefined, patch: AutoresponderP
       next.timezone = patch.timezone;
     }
   }
-  // After the time zone, which a plain date is read in.
+  // After the time zone, which a date or time without an offset is read in.
   if (next.timezone !== before?.timezone) {
-    next.startsAt = moveStartOfDay(next.startsAt, before?.timezone, next.timezone);
-    next.endsAt = moveStartOfDay(next.endsAt, before?.timezone, next.timezone);
+    next.startsAt = next.startsAtClock ? parseDate(next.startsAtClock, "startsAt", next.timezone) : moveStartOfDay(next.startsAt, before?.timezone, next.timezone);
+    next.endsAt = next.endsAtClock ? parseDate(next.endsAtClock, "endsAt", next.timezone) : moveStartOfDay(next.endsAt, before?.timezone, next.timezone);
   }
-  if (patch.startsAt !== undefined) next.startsAt = parseDate(patch.startsAt, "startsAt", next.timezone);
-  if (patch.endsAt !== undefined) next.endsAt = parseDate(patch.endsAt, "endsAt", next.timezone);
+  if (patch.startsAt !== undefined) {
+    next.startsAt = parseDate(patch.startsAt, "startsAt", next.timezone);
+    next.startsAtClock = isZonelessDateTime(patch.startsAt) ? patch.startsAt.trim() : undefined;
+  }
+  if (patch.endsAt !== undefined) {
+    next.endsAt = parseDate(patch.endsAt, "endsAt", next.timezone);
+    next.endsAtClock = isZonelessDateTime(patch.endsAt) ? patch.endsAt.trim() : undefined;
+  }
   if (patch.outsideHours !== undefined) next.outsideHours = validateOutsideHours(patch.outsideHours);
   if (patch.dailyLimit !== undefined) {
     if (!Number.isInteger(patch.dailyLimit) || patch.dailyLimit < 1 || patch.dailyLimit > MAX_DAILY_LIMIT) {
@@ -697,7 +687,6 @@ export class AutoresponderService {
     recent: AutoresponderLogEntry[];
   }> {
     const state = await this.load();
-    const today = new Date().toISOString().slice(0, 10);
     const log = state.log ?? [];
     const since = state.rule?.activatedAt ? Date.parse(state.rule.activatedAt) : 0;
     const inWindow = log.filter((entry) => Date.parse(entry.at) >= since);
@@ -711,7 +700,7 @@ export class AutoresponderService {
       sentTotal: state.sentTotal,
       draftedTotal: state.draftedTotal ?? 0,
       repliedSenders: Object.keys(state.replies).length,
-      sentToday: state.daily.date === today ? state.daily.count : 0,
+      sentToday: usedToday(state.daily, Date.now(), state.rule?.timezone),
       summary: {
         replied: inWindow.filter((entry) => entry.outcome === "replied").length,
         drafted: inWindow.filter((entry) => entry.outcome === "drafted").length,
@@ -803,10 +792,9 @@ export class AutoresponderService {
           return undefined;
         }
         const reply = verdict.reply as AutoresponderReply;
-        const today = new Date(now).toISOString().slice(0, 10);
         state.replies[verdict.from] = new Date(now).toISOString();
         markHandled();
-        state.daily = { date: today, count: (state.daily.date === today ? state.daily.count : 0) + 1 };
+        state.daily = addToday(state.daily, 1, now, state.rule?.timezone);
         if (verdict.outcome === "reply") state.sentTotal += 1;
         else state.draftedTotal = (state.draftedTotal ?? 0) + 1;
         state.log = [...(state.log ?? []), entry({ outcome: verdict.outcome === "reply" ? "replied" : "drafted" })].slice(-LOG_LIMIT);

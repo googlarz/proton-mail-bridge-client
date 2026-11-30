@@ -2,6 +2,7 @@ import { maybeRefreshLocalIndex } from "./index-refresh.js";
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { createTextResult } from "./results.js";
 import { normalizeBoolean, optionalBoolean, optionalInteger, optionalNumber, normalizeLimit, withAccountPrefix } from "../utils/helpers.js";
+import { parseWhen } from "../utils/dates.js";
 import { requireString, optionalString } from "./args.js";
 import { withAudit } from "./audit.js";
 import { ensureMailboxWriteAllowed, ensureDestructiveConfirmed, ensureEmailActionAllowed } from "../utils/runtime-policy.js";
@@ -173,7 +174,7 @@ export async function handleTemplateAndReminderTool(name: string, args: Record<s
         throw new McpError(ErrorCode.InvalidParams, "Give afterDays or remindAt, not both.");
       }
       const now = new Date();
-      const remindAt = remindAtArg !== undefined ? new Date(remindAtArg) : new Date(now.getTime() + (afterDays ?? 3) * 24 * 60 * 60 * 1000);
+      const remindAt = remindAtArg !== undefined ? (parseWhen(remindAtArg) ?? new Date(Number.NaN)) : new Date(now.getTime() + (afterDays ?? 3) * 24 * 60 * 60 * 1000);
       if (Number.isNaN(remindAt.getTime())) {
         throw new McpError(ErrorCode.InvalidParams, "remindAt must be a date and time such as 2026-10-20T09:00:00Z.");
       }
@@ -224,9 +225,7 @@ export async function handleTemplateAndReminderTool(name: string, args: Record<s
     case "snooze_email": {
       ensureEmailActionAllowed(config.runtime, "archive");
       const wakeAt = requireString(args, "wakeAt");
-      // A date-time with no zone ("2026-03-05T09:30:00") is read by JavaScript in the server's local time,
-      // which is not what a caller reading "ISO 8601" expects and changes with the machine. Read it as UTC.
-      const wakeAtTime = new Date(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(wakeAt.trim()) ? `${wakeAt.trim()}Z` : wakeAt).getTime();
+      const wakeAtTime = parseWhen(wakeAt)?.getTime() ?? Number.NaN;
       if (Number.isNaN(wakeAtTime)) {
         throw new McpError(ErrorCode.InvalidParams, `wakeAt is not a valid ISO 8601 timestamp: ${wakeAt}`);
       }

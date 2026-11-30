@@ -118,10 +118,10 @@ test("getContacts ranks by totalMessages, then most recent contact, and respects
   assert.equal(contacts[0].address, "frequent@example.com");
 });
 
-test("getVolumeTrends buckets by UTC day and aggregates unread/starred/attachment counts", () => {
+test("getVolumeTrends buckets by local day and aggregates unread/starred/attachment counts", () => {
   const service = new AnalyticsService();
   const now = new Date();
-  const today = now.toISOString().slice(0, 10);
+  const today = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
 
   const emails = [
     email({ id: "1", internalDate: now.toISOString(), isRead: false, isStarred: true, hasAttachments: true }),

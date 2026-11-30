@@ -167,7 +167,7 @@ test("a message that is already in the snooze folder cannot be snoozed again", a
   });
 });
 
-test("snooze_email refuses a wake time further away than ten years, and a date without a time zone is read as UTC", async () => {
+test("snooze_email refuses a wake time further away than ten years, and a date without a time zone is read as local time", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "snooze-handler-"));
   const smtp = { host: "127.0.0.1", port: 1025, secure: false, username: "owner@example.com", password: "x" };
   const imap = { host: "127.0.0.1", port: 1143, secure: false, username: "owner@example.com", password: "x" };
@@ -188,7 +188,7 @@ test("snooze_email refuses a wake time further away than ten years, and a date w
     );
     const year = new Date().getUTCFullYear() + 1;
     await client.callTool({ name: "snooze_email", arguments: { emailId, wakeAt: `${year}-03-05T09:30:00` } });
-    assert.equal(wakes[0], `${year}-03-05T09:30:00.000Z`, "no offset given: UTC, not the server's local time");
+    assert.equal(wakes[0], new Date(year, 2, 5, 9, 30).toISOString(), "no offset given: this computer's local time");
   } finally {
     await client.close(); await server.close(); await closeTrackedIndexes();
     await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

@@ -33,7 +33,6 @@ import {
   matchesLocalSearchFilters,
   matchesNonAsciiCriteria,
   splitNonAsciiCriteria,
-  nextDay,
   DEFAULT_INDEX_BODY_CHARS,
   InvalidArgumentError,
   decodeAttachmentText,
@@ -41,7 +40,6 @@ import {
   normalizeLimit,
   optionalBoolean,
   optionalNumber,
-  parseDateInput,
   htmlToMarkdown,
   shortenLongLinks,
   redactInlineData,
@@ -53,6 +51,7 @@ import {
   summarizeCalendarText,
   trimSlashes,
 } from "../utils/helpers.js";
+import { addDays, isInRange, localDay, parseDateRange } from "../utils/dates.js";
 import { logger, type Logger } from "../utils/logger.js";
 import { ensureAccountIdentityMatches } from "../utils/account-identity.js";
 import { tlsOptionsFor } from "../utils/tls.js";
@@ -1676,8 +1675,7 @@ export class SimpleIMAPService {
 
     for (const folder of folders) {
       const { results: emails, moreRemain } = await this.withMailbox(folder, true, async (client) => {
-        const searchResult = await client.search(searchQuery, { uid: true });
-        const uids = searchResult || [];
+        const uids = await this.searchUids(client, searchQuery, imapInput);
         totalMatched += uids.length;
         if (uids.length === 0) {
           return { results: [], moreRemain: false };
@@ -2663,8 +2661,7 @@ export class SimpleIMAPService {
 
     let approximate = false;
     const count = await this.withMailbox(folder, true, async (client) => {
-      const searchResult = await client.search(query, { uid: true });
-      let uids = Array.isArray(searchResult) ? searchResult : [];
+      let uids = await this.searchUids(client, query, imapInput);
       if ((!hasLocalOnlyFilters && !nonAsciiCriteria) || uids.length === 0) {
         return uids.length;
       }
@@ -2860,8 +2857,7 @@ export class SimpleIMAPService {
         // The folder may have been recreated since the caller read its UIDVALIDITY: UIDs found now would
         // not be the messages the caller saw. Refuse instead of acting on whatever has those numbers.
         this.assertMailboxUidValidity(client, currentUidValidity);
-        const found = await client.search(query, { uid: true });
-        return Array.isArray(found) ? found : [];
+        return this.searchUids(client, query, searchInput);
       });
     // Every bulk_* method (update_labels/update_flags/move/delete) resolves
     // its UIDs through here *before* its own try/catch starts — unlike every
@@ -3367,10 +3363,7 @@ export class SimpleIMAPService {
     };
     const query = this.buildSearchQuery(searchInput);
 
-    const uids: number[] = await this.withMailbox(folder, true, async (client) => {
-      const found = await client.search(query, { uid: true });
-      return Array.isArray(found) ? found : [];
-    });
+    const uids = await this.withMailbox(folder, true, (client) => this.searchUids(client, query, searchInput));
 
     const page = uids.slice(-scanLimit);
     if (page.length === 0) {
@@ -4107,6 +4100,19 @@ export class SimpleIMAPService {
     }
   }
 
+  /** UIDs matching `query`, cut to the exact date range of `input` by each message's own time. */
+  private async searchUids(client: ImapFlow, query: SearchObject, input: SearchEmailsInput): Promise<number[]> {
+    const found = await client.search(query, { uid: true });
+    const uids = Array.isArray(found) ? found : [];
+    const range = parseDateRange(input.dateFrom, input.dateTo);
+    if ((!range.from && !range.until) || uids.length === 0) return uids;
+    const inside = new Set<number>();
+    for await (const message of client.fetch(uids, { uid: true, internalDate: true }, { uid: true })) {
+      if (isInRange(message.internalDate, range)) inside.add(message.uid);
+    }
+    return uids.filter((uid) => inside.has(uid));
+  }
+
   private buildSearchQuery(input: SearchEmailsInput): SearchObject {
     const query: SearchObject = {};
 
@@ -4135,14 +4141,14 @@ export class SimpleIMAPService {
       query.flagged = input.isStarred;
     }
 
-    const dateFrom = parseDateInput(input.dateFrom);
-    const dateTo = parseDateInput(input.dateTo);
-
-    if (dateFrom) {
-      query.since = dateFrom;
+    // IMAP SEARCH compares whole days, in a zone the server picks: ask a day wide on each side, and let searchUids
+    // apply the exact bounds. Both values are midnight UTC, so imapflow sends the days as they are.
+    const range = parseDateRange(input.dateFrom, input.dateTo);
+    if (range.from) {
+      query.since = new Date(addDays(localDay(range.from, "UTC"), -1));
     }
-    if (dateTo) {
-      query.before = nextDay(dateTo);
+    if (range.until) {
+      query.before = new Date(addDays(localDay(range.until, "UTC"), 2));
     }
 
     // typeof checks, not truthy checks: sizeSmaller:0 is a legitimate,

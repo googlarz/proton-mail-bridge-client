@@ -143,7 +143,9 @@ proton-mail-bridge-client thread-action <threadId> archive
 ### Bulk actions by filter
 
 `bulk-delete` and `bulk-move` act on every message in a folder that matches the filters
-`--from`, `--subject`, `--since` and `--before`. At least one filter is required (exit code 2
+`--from`, `--subject`, `--since` and `--before`. `--since` and `--before` are both inclusive: a date
+means the whole day (`--before 2025-01-01` includes 1 January), and a date or time without a UTC
+offset is this computer's local time. At least one filter is required (exit code 2
 otherwise, since an empty filter would match the whole folder). Preview with `--dry-run` first.
 `bulk-delete` moves to Trash unless `--permanent` is given (which needs `--confirmed` when
 `PROTONMAIL_CONFIRM_DESTRUCTIVE` is on); `--max` caps the batch size. Exits 1 if any message failed.
@@ -462,7 +464,8 @@ only run shell commands. It does **not** stop a model that can write files (`gra
 pseudo-terminal, so grants are no protection against a model with file or shell access; a keychain-backed key is a
 possible future step, not built. A `forward_email` grant lets the model forward any message of the account to the granted
 recipients, i.e. the whole mailbox. `--expires` takes `30m`, `12h`, `7d` or a
-timestamp (at most 30 days); `--uses` is 1 to 50 (default 1); `--tools` is any of `send_email`,
+timestamp (at most 30 days; without a UTC offset it is local time, and a bare date such as `2026-12-01` ends the
+grant as that day starts); `--uses` is 1 to 50 (default 1); `--tools` is any of `send_email`,
 `reply_to_email`, `reply_all_email`, `forward_email`, `send_draft`, `schedule_draft`; every To, Cc and Bcc
 address of a send must match a recipient (an exact address or `@domain`). Use `--account` to choose the
 account. See the README, "Delegation grants".

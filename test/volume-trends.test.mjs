@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LocalIndexService } from "../dist/services/local-index-service.js";
+import { localDay } from "../dist/utils/dates.js";
 
 // get_volume_trends counted from a sample of the newest 3000 messages, so on a mailbox with more mail than that
 // in the window the oldest days came out too low (34 against an actual 130) with no sign that anything was cut.
@@ -20,10 +21,10 @@ function createConfig(dataDir) {
 
 const dayAgo = (n, hour = 12) => {
   const d = new Date(Date.now() - n * 24 * 60 * 60 * 1000);
-  d.setUTCHours(hour, 0, 0, 0);
+  d.setHours(hour, 0, 0, 0);
   return d.toISOString();
 };
-const key = (iso) => iso.slice(0, 10);
+const key = (iso) => localDay(new Date(iso));
 
 function mail(uid, date, extra = {}) {
   return {

@@ -8,6 +8,7 @@ import { isFileNotFound, setAsideCorruptStore } from "../utils/corrupt-store.js"
 import { withFileLock } from "../utils/file-lock.js";
 import { InvalidArgumentError, isValidEmail } from "../utils/helpers.js";
 import { logger, type Logger } from "../utils/logger.js";
+import { addToday, usedToday, type DayCount } from "../utils/dates.js";
 
 // Mailbox rules for one account, the way Proton's own filters work but also on mail that is already there, with a
 // scan that PROPOSES rules instead of waiting to be told: newsletters nobody opens, senders whose mail you always
@@ -96,7 +97,7 @@ interface RulesState {
   dismissed: string[];
   /** Message ids a rule has already handled automatically, per rule. */
   handled: Record<string, string[]>;
-  forwarded: { date: string; count: number };
+  forwarded: DayCount;
   log: RuleLogEntry[];
 }
 
@@ -535,8 +536,7 @@ export class RulesService {
         if (!list.includes(messageId)) list.push(messageId);
         state.handled[ruleId] = list.slice(-HANDLED_LIMIT);
       }
-      const today = new Date(now).toISOString().slice(0, 10);
-      state.forwarded = { date: today, count: (state.forwarded.date === today ? state.forwarded.count : 0) + forwards };
+      state.forwarded = addToday(state.forwarded, forwards, now);
       state.log = [...state.log, ...entries].slice(-LOG_LIMIT);
       await this.save(state);
     });
@@ -544,17 +544,16 @@ export class RulesService {
 
   async forwardsToday(now = Date.now()): Promise<number> {
     const state = await this.load();
-    return state.forwarded.date === new Date(now).toISOString().slice(0, 10) ? state.forwarded.count : 0;
+    return usedToday(state.forwarded, now);
   }
 
   /** Reserve forwards against the day's cap before sending; returns how many may go out. */
   async reserveForwards(wanted: number, now = Date.now()): Promise<number> {
     return this.withLock(async () => {
       const state = await this.loadUnlocked();
-      const today = new Date(now).toISOString().slice(0, 10);
-      const used = state.forwarded.date === today ? state.forwarded.count : 0;
+      const used = usedToday(state.forwarded, now);
       const allowed = Math.max(0, Math.min(wanted, FORWARD_DAILY_LIMIT - used));
-      state.forwarded = { date: today, count: used + allowed };
+      state.forwarded = addToday(state.forwarded, allowed, now);
       await this.save(state);
       return allowed;
     });
@@ -570,11 +569,9 @@ export class RulesService {
       const state = await this.loadUnlocked();
       const list = state.handled[ruleId] ?? [];
       if (list.includes(messageId)) return "duplicate";
-      const today = new Date(now).toISOString().slice(0, 10);
-      const used = state.forwarded.date === today ? state.forwarded.count : 0;
-      if (used >= FORWARD_DAILY_LIMIT) return "limit";
+      if (usedToday(state.forwarded, now) >= FORWARD_DAILY_LIMIT) return "limit";
       state.handled[ruleId] = [...list, messageId].slice(-HANDLED_LIMIT);
-      state.forwarded = { date: today, count: used + 1 };
+      state.forwarded = addToday(state.forwarded, 1, now);
       await this.save(state);
       return "claimed";
     });
