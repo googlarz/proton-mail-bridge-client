@@ -4,16 +4,32 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [2.21.2] — 2026-11-30
+
+### Changed — check these before upgrading
+
+- **A mistyped setting now stops startup.** An unrecognised boolean value, `PROTONMAIL_TOOLSET` or `PROTONMAIL_TOOL_TIER` value (including `TOOL_TIER=reader`), or an unknown or wrong-typed `PROTONMAIL_ACCOUNTS_JSON` field is an error that names it. Before, it silently fell back to the default, which could leave sending and writing on. `PROTONMAIL_DEBUG` and `PROTONMAIL_ALLOW_UNSAFE_HTML` now also accept `1`/`yes`/`on`, so such a value that used to be ignored now takes effect.
+- **Dates and times without a UTC offset, and day filters, are the computer's local time** (an autoresponder rule's `timezone` for its bounds). Snooze `wakeAt` and CLI grant dates were UTC. A date-time `dateTo` / `before` ends at that instant. Daily caps reset at local midnight; volume trends and "today" use local days.
+- **Moving into Archive needs the `archive` action, and `restore_email` from a folder other than Trash, Spam or Archive needs `move`.**
+- **Changing a switched-on autoresponder that can send needs `confirmed`**, and read-only mode refuses it (switching it off is still allowed).
+
 ### Security
 
 - **A pinned certificate (`PROTONMAIL_TLS_CA_FILE`) is now verified on `127.0.0.1`, `localhost` and `::1` too.** It was silently ignored there, because loopback connections skipped verification first, so a different program listening on Bridge's port would have been given the Bridge password. If you set the variable and the file is not the certificate Bridge presents, the connection now fails: export the certificate from Bridge again. Without the variable nothing changes. A host listed in `PROTONMAIL_TLS_INSECURE_HOSTS` stays unverified.
 - **SMTP without implicit TLS now requires STARTTLS.** A server that did not offer it could be sent the password in plaintext. IMAP already required it.
+- `send_test_email`, `trash_email` and adding the `\Deleted` flag are held for confirmation after a high-risk message was read, and `trash_email` asks for approval. Moving a message to Trash with the move tools is not held.
+- CLI `delete-folder` honours `PROTONMAIL_APPROVAL=require`. The audit log redacts autoresponder bodies, notes and comments. A data directory created by the CLI is `0700`.
+- Startup warns when `PROTONMAIL_TLS_INSECURE_HOSTS` overrides a pinned certificate, or remote embeddings use plain HTTP.
 
 ### Fixed
 
 - **Automatic replies: a plain `startsAt` / `endsAt` date (`2027-01-04`) is midnight in the rule's time zone** (the computer's when none is set), not midnight UTC. West of UTC an out-of-office ended the afternoon before and its reply named the previous day. Dates already stored are not rewritten: set them again.
 
-All three reported by @Dread63.
+- **Bulk move and delete no longer act on mail outside the date range.** The server query reached 1 to 3 days further than asked.
+- Commitments count "today", weekdays and overdue in local days, and relative dates from the message's date. Calendar summaries keep the time zone and show the last day of an all-day event. Local index date filters and volume trends use local days.
+- The setup wizard keeps `PROTONMAIL_TLS_CA_FILE` from the shell. `status` and `doctor` show how each connection's certificate is checked.
+
+The loopback pin, STARTTLS and autoresponder date problems were reported by @Dread63.
 
 ## [2.21.1] — 2026-11-30
 
