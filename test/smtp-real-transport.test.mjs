@@ -1,99 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import net from "node:net";
-import tls from "node:tls";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { simpleParser } from "mailparser";
 import { SMTPService, normalizeSendResult } from "../dist/services/smtp-service.js";
+import { startFakeSmtp, selfSignedCredentials } from "./helpers/fake-smtp.mjs";
 
 // Sends through the REAL SMTPService and the REAL nodemailer over a real TCP socket to a
 // small in-process SMTP server, and checks what arrives. Nothing here talks to Proton.
 // It exists so that a nodemailer upgrade is judged by what goes over the wire (envelope,
 // headers, MIME structure, result shape) and not only by whether the types still compile.
-
-function startFakeSmtp({ rejectRcpt = [], tlsCredentials, startTls = true } = {}) {
-  const received = [];
-  const commands = [];
-  // Without implicit TLS the server offers STARTTLS, as Bridge does.
-  const upgradeCredentials = !tlsCredentials && startTls ? selfSignedCredentials() : undefined;
-  const onConnection = (socket, upgraded = false) => {
-    let buffer = "";
-    let mode = "command"; // command | data | authUser | authPass | authPlain
-    let session = { rcpt: [], from: undefined, auth: undefined, data: "" };
-    const say = (line) => socket.write(`${line}\r\n`);
-    if (!upgraded) say("220 fake.example ESMTP");
-    const onData = (chunk) => {
-      buffer += chunk.toString("latin1");
-      for (;;) {
-        if (mode === "data") {
-          const end = buffer.indexOf("\r\n.\r\n");
-          if (end === -1) return;
-          session.data = buffer.slice(0, end);
-          buffer = buffer.slice(end + 5);
-          received.push({ ...session });
-          session = { rcpt: [], from: undefined, auth: session.auth, data: "" };
-          mode = "command";
-          say("250 2.0.0 Ok: queued as FAKE123");
-          continue;
-        }
-        const eol = buffer.indexOf("\r\n");
-        if (eol === -1) return;
-        const line = buffer.slice(0, eol);
-        buffer = buffer.slice(eol + 2);
-        if (mode === "authUser") { session.auth = { user: Buffer.from(line, "base64").toString() }; mode = "authPass"; say("334 UGFzc3dvcmQ6"); continue; }
-        if (mode === "authPass") { session.auth.pass = Buffer.from(line, "base64").toString(); mode = "command"; say("235 2.7.0 Authentication successful"); continue; }
-        if (mode === "authPlain") { const [, user, pass] = Buffer.from(line, "base64").toString().split("\0"); session.auth = { user, pass }; mode = "command"; say("235 2.7.0 Authentication successful"); continue; }
-        const [verb, ...rest] = line.split(" ");
-        commands.push(verb.toUpperCase());
-        const arg = rest.join(" ");
-        switch (verb.toUpperCase()) {
-          case "EHLO": say("250-fake.example"); if (upgradeCredentials && !upgraded) say("250-STARTTLS"); say("250-AUTH PLAIN LOGIN"); say("250 8BITMIME"); break;
-          case "STARTTLS":
-            if (!upgradeCredentials) { say("502 5.5.2 Command not recognized"); break; }
-            say("220 2.0.0 Ready to start TLS");
-            socket.removeListener("data", onData);
-            onConnection(new tls.TLSSocket(socket, { isServer: true, ...upgradeCredentials }), true);
-            return;
-          case "HELO": say("250 fake.example"); break;
-          case "AUTH":
-            if (/^PLAIN/i.test(arg)) { const inline = arg.split(" ")[1]; if (inline) { const [, user, pass] = Buffer.from(inline, "base64").toString().split("\0"); session.auth = { user, pass }; say("235 2.7.0 Authentication successful"); } else { mode = "authPlain"; say("334 "); } }
-            else { mode = "authUser"; say("334 VXNlcm5hbWU6"); }
-            break;
-          case "MAIL": session.from = /<([^>]*)>/.exec(arg)?.[1]; say("250 2.1.0 Ok"); break;
-          case "RCPT": {
-            const address = /<([^>]*)>/.exec(arg)?.[1];
-            if (rejectRcpt.includes(address)) { say("550 5.1.1 User unknown"); } else { session.rcpt.push(address); say("250 2.1.5 Ok"); }
-            break;
-          }
-          case "DATA": mode = "data"; say("354 End data with <CR><LF>.<CR><LF>"); break;
-          case "RSET": session.rcpt = []; say("250 2.0.0 Ok"); break;
-          case "NOOP": say("250 2.0.0 Ok"); break;
-          case "QUIT": say("221 2.0.0 Bye"); socket.end(); break;
-          default: say("502 5.5.2 Command not recognized");
-        }
-      }
-    };
-    socket.on("data", onData);
-  };
-  const server = tlsCredentials ? tls.createServer(tlsCredentials, (socket) => onConnection(socket)) : net.createServer((socket) => onConnection(socket));
-  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, received, commands, port: server.address().port })));
-}
-
-// A throwaway self-signed certificate, made at test time (nothing secret is committed).
-function selfSignedCredentials() {
-  const dir = mkdtempSync(join(tmpdir(), "smtp-test-cert-"));
-  try {
-    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", join(dir, "k.pem"), "-out", join(dir, "c.pem"), "-days", "1", "-subj", "/CN=127.0.0.1"], { stdio: "ignore" });
-    return { key: readFileSync(join(dir, "k.pem")), cert: readFileSync(join(dir, "c.pem")) };
-  } catch {
-    return undefined;
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
 
 const service = (port, secure = false) =>
   new SMTPService({

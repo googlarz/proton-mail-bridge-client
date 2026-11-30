@@ -60,8 +60,11 @@ export function normalizePortInput(value: string, fallback: number): number {
   return parsed;
 }
 
-export function buildWizardEnv(answers: WizardAnswers): Record<string, string> {
+export function buildWizardEnv(answers: WizardAnswers, sourceEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  // Not asked by the wizard, but dropping a certificate pin set in the shell would leave the client unverified.
+  const tlsCaFile = sourceEnv.PROTONMAIL_TLS_CA_FILE?.trim();
   return {
+    ...(tlsCaFile ? { PROTONMAIL_TLS_CA_FILE: tlsCaFile } : {}),
     PROTONMAIL_USERNAME: answers.username.trim(),
     PROTONMAIL_PASSWORD: answers.password,
     PROTONMAIL_IMAP_HOST: answers.imapHost?.trim() || DEFAULT_IMAP_HOST,

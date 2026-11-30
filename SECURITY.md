@@ -20,4 +20,4 @@ What the project protects and where it stops is described in [docs/threat-model.
 
 In scope: the MCP server and CLI in this repository, including the handling of received mail (HTML, headers, calendar invitations, attachments), the policy gates for sending and deleting, and multi-account routing.
 
-Out of scope: Proton Mail Bridge itself, Proton's servers, and third-party dependencies (please report those upstream). Findings that need local write access to the data directory or a malicious Bridge are low severity.
+Out of scope: Proton Mail Bridge itself, Proton's servers, and third-party dependencies (please report those upstream). Findings that need local write access to the data directory, or that need Bridge itself to be malicious, are low severity. Another local program listening on Bridge's port is not a malicious Bridge: reading the password there is a documented limit while `PROTONMAIL_TLS_CA_FILE` is unset ([threat model](docs/threat-model.md), 16), but getting it past a pinned certificate or over an unencrypted connection is not low severity.

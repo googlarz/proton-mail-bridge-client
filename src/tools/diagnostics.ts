@@ -9,6 +9,7 @@ import { healthProblems } from "../utils/health.js";
 import { embeddingsFor } from "../services/embedding-service.js";
 import { fileURLToPath } from "node:url";
 import { createTextResult } from "./results.js";
+import { CERTIFICATE_HINT, tlsModeFor } from "../utils/tls.js";
 import type { ToolContext } from "./context.js";
 import type { ToolResult } from "./results.js";
 
@@ -36,6 +37,7 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
         entrypoint: fileURLToPath(import.meta.url),
         smtp: {
           ok: smtpStatus.status === "fulfilled",
+          tlsMode: tlsModeFor(config.smtp.host, config.runtime),
           message:
             smtpStatus.status === "fulfilled"
               ? "SMTP connection verified."
@@ -48,6 +50,7 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
         imap: {
           ok: imapStatus.status === "fulfilled",
           connected: imapService.isConnected(),
+          tlsMode: tlsModeFor(config.imap.host, config.runtime),
           idle: imapService.getIdleStatus(),
           message:
             imapStatus.status === "fulfilled"
@@ -236,7 +239,7 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
           return {
             cause: "certificate_untrusted",
             suggestion:
-              "Bridge's certificate is not trusted. Bridge presents a self-signed certificate made for localhost, which is accepted for 127.0.0.1, localhost and ::1. For another host name (another container, another machine) set PROTONMAIL_TLS_CA_FILE to Bridge's exported certificate, or list the host in PROTONMAIL_TLS_INSECURE_HOSTS.",
+              CERTIFICATE_HINT,
           };
         }
         // Checked before the generic connection-error case: an EPROTO/
@@ -287,6 +290,10 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
             address: bundle.account.address,
             isPrimary: bundle.account.slug === primaryBundle.account.slug,
             index: { storedMessageCount: accountIndexStatus.storedMessageCount, updatedAt: accountIndexStatus.updatedAt, isStale: accountIndexStatus.isStale },
+            tlsMode: {
+              imap: tlsModeFor(bundle.config.imap.host, bundle.config.runtime),
+              smtp: tlsModeFor(bundle.config.smtp.host, bundle.config.runtime),
+            },
             connection,
           };
         }),
@@ -303,6 +310,7 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
         smtp: {
           ok: smtpStatus.status === "fulfilled",
           enabled: includeSmtp,
+          tlsMode: tlsModeFor(config.smtp.host, config.runtime),
           message:
             smtpStatus.status === "fulfilled"
               ? "SMTP connection verified."
@@ -316,6 +324,7 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
         imap: {
           ok: imapStatus.status === "fulfilled",
           enabled: includeImap,
+          tlsMode: tlsModeFor(config.imap.host, config.runtime),
           idle: imapService.getIdleStatus(),
           message:
             imapStatus.status === "fulfilled"

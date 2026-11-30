@@ -33,3 +33,11 @@ test("buildWizardEnv fills the standard Proton Bridge defaults", () => {
   assert.equal(env.PROTONMAIL_ALLOW_SEND, "true");
   assert.match(env.PROTONMAIL_ALLOWED_ACTIONS, /archive/);
 });
+
+test("buildWizardEnv carries a certificate pin set in the shell into the client config", () => {
+  const answers = { username: "u@example.com", password: "p" };
+  assert.equal(buildWizardEnv(answers, { PROTONMAIL_TLS_CA_FILE: " /certs/bridge.pem " }).PROTONMAIL_TLS_CA_FILE, "/certs/bridge.pem");
+  for (const env of [{}, { PROTONMAIL_TLS_CA_FILE: "  " }]) {
+    assert.equal("PROTONMAIL_TLS_CA_FILE" in buildWizardEnv(answers, env), false);
+  }
+});

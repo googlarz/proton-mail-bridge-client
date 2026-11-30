@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { CERTIFICATE_HINT } from "./utils/tls.js";
 import { chmod, mkdir } from "node:fs/promises";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -741,7 +742,7 @@ export function createServer(
       }
       if (isLikelyCertificateError(error)) {
         return failed(
-          "Bridge's certificate is not trusted. Bridge presents a self-signed certificate made for localhost, which is accepted for 127.0.0.1, localhost and ::1. For another host name (another container, another machine) set PROTONMAIL_TLS_CA_FILE to Bridge's exported certificate, or list the host in PROTONMAIL_TLS_INSECURE_HOSTS. Run run_doctor for a full connectivity check.",
+          `${CERTIFICATE_HINT} Run run_doctor for a full connectivity check.`,
         );
       }
       if (isLikelyTlsMismatchError(error)) {

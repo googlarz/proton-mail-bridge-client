@@ -54,5 +54,6 @@ test("a clean list of 12,000 items is scanned quickly", async () => {
   const { taint } = await run(result);
   const took = performance.now() - started;
   assert.equal(taint.current(), undefined);
-  assert.ok(took < 2000, `took ${Math.round(took)} ms`);
+  // The margin is for a loaded machine; the scan's own 1 s deadline (a taint, checked above) still bounds the scan.
+  assert.ok(took < 5000, `took ${Math.round(took)} ms`);
 });

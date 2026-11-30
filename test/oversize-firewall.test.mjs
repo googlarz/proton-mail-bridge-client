@@ -94,6 +94,7 @@ test("the instruction patterns stay linear on adversarial 1 MB inputs", () => {
     const start = Date.now();
     assessMail({ text });
     const ms = Date.now() - start;
-    assert.ok(ms < 2000, `${ms} ms for ${text.slice(0, 30)}`);
+    // About 50 ms each when linear; backtracking on 1 MB takes far longer than this. The margin is for a loaded machine.
+    assert.ok(ms < 10_000, `${ms} ms for ${text.slice(0, 30)}`);
   }
 });

@@ -12,7 +12,7 @@ What this project protects, from whom, and where it stops. It is written for som
 
 | | Trusted? | Why it matters |
 |---|---|---|
-| Proton Bridge on this machine | Yes | The server speaks to it over `127.0.0.1`. A Bridge reached by another name needs `PROTONMAIL_TLS_CA_FILE` or `PROTONMAIL_TLS_INSECURE_HOSTS`, and that is logged. |
+| Proton Bridge on this machine | Yes | The server speaks to it over `127.0.0.1`; without a pinned certificate it cannot tell Bridge from another program on that port (see 16). A Bridge reached by another name needs `PROTONMAIL_TLS_CA_FILE` or `PROTONMAIL_TLS_INSECURE_HOSTS`, and that is logged. |
 | The MCP client and the model | **Partly** | The model acts on instructions it reads, including ones inside mail. The server limits what it can do; it does not decide what it should do. |
 | The content of received mail | **No** | Anyone can send you text that reads like an instruction. |
 | Other programs of the same OS user | No | They can read the data directory and the environment. See "Not covered". |
@@ -90,6 +90,12 @@ What this project protects, from whom, and where it stops. It is written for som
 - The scan reads every string of a result (deep nesting, any field, nodes without an `id`, text split across adjacent fields, long object keys, non-JSON text, `structuredContent` and resource parts; short machine fields only while the value looks like what the key claims), normalises hidden characters at all sizes, and scans big clean results without tainting. It has a hard budget of 24,000,000 characters and 1 second; only when the budget runs out is the unscanned remainder high risk (`oversized-unscanned`), which taints the session so the confirmation gates apply (or the person is asked, with `PROTONMAIL_APPROVAL`).
 - A single mail text above 512 KB is assessed by its two ends and a few windows, reported as `oversized-unscanned ... (partially assessed)`, which is high risk and taints the session.
 - **Limits:** short object keys (up to 24 characters) are not scanned; a space-free, filename-like value under `id` is skipped as a machine field; a non-JSON result above 2,000,000 characters has only its two ends scanned. A very slow machine may hit the deadline on a large clean result and taint the session early. Text you own that contains instruction-like phrases (logs, templates, rules) can taint a session. The patterns remain pattern-based; the scan cannot read intent.
+
+**16. Another local program listening on Bridge's port.** A program on this machine that holds the IMAP or SMTP port (while Bridge is not running, for example; these ports need no privileges) receives the login of whoever connects.
+- With `PROTONMAIL_TLS_CA_FILE` set to Bridge's exported certificate, only a server holding that certificate's key is accepted, on `127.0.0.1`, `localhost` and `::1` too.
+- IMAP without implicit TLS requires STARTTLS, and so does SMTP: a server that offers no encryption gets no password.
+- `status`, `doctor` and `connection-status` show how each connection is checked: `verified-pinned`, `unverified-loopback`, `unverified-listed` or `system`.
+- **Limit:** without the pin (the default) a loopback certificate is not verified, so such a program can present any certificate and read the password and what is sent to it. A host in `PROTONMAIL_TLS_INSECURE_HOSTS` is unverified even with a pin. The pin does not help against a program that can read Bridge's private key.
 
 ## Not covered
 

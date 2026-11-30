@@ -19,6 +19,18 @@ export function parseHostList(value: string | undefined): string[] {
 
 type TlsRuntime = Pick<ProtonRuntimeConfig, "tlsCaFile" | "tlsInsecureHosts">;
 
+export type TlsMode = "verified-pinned" | "unverified-loopback" | "unverified-listed" | "system";
+
+/** How the certificate of `host` is checked, for status output. Same order as tlsOptionsFor. */
+export function tlsModeFor(host: string, runtime: TlsRuntime | undefined): TlsMode {
+  if (runtime?.tlsInsecureHosts?.includes(host.trim().toLowerCase())) return "unverified-listed";
+  if (runtime?.tlsCaFile) return "verified-pinned";
+  return isLocalBridgeHost(host) ? "unverified-loopback" : "system";
+}
+
+export const CERTIFICATE_HINT =
+  "Bridge's certificate is not trusted. Bridge presents a self-signed certificate made for localhost, which is accepted without verification for 127.0.0.1, localhost and ::1 only while PROTONMAIL_TLS_CA_FILE is unset. With it set, every host has to present exactly that certificate: export Bridge's certificate again if it changed, and check that no other program listens on Bridge's port. For another host name (another container, another machine) set PROTONMAIL_TLS_CA_FILE to Bridge's exported certificate, or list the host in PROTONMAIL_TLS_INSECURE_HOSTS.";
+
 /** TLS options for a connection to `host`, or undefined to use Node's defaults (full verification). */
 export function tlsOptionsFor(host: string, runtime: TlsRuntime | undefined): Record<string, unknown> | undefined {
   const normalized = host.trim().toLowerCase();

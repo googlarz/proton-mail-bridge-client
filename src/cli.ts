@@ -16,6 +16,7 @@ import type { AccountConfig, EmailSummary, ProtonMailConfig, SearchEmailsInput }
 import { GrantService, grantStatus, type Grant } from "./services/grant-service.js";
 import { GRANTABLE_TOOLS, MAX_GRANT_DAYS, MAX_GRANT_USES } from "./utils/delegation.js";
 import { ensureDestructiveConfirmed, ensureEmailActionAllowed, ensureMailboxWriteAllowed, sanitizeRuntimeConfig } from "./utils/runtime-policy.js";
+import { CERTIFICATE_HINT, tlsModeFor } from "./utils/tls.js";
 import { InvalidArgumentError, isValidEmail, parseEmails } from "./utils/helpers.js";
 import { checkForUpdate } from "./utils/update-check.js";
 import { healthProblems } from "./utils/health.js";
@@ -792,8 +793,8 @@ function renderStatus(status: Record<string, unknown>): string {
     "Proton Mail Bridge status",
     `Version: ${status.version || "unknown"} (${status.entrypoint || "unknown entrypoint"})`,
     `Account: ${status.account || "unknown"}`,
-    `IMAP: ${status.imapHost}:${status.imapPort}`,
-    `SMTP: ${status.smtpHost}:${status.smtpPort}`,
+    `IMAP: ${status.imapHost}:${status.imapPort} (TLS: ${status.imapTlsMode})`,
+    `SMTP: ${status.smtpHost}:${status.smtpPort} (TLS: ${status.smtpTlsMode})`,
   ];
 
   const index = status.index as Record<string, unknown> | undefined;
@@ -847,6 +848,8 @@ async function runStatus(parsed: ParsedCliArgs): Promise<void> {
       imapPort: config.imap.port,
       smtpHost: config.smtp.host,
       smtpPort: config.smtp.port,
+      imapTlsMode: tlsModeFor(config.imap.host, config.runtime),
+      smtpTlsMode: tlsModeFor(config.smtp.host, config.runtime),
       runtime: sanitizeRuntimeConfig(config.runtime),
       index,
       backgroundSync: backgroundSyncService.getStatus(),
@@ -866,7 +869,7 @@ export function diagnoseConnectionFailure(reason: unknown): { cause: string; sug
     };
   }
   if (isLikelyCertificateError(reason)) {
-    return { cause: "certificate_untrusted", suggestion: "Bridge's certificate is not trusted. Bridge presents a self-signed certificate made for localhost, which is accepted for 127.0.0.1, localhost and ::1. For another host name (another container, another machine) set PROTONMAIL_TLS_CA_FILE to Bridge's exported certificate, or list the host in PROTONMAIL_TLS_INSECURE_HOSTS." };
+    return { cause: "certificate_untrusted", suggestion: CERTIFICATE_HINT };
   }
   if (isLikelyTlsMismatchError(reason)) {
     return {
@@ -908,6 +911,8 @@ async function runDoctor(parsed: ParsedCliArgs): Promise<void> {
           ...(bridgeVersionNote(bundle.imapService.getServerInfo()) ? { bridgeNote: bridgeVersionNote(bundle.imapService.getServerInfo()) } : {}),
           imapOk,
           smtpOk,
+          imapTlsMode: tlsModeFor(bundle.config.imap.host, bundle.config.runtime),
+          smtpTlsMode: tlsModeFor(bundle.config.smtp.host, bundle.config.runtime),
           folderCount,
           indexUpdatedAt: (await bundle.localIndexService.getStatus()).updatedAt,
           error,
@@ -958,11 +963,13 @@ async function runConnectionStatus(parsed: ParsedCliArgs): Promise<void> {
         host: config.imap.host,
         port: config.imap.port,
         ok: imapOk,
+        tlsMode: tlsModeFor(config.imap.host, config.runtime),
       },
       smtp: {
         host: config.smtp.host,
         port: config.smtp.port,
         ok: smtpOk,
+        tlsMode: tlsModeFor(config.smtp.host, config.runtime),
       },
       idle: imapService.getIdleStatus(),
       error,
