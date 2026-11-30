@@ -9,6 +9,7 @@ import { tagAccountIds } from "./merge.js";
 import { createTextResult } from "./results.js";
 import type { ToolContext } from "./context.js";
 import type { ToolResult } from "./results.js";
+import { parseWhen } from "../utils/dates.js";
 
 // get_brief: what changed since the last brief, from the local index: new mail (people against automatic), what waits
 // for your reply, replies you wait for, and mail that looks written to steer an AI. Taking it with markSeen moves
@@ -21,7 +22,7 @@ export async function handleBriefTool(name: string, args: Record<string, unknown
   const state = await store.read();
   const now = new Date();
   const sinceArg = optionalString(args, "since");
-  if (sinceArg !== undefined && Number.isNaN(Date.parse(sinceArg))) throw new Error("since must be a date or a time, for example 2026-10-22T08:00:00Z.");
+  if (sinceArg !== undefined && !parseWhen(sinceArg)) throw new Error("since must be a date or a time, for example 2026-10-22T08:00:00Z.");
   const fallback = new Date(now.getTime() - 24 * 3_600_000).toISOString();
   const limit = normalizeLimit(args.limit, 5, 1, 50);
 

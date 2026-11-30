@@ -1,6 +1,8 @@
 // Finds promises in the text of a message ("I'll send it by Friday", "wyślę do piątku", "ich schicke es bis Freitag")
 // and reads the date they name. Pattern based and deliberately plain: it proposes, the assistant and the user decide.
 
+import { localDay } from "./dates.js";
+
 export interface CommitmentCandidate {
   sentence: string;
   /** Date the sentence names (YYYY-MM-DD), when it names one. */
@@ -78,9 +80,9 @@ function namedMonthDate(sentence: string, day: Date): string | undefined {
   return iso(candidate);
 }
 
-/** The date a sentence names, counted from `now` (a UTC day). Weekday names mean the next such day after today. */
+/** The date a sentence names, counted from the local day of `now`. Weekday names mean the next such day after it. */
 export function parseDue(sentence: string, now: Date): string | undefined {
-  const day = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const day = new Date(`${localDay(now)}T00:00:00Z`);
   const full = sentence.match(/(?<![\d-])(\d{4})-(\d{2})-(\d{2})(?![\d-])/);
   if (full) {
     const exact = validDate(Number(full[1]), Number(full[2]), Number(full[3]));

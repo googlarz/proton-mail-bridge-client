@@ -17,7 +17,7 @@ net.Socket.prototype.connect = () => { throw new Error("Network disabled in this
 const original = {
   id: "INBOX::5", folder: "INBOX", uid: 5, messageId: "<orig@example.com>", subject: "Offer",
   from: [{ name: "Dita", address: "dita@example.com" }], to: [{ address: "owner@example.com" }], cc: [], replyTo: [],
-  date: "2026-09-30T11:08:56.000Z", text: "Line one\n\nLine two", html: undefined, preview: "Line one",
+  date: new Date(2026, 8, 30, 11, 8, 56).toISOString(), text: "Line one\n\nLine two", html: undefined, preview: "Line one",
   attachments: [], flags: [], headers: {},
 };
 
@@ -97,6 +97,6 @@ test("a reply quoting an HTML original with an inline logo carries no base64 and
 });
 
 test("formatQuoteDate formats a real date and passes anything else through", () => {
-  assert.match(formatQuoteDate("2026-09-30T12:00:00.000Z"), /^Wed 30 Sep\w* 2026, \d\d:\d\d$/);
+  assert.match(formatQuoteDate(new Date(2026, 8, 30, 12).toISOString()), /^Wed 30 Sep\w* 2026, \d\d:\d\d$/);
   assert.equal(formatQuoteDate("an unknown date"), "an unknown date");
 });

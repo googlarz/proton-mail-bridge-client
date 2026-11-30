@@ -3,6 +3,7 @@ import type { AccountBundle } from "../services/account-manager.js";
 import type { EmailSummary } from "../types/index.js";
 import type { Commitment } from "../services/commitment-service.js";
 import { extractCommitments } from "../utils/commitment-phrases.js";
+import { localDay } from "../utils/dates.js";
 import { normalizeLimit } from "../utils/helpers.js";
 import { withAudit } from "./audit.js";
 import { optionalString, requireString } from "./args.js";
@@ -17,11 +18,10 @@ import type { ToolResult } from "./results.js";
 // thread moved on.
 
 const FETCH_BATCH = 6;
-const todayUtc = (now: Date) => now.toISOString().slice(0, 10);
 
 export async function evaluateCommitments(bundle: AccountBundle, own: string[], status: "open" | "done" | "dismissed" | "all", idFor: (id: string) => string) {
   const now = new Date();
-  const today = todayUtc(now);
+  const today = localDay(now);
   const items = (await bundle.commitmentService.list()).filter((item) => status === "all" || item.status === status);
   return Promise.all(
     items.map(async (item: Commitment) => {
@@ -93,7 +93,9 @@ export async function handleCommitmentTool(name: string, args: Record<string, un
         details.forEach((detail, index) => {
           const { email, direction: side } = batch[index];
           if (!detail?.text) return;
-          for (const hit of extractCommitments(detail.text, now)) {
+          // "Tomorrow" in a mail means the day after it was written, not after this scan.
+          const written = new Date(email.date || email.internalDate || now);
+          for (const hit of extractCommitments(detail.text, Number.isNaN(written.getTime()) ? now : written)) {
             candidates.push({
               emailId: prefixedIdFor(bundle, email.id),
               messageId: email.messageId,

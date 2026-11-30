@@ -6,6 +6,7 @@ import type {
   VolumeTrendPoint,
 } from "../types/index.js";
 import { dedupeEmails, extractDomain, isSelfAddress, lowerCaseAddress } from "../utils/helpers.js";
+import { addDays, localDay } from "../utils/dates.js";
 
 function extractAddresses(email: EmailSummary): EmailAddress[] {
   return [...email.from, ...email.to, ...email.cc, ...email.bcc, ...email.replyTo];
@@ -21,7 +22,7 @@ function toDayKey(value?: string): string | undefined {
     return undefined;
   }
 
-  return date.toISOString().slice(0, 10);
+  return localDay(date);
 }
 
 export class AnalyticsService {
@@ -204,11 +205,10 @@ export class AnalyticsService {
 
   getVolumeTrends(emails: EmailSummary[], days = 30): VolumeTrendPoint[] {
     const trendMap = new Map<string, VolumeTrendPoint>();
-    const now = new Date();
+    const today = localDay(new Date());
 
     for (let index = days - 1; index >= 0; index -= 1) {
-      const current = new Date(now.getTime() - index * 24 * 60 * 60 * 1000);
-      const key = current.toISOString().slice(0, 10);
+      const key = addDays(today, -index);
       trendMap.set(key, {
         date: key,
         count: 0,

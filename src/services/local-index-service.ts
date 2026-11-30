@@ -29,7 +29,6 @@ import {
   foldSearchText,
   isOutgoingMessage,
   lowerCaseAddress,
-  nextDay,
   normalizeMailboxLabel,
   isSelfAddress,
   normalizeMessageId,
@@ -41,6 +40,7 @@ import {
   newestEmail,
   sortEmailsByNewest,
 } from "../utils/helpers.js";
+import { addDays, isInRange, localDay, parseDateRange, startOfDay } from "../utils/dates.js";
 import { logger, type Logger } from "../utils/logger.js";
 
 interface IndexedFolderState {
@@ -407,18 +407,8 @@ function matchesIndexedSearch(email: EmailSummary, filters: SearchEmailsInput): 
   }
 
   const emailDate = email.internalDate || email.date;
-  if (normalizedFilters.dateFrom && emailDate) {
-    if (new Date(emailDate).getTime() < new Date(normalizedFilters.dateFrom).getTime()) {
-      return false;
-    }
-  }
-
-  if (normalizedFilters.dateTo && emailDate) {
-    // Exclusive upper bound at the start of the next day — see the
-    // identical fix and rationale on the SQL dateTo condition above.
-    if (new Date(emailDate).getTime() >= nextDay(new Date(normalizedFilters.dateTo)).getTime()) {
-      return false;
-    }
+  if (emailDate && !isInRange(emailDate, parseDateRange(normalizedFilters.dateFrom, normalizedFilters.dateTo))) {
+    return false;
   }
 
   return true;
@@ -810,34 +800,31 @@ export class LocalIndexService {
   async getDailyVolume(days: number): Promise<VolumeTrendPoint[]> {
     const db = await this.ensureDb();
     const points = new Map<string, VolumeTrendPoint>();
-    const now = Date.now();
+    const today = localDay(Date.now());
     for (let index = days - 1; index >= 0; index -= 1) {
-      const key = new Date(now - index * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      const key = addDays(today, -index);
       points.set(key, { date: key, count: 0, unreadCount: 0, starredCount: 0, attachmentCount: 0 });
     }
     const earliest = [...points.keys()][0];
+    // Bucketed here, not by SQL's date(): the local day has to be the same one the rest of the program computes.
     const rows = db
       .prepare(
-        `SELECT substr(COALESCE(internal_date, date), 1, 10) AS day,
-                COUNT(*) AS count,
-                SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread,
-                SUM(CASE WHEN is_starred = 1 THEN 1 ELSE 0 END) AS starred,
-                SUM(CASE WHEN has_attachments = 1 THEN 1 ELSE 0 END) AS attachments
+        `SELECT COALESCE(internal_date, date) AS at, is_read, is_starred, has_attachments
            FROM messages
           WHERE rowid IN (
                   SELECT MIN(rowid) FROM messages
-                   WHERE substr(COALESCE(internal_date, date), 1, 10) >= ?
-                   GROUP BY COALESCE(message_id, email_id))
-          GROUP BY day`,
+                   WHERE COALESCE(internal_date, date) >= ?
+                   GROUP BY COALESCE(message_id, email_id))`,
       )
-      .all(earliest) as Array<{ day: string; count: number; unread: number; starred: number; attachments: number }>;
+      .iterate(startOfDay(earliest).toISOString()) as IterableIterator<{ at: string; is_read: number; is_starred: number; has_attachments: number }>;
     for (const row of rows) {
-      const point = points.get(row.day);
+      const at = Date.parse(row.at);
+      const point = Number.isNaN(at) ? undefined : points.get(localDay(at));
       if (!point) continue;
-      point.count = Number(row.count);
-      point.unreadCount = Number(row.unread);
-      point.starredCount = Number(row.starred);
-      point.attachmentCount = Number(row.attachments);
+      point.count += 1;
+      point.unreadCount += row.is_read === 0 ? 1 : 0;
+      point.starredCount += row.is_starred === 1 ? 1 : 0;
+      point.attachmentCount += row.has_attachments === 1 ? 1 : 0;
     }
     return [...points.values()];
   }
@@ -2851,28 +2838,16 @@ export class LocalIndexService {
       conditions.push(`thread_id = ?`);
       params.push(filters.threadId);
     }
-    if (filters.dateFrom) {
-      // Same bug class as dateTo below: dateFrom used to be pushed raw and compared as a
-      // string against full ISO timestamps ("internal_date" is always a full ISO string).
-      // A caller-supplied value that isn't already exactly that shape (a bare date, a value
-      // with a timezone offset, an English date like "March 24, 2026") does a wrong
-      // lexicographic comparison instead of a real date comparison, silently dropping
-      // matching messages with no error. Normalize the same way dateTo already does.
+    // Compared as strings against full ISO timestamps, so the bounds are written as full timestamps too. The same
+    // days and instants as the live IMAP search (parseDateRange).
+    const range = parseDateRange(filters.dateFrom, filters.dateTo);
+    if (range.from) {
       conditions.push(`COALESCE(internal_date, date) >= ?`);
-      params.push(new Date(filters.dateFrom).toISOString());
+      params.push(range.from.toISOString());
     }
-    if (filters.dateTo) {
-      // dateTo is commonly a bare date ("2026-09-02") without a time
-      // component. `<= "2026-09-02"` did a raw string comparison against
-      // full ISO timestamps ("2026-09-02T17:14:06.000Z" <= "2026-09-02" is
-      // false, since the longer string sorts after the shorter prefix) —
-      // silently excluding every message on the dateTo day itself. Found
-      // live: dateFrom and dateTo both set to today returned zero results
-      // despite messages from today existing. Fixed the same way the
-      // live-IMAP search path (buildSearchQuery) already does it: treat
-      // dateTo as an exclusive upper bound at the start of the *next* day.
+    if (range.until) {
       conditions.push(`COALESCE(internal_date, date) < ?`);
-      params.push(nextDay(new Date(filters.dateTo)).toISOString());
+      params.push(range.until.toISOString());
     }
 
     if (conditions.length > 0) {
@@ -3056,12 +3031,10 @@ export class LocalIndexService {
       messageConditions.push(`is_read = ?`);
       messageParams.push(options.isRead ? 1 : 0);
     }
-    if (options.since) {
-      // Same normalization as the dateFrom fix in loadCandidateEmails() above — options.since
-      // is fed straight from a caller's dateFrom (see the threadId search path), so it needs
-      // the identical ISO normalization to avoid a wrong string comparison.
+    const sinceFrom = parseDateRange(options.since).from;
+    if (sinceFrom) {
       messageConditions.push(`COALESCE(internal_date, date) >= ?`);
-      messageParams.push(new Date(options.since).toISOString());
+      messageParams.push(sinceFrom.toISOString());
     }
 
     if (messageConditions.length > 0) {

@@ -841,6 +841,10 @@ test("dateFrom/dateTo set to the same day includes that day's messages instead o
   const dataDir = await mkdtemp(join(tmpdir(), "protonmail-date-boundary-test-"));
   const service = new LocalIndexService(createConfig(dataDir));
 
+  // Days are the computer's own, so the messages are timed by its clock.
+  const today = new Date(2026, 8, 2, 17, 14, 6).toISOString();
+  const yesterday = new Date(2026, 8, 1, 10).toISOString();
+
   try {
     await service.recordSnapshot({
       syncedAt: "2026-09-02T18:00:00.000Z",
@@ -854,7 +858,7 @@ test("dateFrom/dateTo set to the same day includes that day's messages instead o
           messageId: "<today@example.com>", subject: "Today's message",
           from: [{ address: "someone@example.com" }], to: [{ address: "owner@example.com" }],
           cc: [], bcc: [], replyTo: [],
-          date: "2026-09-02T17:14:06.000Z", internalDate: "2026-09-02T17:14:06.000Z",
+          date: today, internalDate: today,
           isRead: false, isStarred: false, flags: [],
           preview: "Today", hasAttachments: false, attachments: [], labels: [],
         },
@@ -863,7 +867,7 @@ test("dateFrom/dateTo set to the same day includes that day's messages instead o
           messageId: "<yesterday@example.com>", subject: "Yesterday's message",
           from: [{ address: "someone@example.com" }], to: [{ address: "owner@example.com" }],
           cc: [], bcc: [], replyTo: [],
-          date: "2026-09-01T10:00:00.000Z", internalDate: "2026-09-01T10:00:00.000Z",
+          date: yesterday, internalDate: yesterday,
           isRead: false, isStarred: false, flags: [],
           preview: "Yesterday", hasAttachments: false, attachments: [], labels: [],
         },
@@ -884,11 +888,11 @@ test("dateFrom/dateTo set to the same day includes that day's messages instead o
     // Regression: dateFrom used to be pushed into the SQL candidate pre-filter raw and
     // compared as a STRING against the full ISO internal_date. A dateFrom with an explicit
     // timezone offset sorts differently than the stored UTC string even when it names an
-    // earlier real instant, so today's 17:14 UTC message was wrongly excluded by a dateFrom
-    // of "2026-09-02T18:00:00+02:00" (= 16:00 UTC, genuinely before it) purely because
-    // "...+02:00" sorts after "...Z" as a string. Normalizing to a real Date comparison fixes
-    // this the same way the dateTo fix above did for its own bound.
-    const tzOffsetDateFrom = await service.search({ dateFrom: "2026-09-02T18:00:00+02:00", limit: 10 });
+    // earlier real instant, because "...+02:00" sorts after "...Z" as a string. Normalizing to a real Date comparison
+    // fixes this the same way the dateTo fix above did for its own bound. Below: one hour before the message, written
+    // with an offset.
+    const hourBefore = `${new Date(Date.parse(today) + 3_600_000).toISOString().slice(0, 19)}+02:00`;
+    const tzOffsetDateFrom = await service.search({ dateFrom: hourBefore, limit: 10 });
     assert.equal(tzOffsetDateFrom.total, 1, "a timezone-offset dateFrom naming an earlier real instant must still include the message");
     assert.equal(tzOffsetDateFrom.emails[0].id, "INBOX::40");
   } finally {

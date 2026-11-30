@@ -46,7 +46,7 @@ test("summarizeCalendarText reports the VEVENT's DTSTART/DTEND, not the VTIMEZON
   assert.doesNotMatch(summary, /19700329T020000|19701025T030000/);
   assert.equal(
     summary,
-    "Project sync | mailto:alice@example.com | Starts 20261012T170000 | Ends 20261012T180000 | Location Room 4",
+    "Project sync | mailto:alice@example.com | Starts 20261012T170000 (Europe/Berlin) | Ends 20261012T180000 (Europe/Berlin) | Location Room 4",
   );
 });
 

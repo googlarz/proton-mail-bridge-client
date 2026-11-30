@@ -10,6 +10,7 @@ import { withAudit, sanitizeAuditValue } from "./audit.js";
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { optionalAddressList, optionalAttachmentList, optionalClearableString, optionalString, parseBodyEdits, requireAddressList, requireString } from "./args.js";
 import { parseEmails, ensureValidEmails, isValidEmail, normalizeBoolean, normalizeLimit, withAccountPrefix, projectFields, optionalBoolean } from "../utils/helpers.js";
+import { parseWhen } from "../utils/dates.js";
 import { ensureMailboxWriteAllowed, resolveRemoteDraftSync, ensureRemoteDraftSyncAllowed, ensureDestructiveConfirmed, ensureSendAllowed, ensureOutboundRecipientsAllowed } from "../utils/runtime-policy.js";
 import type { ToolContext } from "./context.js";
 import type { ToolResult } from "./results.js";
@@ -1047,7 +1048,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
         );
       }
       const sendAt = requireString(args, "sendAt");
-      const sendAtTime = new Date(sendAt).getTime();
+      const sendAtTime = parseWhen(sendAt)?.getTime() ?? Number.NaN;
       if (Number.isNaN(sendAtTime)) {
         throw new McpError(ErrorCode.InvalidParams, `sendAt is not a valid ISO 8601 timestamp: ${sendAt}`);
       }

@@ -20,6 +20,7 @@ import { InvalidArgumentError, isValidEmail, parseEmails } from "./utils/helpers
 import { checkForUpdate } from "./utils/update-check.js";
 import { healthProblems } from "./utils/health.js";
 import { bridgeVersionNote } from "./utils/bridge-version.js";
+import { parseWhen } from "./utils/dates.js";
 import { buildSchedule, defaultSchedulerSystem, findStableAlias, parseTimeOfDay, SCHEDULER_SYSTEMS, type SchedulerSystem } from "./utils/schedule-templates.js";
 import { getClaudeDesktopInstallStatus } from "./scripts/check-claude-desktop.js";
 import { installClaudeDesktopConfig } from "./scripts/install-claude-desktop.js";
@@ -341,7 +342,7 @@ export const COMMAND_SPECS: Record<string, CommandSpec> = {
   "draft-send": { usage: "draft-send <id> [--args '{...}']", description: "Send a saved draft (dryRun etc. via --args)", flags: ["id", "args", "args-file"] },
   "draft-delete": { usage: "draft-delete <id>", description: "Delete a saved draft", flags: ["id"] },
   "draft-thread-reply": { usage: "draft-thread-reply <threadId> (--body <text> | stdin) [--reply-all]", description: "Create a reply draft for a thread", flags: ["id", ...BODY_FLAGS, "reply-all", "all", ...DRAFT_COPY_FLAGS] },
-  "grant-create": { usage: "grant-create --tools <a,b> --recipients <addr|@domain,...> --expires <30m|12h|7d|ISO> [--uses <n>] [--note <text>] [--account <slug|address>]", description: `Give the assistant a narrow, expiring permission to send (tools: ${GRANTABLE_TOOLS.join(", ")}; every To/Cc/Bcc must match; at most ${MAX_GRANT_USES} uses and ${MAX_GRANT_DAYS} days). Honoured only by a server started with PROTONMAIL_DELEGATION=on`, flags: ["tools", "recipients", "expires", "uses", "note", "account"] },
+  "grant-create": { usage: "grant-create --tools <a,b> --recipients <addr|@domain,...> --expires <30m|12h|7d|ISO> [--uses <n>] [--note <text>] [--account <slug|address>]", description: `Give the assistant a narrow, expiring permission to send (tools: ${GRANTABLE_TOOLS.join(", ")}; every To/Cc/Bcc must match; at most ${MAX_GRANT_USES} uses and ${MAX_GRANT_DAYS} days; an --expires date or time without a UTC offset is local time, and a bare date ends the grant as that day starts). Honoured only by a server started with PROTONMAIL_DELEGATION=on`, flags: ["tools", "recipients", "expires", "uses", "note", "account"] },
   "grant-list": { usage: "grant-list [--all] [--account <slug|address>]", description: "List the delegation grants in force (--all also shows used up, expired and revoked ones)", flags: ["all", "account"] },
   "grant-revoke": { usage: "grant-revoke <id> [--account <slug|address>]", description: "Revoke a delegation grant at once", flags: ["account"] },
   tools: { usage: "tools", description: "List every MCP tool exposed by the server", flags: [] },
@@ -2164,14 +2165,12 @@ function grantStores(parsed: ParsedCliArgs, options: { single: boolean }): Array
 
 const GRANT_SPAN_MS = { m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
 
-// "30m", "12h", "7d" from now, or a timestamp (a bare date is midnight UTC).
+// "30m", "12h", "7d" from now, or a timestamp. Without a UTC offset it is local time; a bare date is the start of that day.
 export function parseGrantExpiry(value: string, now = new Date()): Date {
   const span = /^(\d{1,4})([mhd])$/.exec(value.trim());
   const date = span
     ? new Date(now.getTime() + Number(span[1]) * GRANT_SPAN_MS[span[2] as keyof typeof GRANT_SPAN_MS])
-    : /^\d{4}-\d{2}-\d{2}/.test(value.trim())
-      ? new Date(value.trim())
-      : new Date(Number.NaN);
+    : ((/^\d{4}-\d{2}-\d{2}/.test(value.trim()) ? parseWhen(value) : undefined) ?? new Date(Number.NaN));
   if (Number.isNaN(date.getTime())) throw new CliUsageError(`--expires must be like 30m, 12h, 7d or a timestamp such as 2026-11-05T18:00:00Z, got "${value}".`);
   return date;
 }
