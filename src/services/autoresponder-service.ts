@@ -142,11 +142,42 @@ function emptyState(): AutoresponderState {
   return { version: 2, replies: {}, handled: [], daily: { date: "", count: 0 }, sentTotal: 0 };
 }
 
-function parseDate(value: string | undefined, name: string): string | undefined {
-  if (value === undefined || value === "") return undefined;
-  const time = Date.parse(value);
-  if (!Number.isFinite(time)) throw new InvalidArgumentError(`${name} must be a date, for example 2026-12-24 or 2026-12-24T18:00:00+01:00.`);
-  return new Date(time).toISOString();
+// The first instant of a plain date in `timezone` (the host's when unset). Date.parse would give UTC midnight, which west
+// of UTC is still the day before.
+function startOfDay(date: string, timezone: string | undefined): number {
+  const [year, month, day] = date.split("-").map(Number);
+  if (!timezone) return new Date(year, month - 1, day).getTime();
+  const utc = Date.UTC(year, month - 1, day);
+  // Midnight under the offset before and after any clock change that day. Where midnight is skipped, only the later one
+  // falls on the date; where it happens twice, the earlier one does.
+  const candidates = [-86_400_000, 86_400_000].map((shift) => utc - (wallClock(utc + shift, timezone) - (utc + shift))).sort((a, b) => a - b);
+  return candidates.find((time) => new Date(wallClock(time, timezone)).toISOString().startsWith(date)) ?? candidates[1];
+}
+
+/** The clock reading in `timezone` at `time`, written as if it were UTC. */
+function wallClock(time: number, timezone: string | undefined): number {
+  const format = new Intl.DateTimeFormat("en-US", { timeZone: timezone, year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric", hourCycle: "h23" });
+  const parts = Object.fromEntries(format.formatToParts(new Date(time)).map((part) => [part.type, Number(part.value)]));
+  return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+}
+
+// A stored value that is the start of a day keeps meaning that day when the rule's time zone changes.
+function moveStartOfDay(iso: string | undefined, from: string | undefined, to: string | undefined): string | undefined {
+  if (!iso) return iso;
+  const date = new Date(wallClock(Date.parse(iso), from)).toISOString().slice(0, 10);
+  return startOfDay(date, from) === Date.parse(iso) ? new Date(startOfDay(date, to)).toISOString() : iso;
+}
+
+function parseDate(value: string | undefined, name: string, timezone: string | undefined): string | undefined {
+  const text = value?.trim();
+  if (!text) return undefined;
+  const time = Date.parse(text);
+  const plain = PLAIN_DATE.test(text);
+  // Date.parse rolls 2026-02-30 over into March.
+  if (!Number.isFinite(time) || (plain && !new Date(time).toISOString().startsWith(text))) {
+    throw new InvalidArgumentError(`${name} must be a date, for example 2026-12-24 or 2026-12-24T18:00:00+01:00.`);
+  }
+  return new Date(plain ? startOfDay(text, timezone) : time).toISOString();
 }
 
 const WEEKDAYS: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
@@ -567,8 +598,6 @@ function mergePatch(before: AutoresponderRule | undefined, patch: AutoresponderP
     }
   }
   if (patch.backupContact !== undefined) next.backupContact = validateLine(patch.backupContact, "backupContact", 200);
-  if (patch.startsAt !== undefined) next.startsAt = parseDate(patch.startsAt, "startsAt");
-  if (patch.endsAt !== undefined) next.endsAt = parseDate(patch.endsAt, "endsAt");
   if (patch.replyEveryDays !== undefined) {
     if (!Number.isInteger(patch.replyEveryDays) || patch.replyEveryDays < 1 || patch.replyEveryDays > 90) {
       throw new InvalidArgumentError("replyEveryDays must be a whole number from 1 to 90.");
@@ -594,6 +623,13 @@ function mergePatch(before: AutoresponderRule | undefined, patch: AutoresponderP
       next.timezone = patch.timezone;
     }
   }
+  // After the time zone, which a plain date is read in.
+  if (next.timezone !== before?.timezone) {
+    next.startsAt = moveStartOfDay(next.startsAt, before?.timezone, next.timezone);
+    next.endsAt = moveStartOfDay(next.endsAt, before?.timezone, next.timezone);
+  }
+  if (patch.startsAt !== undefined) next.startsAt = parseDate(patch.startsAt, "startsAt", next.timezone);
+  if (patch.endsAt !== undefined) next.endsAt = parseDate(patch.endsAt, "endsAt", next.timezone);
   if (patch.outsideHours !== undefined) next.outsideHours = validateOutsideHours(patch.outsideHours);
   if (patch.dailyLimit !== undefined) {
     if (!Number.isInteger(patch.dailyLimit) || patch.dailyLimit < 1 || patch.dailyLimit > MAX_DAILY_LIMIT) {

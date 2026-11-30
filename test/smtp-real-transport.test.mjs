@@ -14,15 +14,18 @@ import { SMTPService, normalizeSendResult } from "../dist/services/smtp-service.
 // It exists so that a nodemailer upgrade is judged by what goes over the wire (envelope,
 // headers, MIME structure, result shape) and not only by whether the types still compile.
 
-function startFakeSmtp({ rejectRcpt = [], tlsCredentials } = {}) {
+function startFakeSmtp({ rejectRcpt = [], tlsCredentials, startTls = true } = {}) {
   const received = [];
-  const onConnection = (socket) => {
+  const commands = [];
+  // Without implicit TLS the server offers STARTTLS, as Bridge does.
+  const upgradeCredentials = !tlsCredentials && startTls ? selfSignedCredentials() : undefined;
+  const onConnection = (socket, upgraded = false) => {
     let buffer = "";
     let mode = "command"; // command | data | authUser | authPass | authPlain
     let session = { rcpt: [], from: undefined, auth: undefined, data: "" };
     const say = (line) => socket.write(`${line}\r\n`);
-    say("220 fake.example ESMTP");
-    socket.on("data", (chunk) => {
+    if (!upgraded) say("220 fake.example ESMTP");
+    const onData = (chunk) => {
       buffer += chunk.toString("latin1");
       for (;;) {
         if (mode === "data") {
@@ -44,9 +47,16 @@ function startFakeSmtp({ rejectRcpt = [], tlsCredentials } = {}) {
         if (mode === "authPass") { session.auth.pass = Buffer.from(line, "base64").toString(); mode = "command"; say("235 2.7.0 Authentication successful"); continue; }
         if (mode === "authPlain") { const [, user, pass] = Buffer.from(line, "base64").toString().split("\0"); session.auth = { user, pass }; mode = "command"; say("235 2.7.0 Authentication successful"); continue; }
         const [verb, ...rest] = line.split(" ");
+        commands.push(verb.toUpperCase());
         const arg = rest.join(" ");
         switch (verb.toUpperCase()) {
-          case "EHLO": say("250-fake.example"); say("250-AUTH PLAIN LOGIN"); say("250 8BITMIME"); break;
+          case "EHLO": say("250-fake.example"); if (upgradeCredentials && !upgraded) say("250-STARTTLS"); say("250-AUTH PLAIN LOGIN"); say("250 8BITMIME"); break;
+          case "STARTTLS":
+            if (!upgradeCredentials) { say("502 5.5.2 Command not recognized"); break; }
+            say("220 2.0.0 Ready to start TLS");
+            socket.removeListener("data", onData);
+            onConnection(new tls.TLSSocket(socket, { isServer: true, ...upgradeCredentials }), true);
+            return;
           case "HELO": say("250 fake.example"); break;
           case "AUTH":
             if (/^PLAIN/i.test(arg)) { const inline = arg.split(" ")[1]; if (inline) { const [, user, pass] = Buffer.from(inline, "base64").toString().split("\0"); session.auth = { user, pass }; say("235 2.7.0 Authentication successful"); } else { mode = "authPlain"; say("334 "); } }
@@ -65,10 +75,11 @@ function startFakeSmtp({ rejectRcpt = [], tlsCredentials } = {}) {
           default: say("502 5.5.2 Command not recognized");
         }
       }
-    });
+    };
+    socket.on("data", onData);
   };
-  const server = tlsCredentials ? tls.createServer(tlsCredentials, onConnection) : net.createServer(onConnection);
-  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, received, port: server.address().port })));
+  const server = tlsCredentials ? tls.createServer(tlsCredentials, (socket) => onConnection(socket)) : net.createServer((socket) => onConnection(socket));
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, received, commands, port: server.address().port })));
 }
 
 // A throwaway self-signed certificate, made at test time (nothing secret is committed).
@@ -190,6 +201,19 @@ test("a certificate that is NOT on loopback is still verified (the relaxation is
       (error) => /self[- ]signed|certificate|altnames|unable to verify/i.test(String(error?.message)) || /CERT|SELF_SIGNED|ESOCKET/.test(String(error?.code)),
     );
   } finally {
+    server.close();
+  }
+});
+
+test("a server without STARTTLS never receives the password", async () => {
+  const { server, received, commands, port } = await startFakeSmtp({ startTls: false });
+  const smtp = service(port);
+  try {
+    await assert.rejects(smtp.sendEmail({ to: ["anna@example.com"], subject: "s", body: "b", appendSignature: false }), /STARTTLS/i);
+    assert.equal(commands.includes("AUTH"), false);
+    assert.equal(received.length, 0);
+  } finally {
+    await smtp.close();
     server.close();
   }
 });

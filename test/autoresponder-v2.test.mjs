@@ -34,7 +34,7 @@ const collect = () => {
 test("rules decide, first match wins: a VIP gets another text, a domain a draft, a list nothing", async () => {
   await withService(async (service) => {
     await service.set({
-      enabled: true, body: "Away until {endsAt}.", endsAt: "2027-01-04T00:00:00Z",
+      enabled: true, body: "Away until {endsAt}.", endsAt: "2027-01-04T00:00:00Z", timezone: "UTC",
       rules: [
         { name: "boss", from: ["boss@example.com"], action: "reply", body: "Hi {senderFirstName}, urgent? Call my mobile." },
         { name: "client", from: ["*@client.example"], action: "draft" },
@@ -132,7 +132,7 @@ test("outsideHours: active at night and on weekends, not during working hours, i
 });
 
 test("placeholders are filled and unknown braces stay", () => {
-  const rule = { enabled: true, subject: "", body: "", replyEveryDays: 7, updatedAt: "", startsAt: "2026-12-24T00:00:00Z", endsAt: "2027-01-04T00:00:00Z" };
+  const rule = { enabled: true, subject: "", body: "", replyEveryDays: 7, updatedAt: "", startsAt: "2026-12-24T00:00:00Z", endsAt: "2027-01-04T00:00:00Z", timezone: "UTC" };
   assert.equal(
     renderText("Hi {senderFirstName} ({senderAddress}), re: {subject}. Back {endsAt}. {unknown}", rule, mail({ subject: "Re: Budget", from: [{ address: "al@x.org", name: "Al B" }] })),
     "Hi Al (al@x.org), re: Budget. Back 4 January 2027. {unknown}",
@@ -177,7 +177,7 @@ test("the log and summary say who wrote, what happened and why; a repeat is not 
 test("preview judges recent mail as if the rule were on, and records nothing", async () => {
   await withService(async (service) => {
     assert.deepEqual(await service.preview([mail()], OWN, {}, NOW), [], "no rule yet");
-    await service.set({ body: "Away until {endsAt}.", endsAt: "2027-01-04T00:00:00Z", rules: [{ name: "alice", from: ["alice@example.com"], action: "draft" }] });
+    await service.set({ body: "Away until {endsAt}.", endsAt: "2027-01-04T00:00:00Z", timezone: "UTC", rules: [{ name: "alice", from: ["alice@example.com"], action: "draft" }] });
     const decisions = await service.preview([mail({ internalDate: "2020-01-01T00:00:00Z", date: "2020-01-01T00:00:00Z" }), mail({ id: "n", messageId: "<n>", isAutomated: true })], OWN, {}, NOW);
     const byId = Object.fromEntries(decisions.map((d) => [d.id, d]));
     assert.equal(byId["INBOX::1"].outcome, "draft");
@@ -200,5 +200,24 @@ test("mail that tries to steer an AI gets no automatic reply", async () => {
     assert.deepEqual(outcome.replied, ["fine"]);
     assert.ok(outcome.skipped.some((entry) => entry.id === "evil" && entry.reason === "suspicious"));
     assert.equal(sent.length, 1);
+  });
+});
+
+test("a plain start or end date is midnight in the rule's time zone, whichever order they are set in", async () => {
+  await withService(async (service) => {
+    const set = await service.set({ body: "x", startsAt: "2027-01-04", endsAt: "2027-01-08", timezone: "America/Denver" });
+    assert.equal(set.startsAt, "2027-01-04T07:00:00.000Z");
+    assert.equal(set.endsAt, "2027-01-08T07:00:00.000Z");
+    assert.equal((await service.set({ startsAt: "2027-01-04", timezone: "Pacific/Kiritimati" })).startsAt, "2027-01-03T10:00:00.000Z");
+    // A full timestamp is taken as written.
+    assert.equal((await service.set({ startsAt: "2027-01-04T12:00:00Z" })).startsAt, "2027-01-04T12:00:00.000Z");
+    // A day whose midnight the clocks skip starts at the change, still on that date.
+    assert.equal((await service.set({ timezone: "America/Santiago", startsAt: "2026-09-06" })).startsAt, "2026-09-06T04:00:00.000Z");
+    // A later change of time zone keeps the date.
+    await service.set({ timezone: "Europe/Warsaw", startsAt: "2026-12-24", endsAt: "2027-01-08" });
+    assert.equal((await service.set({ timezone: "America/New_York" })).startsAt, "2026-12-24T05:00:00.000Z");
+    await assert.rejects(service.set({ startsAt: "2027-02-30" }), /must be a date/);
+    // No time zone on the rule: the host's.
+    assert.equal((await service.set({ timezone: "", startsAt: "2027-01-05" })).startsAt, new Date(2027, 0, 5).toISOString());
   });
 });

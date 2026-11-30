@@ -4,6 +4,17 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Security
+
+- **A pinned certificate (`PROTONMAIL_TLS_CA_FILE`) is now verified on `127.0.0.1`, `localhost` and `::1` too.** It was silently ignored there, because loopback connections skipped verification first, so a different program listening on Bridge's port would have been given the Bridge password. If you set the variable and the file is not the certificate Bridge presents, the connection now fails: export the certificate from Bridge again. Without the variable nothing changes. A host listed in `PROTONMAIL_TLS_INSECURE_HOSTS` stays unverified.
+- **SMTP without implicit TLS now requires STARTTLS.** A server that did not offer it could be sent the password in plaintext. IMAP already required it.
+
+### Fixed
+
+- **Automatic replies: a plain `startsAt` / `endsAt` date (`2027-01-04`) is midnight in the rule's time zone** (the computer's when none is set), not midnight UTC. West of UTC an out-of-office ended the afternoon before and its reply named the previous day. Dates already stored are not rewritten: set them again.
+
+All three reported by @Dread63.
+
 ## [2.21.1] — 2026-11-30
 
 ### Changed

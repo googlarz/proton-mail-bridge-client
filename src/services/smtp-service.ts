@@ -271,6 +271,8 @@ export class SMTPService {
         host: this.config.smtp.host,
         port: this.config.smtp.port,
         secure: this.secure,
+        // Never send the password in plaintext: without implicit TLS the server has to offer STARTTLS.
+        requireTLS: !this.secure,
         auth: {
           user: this.config.smtp.username,
           pass: this.config.smtp.password,

@@ -349,10 +349,10 @@ export function buildConfigFromEnv(): ProtonMailConfig {
   const embeddings = parseEmbeddingsEnv();
 
   logger.setDebugMode(debug);
-  if (isLocalBridgeHost(smtpHost)) {
+  if (isLocalBridgeHost(smtpHost) && !process.env.PROTONMAIL_TLS_CA_FILE?.trim()) {
     logger.warn("TLS verification is disabled for local Bridge SMTP connections.", "MCPServer", { host: smtpHost });
   }
-  if (isLocalBridgeHost(imapHost)) {
+  if (isLocalBridgeHost(imapHost) && !process.env.PROTONMAIL_TLS_CA_FILE?.trim()) {
     logger.warn("TLS verification is disabled for local Bridge IMAP connections.", "MCPServer", { host: imapHost });
   }
   const insecureHosts = parseHostList(process.env.PROTONMAIL_TLS_INSECURE_HOSTS);
