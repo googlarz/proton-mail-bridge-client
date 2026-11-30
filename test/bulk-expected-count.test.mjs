@@ -33,7 +33,7 @@ async function withServer(fn) {
   const config = {
     smtp, imap, dataDir, debug: false, cacheEnabled: true, analyticsEnabled: true, autoSync: false, syncInterval: 5,
     accounts: [{ address: "owner@example.com", slug: "owner-example-com", imap, smtp, dataDir }],
-    runtime: { readOnly: false, allowSend: true, allowRemoteDraftSync: true, allowedActions: ["move", "delete", "trash", "star", "mark_read"], startupSync: false,
+    runtime: { readOnly: false, allowSend: true, allowRemoteDraftSync: true, allowedActions: ["move", "archive", "delete", "trash", "star", "mark_read"], startupSync: false,
       autoSyncFolder: "INBOX", autoSyncFull: false, autoSyncLimitPerFolder: 25, idleWatchEnabled: false, idleMaxSeconds: 30,
       confirmDestructive: false, allowEmptyFolder: false, restrictOutboundToSelf: false, maxInlineBytes: 40960, opDelayMs: 0 },
   };

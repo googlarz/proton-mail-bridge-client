@@ -91,16 +91,20 @@ export async function handleTemplateAndReminderTool(name: string, args: Record<s
       const enabled = optionalBoolean(args.enabled);
       const existing = (await target.autoresponderService.get()).rule;
       const deps = target.autoresponderDeps();
-      if (enabled === true) {
-        if (!deps.canSend && !deps.canDraft) {
-          throw new McpError(ErrorCode.InvalidParams, "This server can neither send mail nor write drafts under the current runtime policy, so an automatic reply could do nothing.");
-        }
+      if (enabled === true && !deps.canSend && !deps.canDraft) {
+        throw new McpError(ErrorCode.InvalidParams, "This server can neither send mail nor write drafts under the current runtime policy, so an automatic reply could do nothing.");
+      }
+      // Read-only: only switching it off may change the stored reply.
+      if (enabled !== false) ensureMailboxWriteAllowed(config.runtime);
+      // Switched on by this call, or already on and being changed.
+      if (enabled ?? existing?.enabled === true) {
         // Whether it could send: the server may, and the default reply or a rule is set to send.
         const mode = optionalString(args, "mode") ?? existing?.mode;
         const rules = Array.isArray(args.rules) ? (args.rules as Array<{ action?: string }>) : existing?.rules;
         const couldSend = deps.canSend && (mode !== "draft" || (rules ?? []).some((rule) => rule.action === "reply"));
         if (couldSend) {
-          ensureDestructiveConfirmed(config.runtime, normalizeBoolean(args.confirmed, false), `Switch on the automatic reply of ${target.account.address}: it will send mail without asking each time`);
+          const change = existing?.enabled === true ? "Change the switched-on automatic reply of" : "Switch on the automatic reply of";
+          ensureDestructiveConfirmed(config.runtime, normalizeBoolean(args.confirmed, false), `${change} ${target.account.address}: it will send mail without asking each time`);
         }
       }
       // The person was asked about the reply this makes of the stored one: refused if it makes another one now.

@@ -163,7 +163,8 @@ async function isStale(lockPath: string): Promise<boolean> {
 // exclusivity — reintroducing the exact lost-update race this exists to
 // prevent).
 async function acquire(lockPath: string): Promise<string> {
-  await mkdir(dirname(lockPath), { recursive: true });
+  // A lock is often the first thing written, so it may be what creates the data directory: owner-only.
+  await mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
   const deadline = Date.now() + LOCK_ACQUIRE_TIMEOUT_MS;
   const token = `${process.pid}-${randomUUID()}`;
 

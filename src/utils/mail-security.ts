@@ -243,15 +243,17 @@ export class MailTaint {
 
 // Tools that send mail or change what happens to it without a person looking at each case.
 export const TAINT_GATED_TOOLS = new Set([
-  "send_email", "reply_to_email", "reply_all_email", "forward_email", "send_draft", "schedule_draft", "respond_to_invite",
-  "unsubscribe_sender", "delete_email", "delete_thread", "bulk_delete", "empty_folder", "delete_folder", "set_rule", "set_autoresponder",
+  "send_email", "send_test_email", "reply_to_email", "reply_all_email", "forward_email", "send_draft", "schedule_draft", "respond_to_invite",
+  "unsubscribe_sender", "trash_email", "delete_email", "delete_thread", "bulk_delete", "empty_folder", "delete_folder", "set_rule", "set_autoresponder",
   // A vip tag changes the autoresponder text for that sender.
   "set_contact", "import_contacts",
 ]);
 
-// Tools that only act for some arguments: apply_rules runs its rules when dryRun is false (it previews otherwise), and the
-// batch tools are gated for the actions that destroy.
+// Tools that only act for some arguments: apply_rules runs its rules when dryRun is false (it previews otherwise), the
+// batch tools are gated for the actions that destroy, and the flag tools when they add \Deleted.
 const DESTRUCTIVE_ACTIONS = new Set(["delete", "trash"]);
+export const FLAG_TOOLS = new Set(["update_message_flags", "bulk_update_flags", "flag_thread"]);
+export const addsDeletedFlag = (flags: unknown): boolean => Array.isArray(flags) && flags.some((flag) => String(flag).toLowerCase() === "\\deleted");
 
 /**
  * Whether this call is one the confirmation gate applies to after a high-risk message was read. A preview or a switch-off
@@ -264,6 +266,7 @@ export function isGatedAction(name: string, args: Record<string, unknown>, decla
   if (name === "batch_email_action" || name === "apply_thread_action") {
     return typeof args.action === "string" && DESTRUCTIVE_ACTIONS.has(args.action.trim()) && !(declared.has("dryRun") && normalizeBoolean(args.dryRun, false));
   }
+  if (FLAG_TOOLS.has(name)) return addsDeletedFlag(args.flagsToAdd) && !(declared.has("dryRun") && normalizeBoolean(args.dryRun, false));
   if (!TAINT_GATED_TOOLS.has(name)) return false;
   if (declared.has("dryRun") && normalizeBoolean(args.dryRun, false)) return false;
   if (declared.has("enabled") && optionalBoolean(args.enabled) === false) return false;

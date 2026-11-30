@@ -144,7 +144,7 @@ test("import_email goes to the account named by the argument or the folder prefi
     for (const key of ["emailId", "sourceEmailId", "targetEmailId"]) {
       assert.ok(parsed[key].startsWith(`${work.account.slug}::`), `${key} is prefixed: ${parsed[key]}`);
     }
-  }, ["delete", "move"]);
+  }, ["delete", "move", "archive"]);
 });
 
 test("every tool that names a message answers with the account's prefix on a non-primary account", async () => {

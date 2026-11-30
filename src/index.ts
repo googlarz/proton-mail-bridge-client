@@ -837,6 +837,8 @@ async function runUnconfigured(): Promise<void> {
 }
 
 export async function main(): Promise<void> {
+  // An unknown tool profile aborts here, also for a server without credentials (it lists tools too).
+  resolveToolset();
   let config: ProtonMailConfig;
   try {
     config = buildConfigFromEnv();

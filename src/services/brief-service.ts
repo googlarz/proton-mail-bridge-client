@@ -41,7 +41,7 @@ export class BriefStore {
     const next: BriefState = slugs
       ? { ...state, byAccount: { ...(state.byAccount ?? {}), ...Object.fromEntries(slugs.map((slug) => [slug, at])) } }
       : { lastAt: at };
-    await mkdir(dirname(this.path), { recursive: true });
+    await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
     await writeFileAtomic(this.path, JSON.stringify(next, null, 2));
   }
 

@@ -15,8 +15,10 @@ export const AUDIT_MAX_DEPTH = 8;
 // many names (body, markdownBody, htmlBody, a draft's notes, the find/replace of body edits, a raw .eml...), so
 // every one of them is redacted by key; credential-like keys are caught by pattern.
 export const AUDIT_REDACTED_KEYS = new Set([
-  "body", "html", "text", "htmlBody", "textBody", "markdownBody", "customMessage", "notes", "bodyEdits",
+  "body", "bodies", "html", "text", "htmlBody", "textBody", "markdownBody", "customMessage", "notes", "bodyEdits",
   "raw", "rawBase64", "base64", "content", "find", "replace", "signature",
+  // Text typed for outgoing mail or about it: the autoresponder's note, a forward's note, an invite comment.
+  "outgoingNote", "comment", "forwardNote", "note",
   // Parts of a received message that a tool result could carry: a preview or attachment text can hold a code or a secret.
   "preview", "snippet", "attachmentText", "latestPreview",
 ]);

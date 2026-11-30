@@ -53,7 +53,7 @@ export class SyncLeader {
         return true;
       }
       this.holding = false;
-      mkdirSync(this.dataDir, { recursive: true });
+      mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
           writeFileSync(this.path, JSON.stringify(this.lease()), { flag: "wx", mode: 0o600 });

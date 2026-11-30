@@ -164,6 +164,8 @@ proton-mail-bridge-client delete-folder Folders/Bills
 proton-mail-bridge-client empty-folder Trash --confirmed
 ```
 
+`trash`, `delete`, `delete-folder` and `empty-folder` follow `PROTONMAIL_APPROVAL`: with `require`
+they are refused, since the command line cannot show you the question.
 `empty-folder` permanently deletes every message in the folder and only runs when
 `PROTONMAIL_ALLOW_EMPTY_FOLDER=true` and `--confirmed` is given; without `--confirmed` it returns
 a preview.

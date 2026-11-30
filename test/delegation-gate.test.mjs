@@ -296,8 +296,8 @@ test("a grant never covers anything but the six sending tools, and does not wide
       assert.equal(result.isError, true, `${name}: ${text(result)}`);
       assert.equal(asked.length, before + 1, `${name} still asks the person`);
     }
-    // trash is a mailbox action the list leaves out: still refused by the allowed-actions policy.
-    refused(await call("trash_email", { emailId: DETAIL.id }), /disabled by the current runtime policy/);
+    // archive is a mailbox action the list leaves out (and nobody is asked about it): refused by the allowed-actions policy.
+    refused(await call("archive_email", { emailId: DETAIL.id }), /disabled by the current runtime policy/);
     assert.deepEqual(await used(), [0]);
   });
 });

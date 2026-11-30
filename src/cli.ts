@@ -15,7 +15,7 @@ import { isLikelyAuthenticationError, isLikelyCertificateError, isLikelyConnecti
 import type { AccountConfig, EmailSummary, ProtonMailConfig, SearchEmailsInput } from "./types/index.js";
 import { GrantService, grantStatus, type Grant } from "./services/grant-service.js";
 import { GRANTABLE_TOOLS, MAX_GRANT_DAYS, MAX_GRANT_USES } from "./utils/delegation.js";
-import { ensureDestructiveConfirmed, ensureEmailActionAllowed, ensureMailboxWriteAllowed, sanitizeRuntimeConfig } from "./utils/runtime-policy.js";
+import { ensureMailboxWriteAllowed, sanitizeRuntimeConfig } from "./utils/runtime-policy.js";
 import { InvalidArgumentError, isValidEmail, parseEmails } from "./utils/helpers.js";
 import { checkForUpdate } from "./utils/update-check.js";
 import { healthProblems } from "./utils/health.js";
@@ -1523,14 +1523,13 @@ async function runRenameFolder(parsed: ParsedCliArgs): Promise<void> {
 async function runDeleteFolder(parsed: ParsedCliArgs): Promise<void> {
   const path = parsed.positionals[0] || getStringFlag(parsed.flags, "path");
   if (!path) throw new Error("delete-folder requires a path argument");
-  const wantJson = isTruthyFlag(parsed.flags.json);
-  await withServices(async ({ config, imapService, auditService }) => {
-    // Same bypass as runDelete's identical gap — see its comment.
-    ensureEmailActionAllowed(config.runtime, "delete");
-    ensureDestructiveConfirmed(config.runtime, isTruthyFlag(parsed.flags.confirmed), `Permanently delete folder and all messages in it: ${path}`);
-    const result = await withAudit(auditService, "delete_folder", { path }, () => imapService.deleteFolder(path));
-    process.stdout.write(wantJson ? json(result) : `Deleted folder: ${result.path}\n`);
-  });
+  // Through the delete_folder handler, so the policy, the confirmation and PROTONMAIL_APPROVAL apply as for delete.
+  await runToolShortcut(
+    parsed,
+    "delete_folder",
+    { path, confirmed: isTruthyFlag(parsed.flags.confirmed) || undefined },
+    (result) => `Deleted folder: ${result.path}\n`,
+  );
 }
 
 async function runEmptyFolder(parsed: ParsedCliArgs): Promise<void> {

@@ -45,19 +45,28 @@ export function readEnvValue(name: string): string | undefined {
   return readFileSync(filePath, "utf8").trim();
 }
 
+const TRUE_VALUES = ["1", "true", "yes", "on"];
+const FALSE_VALUES = ["0", "false", "no", "off"];
+
+// A typo in a safety switch (PROTONMAIL_READ_ONLY=ture) must stop the start, not quietly become the default.
 export function parseBooleanEnv(name: string, defaultValue: boolean): boolean {
   const raw = process.env[name]?.trim().toLowerCase();
-  if (!raw) {
+  // An unfilled "${user_config...}" from a host that did not substitute it is "not set", not a typo to fail on.
+  if (!raw || raw.startsWith("${")) {
     return defaultValue;
   }
 
-  if (["1", "true", "yes", "on"].includes(raw)) {
+  if (TRUE_VALUES.includes(raw)) {
     return true;
   }
-  if (["0", "false", "no", "off"].includes(raw)) {
+  if (FALSE_VALUES.includes(raw)) {
     return false;
   }
-  return defaultValue;
+  // DEBUG is a name other tools use too ("DEBUG=express:*"), so a value meant for them is left alone.
+  if (name === "DEBUG") {
+    return defaultValue;
+  }
+  throw new Error(`${name} must be one of: ${[...TRUE_VALUES, ...FALSE_VALUES].join(", ")}, or empty (got "${raw}").`);
 }
 
 export function parseIntegerEnv(
@@ -164,7 +173,8 @@ export function parseAllowedActionsEnv(name: string): EmailAction[] {
 // own Bridge-generated password but keeps the SAME host/ports as the primary connection,
 // and the IMAP/SMTP username for a split address is the address itself. Any of
 // imapHost/imapPort/imapSecure/imapUsername/smtpHost/smtpPort/smtpSecure/smtpUsername may
-// still be overridden explicitly for setups that don't follow that default.
+// still be overridden explicitly for setups that don't follow that default (also imapPassword, smtpPassword,
+// passwordFile, passwordCommand and autoSyncFolder); any other key or a value of the wrong type is an error.
 // Example: [{"address":"me@pm.me","password":"..."},{"address":"me@example.com","password":"...","imapUsername":"me@example.com"}]
 export function parseAdditionalAccountsEnv(primary: AccountConfig): AccountConfig[] {
   const raw = process.env.PROTONMAIL_ACCOUNTS_JSON?.trim();
@@ -192,6 +202,7 @@ export function parseAdditionalAccountsEnv(primary: AccountConfig): AccountConfi
       throw new Error(`PROTONMAIL_ACCOUNTS_JSON[${index}] must be an object.`);
     }
     const value = entry as Record<string, unknown>;
+    checkAccountFields(value, index);
     const address = typeof value.address === "string" ? value.address.trim() : "";
     if (!address || !isValidEmail(address)) {
       throw new Error(`PROTONMAIL_ACCOUNTS_JSON[${index}].address must be a valid email address.`);
@@ -248,6 +259,28 @@ export function parseAdditionalAccountsEnv(primary: AccountConfig): AccountConfi
   });
 }
 
+const ACCOUNT_STRING_FIELDS = ["address", "password", "passwordFile", "passwordCommand", "imapHost", "imapUsername", "imapPassword", "smtpHost", "smtpUsername", "smtpPassword", "autoSyncFolder"];
+const ACCOUNT_PORT_FIELDS = ["imapPort", "smtpPort"];
+const ACCOUNT_BOOLEAN_FIELDS = ["imapSecure", "smtpSecure"];
+
+// A misspelt key or a quoted number was ignored and the primary account's setting used instead, so both abort.
+function checkAccountFields(value: Record<string, unknown>, index: number): void {
+  for (const [key, field] of Object.entries(value)) {
+    const where = `PROTONMAIL_ACCOUNTS_JSON[${index}].${key}`;
+    if (ACCOUNT_STRING_FIELDS.includes(key)) {
+      if (typeof field !== "string") throw new Error(`${where} must be a string.`);
+    } else if (ACCOUNT_PORT_FIELDS.includes(key)) {
+      if (!Number.isInteger(field) || (field as number) < 1 || (field as number) > 65_535) {
+        throw new Error(`${where} must be an integer between 1 and 65535 (a number, without quotes).`);
+      }
+    } else if (ACCOUNT_BOOLEAN_FIELDS.includes(key)) {
+      if (typeof field !== "boolean") throw new Error(`${where} must be true or false (without quotes).`);
+    } else {
+      throw new Error(`${where} is not a known field. Known fields: ${[...ACCOUNT_STRING_FIELDS, ...ACCOUNT_PORT_FIELDS, ...ACCOUNT_BOOLEAN_FIELDS].join(", ")}.`);
+    }
+  }
+}
+
 // An additional account's Bridge password: inline, or read from a file / a command so it need not sit in the
 // client config (same idea as PROTONMAIL_PASSWORD_FILE / _COMMAND for the primary account).
 export function readAccountPassword(value: Record<string, unknown>, index: number): string {
@@ -274,14 +307,17 @@ export function readAccountPassword(value: Record<string, unknown>, index: numbe
 // PROTONMAIL_EMBEDDINGS_URL turns on semantic search over the local index; unset, nothing about it runs. A host other
 // than this machine is refused unless PROTONMAIL_EMBEDDINGS_ALLOW_REMOTE=true, since every indexed message's text goes there.
 export function parseEmbeddingsEnv(): EmbeddingsConfig | undefined {
+  const allowRemote = parseBooleanEnv("PROTONMAIL_EMBEDDINGS_ALLOW_REMOTE", false);
   const raw = process.env.PROTONMAIL_EMBEDDINGS_URL?.trim();
   if (!raw) {
     return undefined;
   }
-  const allowRemote = parseBooleanEnv("PROTONMAIL_EMBEDDINGS_ALLOW_REMOTE", false);
   const { url, api } = checkEmbeddingsEndpoint(raw, allowRemote);
   if (allowRemote && !isLocalBridgeHost(new URL(url).hostname.replace(/^\[|\]$/g, ""))) {
     logger.warn("Semantic search sends mail text to an embedding endpoint on another host (PROTONMAIL_EMBEDDINGS_ALLOW_REMOTE).", "MCPServer", { url });
+    if (new URL(url).protocol === "http:") {
+      logger.warn("The remote embedding endpoint uses plain http, so mail text crosses the network unencrypted (PROTONMAIL_EMBEDDINGS_URL).", "MCPServer", { url });
+    }
   }
   return { url, api, model: process.env.PROTONMAIL_EMBEDDINGS_MODEL?.trim() || "nomic-embed-text", allowRemote };
 }
@@ -316,6 +352,9 @@ export function buildConfigFromEnv(): ProtonMailConfig {
   validatePortEnv("PROTONMAIL_IMAP_PORT");
   const imapPort = parseIntegerEnv("PROTONMAIL_IMAP_PORT", 1143, 1, 65_535);
   const debug = parseBooleanEnv("DEBUG", false);
+  // Read where they are used; checked here too, so a typo stops the start like the other switches.
+  parseBooleanEnv("PROTONMAIL_DEBUG", false);
+  parseBooleanEnv("PROTONMAIL_ALLOW_UNSAFE_HTML", false);
   const mode = parseSafetyModeEnv("PROTONMAIL_MODE");
   const preset = mode ? SAFETY_MODES[mode] : {};
   const readOnly = (preset.readOnly ?? false) || parseBooleanEnv("PROTONMAIL_READ_ONLY", false);
@@ -372,6 +411,13 @@ export function buildConfigFromEnv(): ProtonMailConfig {
     dataDir,
   };
   const accounts: AccountConfig[] = [primaryAccount, ...parseAdditionalAccountsEnv(primaryAccount)];
+  if (process.env.PROTONMAIL_TLS_CA_FILE?.trim()) {
+    for (const host of new Set(accounts.flatMap((account) => [account.imap.host, account.smtp.host]))) {
+      if (insecureHosts.includes(host.trim().toLowerCase())) {
+        logger.warn("The pinned certificate (PROTONMAIL_TLS_CA_FILE) is not used for this host: PROTONMAIL_TLS_INSECURE_HOSTS overrides it.", "MCPServer", { host });
+      }
+    }
+  }
 
   return {
     smtp: primarySmtp,

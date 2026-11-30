@@ -4259,6 +4259,30 @@ export class SimpleIMAPService {
     }
   }
 
+  // Moving a message into the Archive folder is archiving it; same idea as isTrashFolder.
+  async isArchiveFolder(path: string): Promise<boolean | undefined> {
+    return this.isRoleFolder(path, "\\Archive", ["archive", "inbox.archive"]);
+  }
+
+  // The folders restore_email may take a message out of under the "restore" permission alone: Trash, Spam and Archive.
+  async isRestoreSourceFolder(path: string): Promise<boolean> {
+    return (await this.isTrashFolder(path)) === true || (await this.isArchiveFolder(path)) === true || (await this.isRoleFolder(path, "\\Junk", ["spam", "junk"])) === true;
+  }
+
+  private async isRoleFolder(path: string, specialUse: string, standardNames: string[]): Promise<boolean | undefined> {
+    const normalize = (value: string) => trimSlashes(value.trim()).trim().toLowerCase();
+    const wanted = normalize(path);
+    if (standardNames.includes(wanted)) {
+      return true;
+    }
+    try {
+      const folder = (await this.getFolderStructure()).find((entry) => entry.specialUse === specialUse);
+      return folder !== undefined && normalize(folder.path) === wanted;
+    } catch {
+      return undefined;
+    }
+  }
+
   private async resolveSpecialFolder(
     specialUse: string,
     fallbacks: string[],

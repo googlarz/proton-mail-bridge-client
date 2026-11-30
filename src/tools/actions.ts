@@ -10,31 +10,59 @@ import { DraftStoreService, draftSyncFingerprint } from "../services/draft-store
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { ensureEmailActionAllowed } from "../utils/runtime-policy.js";
 import { type ProtonRuntimeConfig, type DraftRecord, type EmailAction, type CitationSource, type BatchActionEntry, type BatchActionResult } from "../types/index.js";
-// Moving a message into the Trash folder is trashing it: trash_email is literally a move there. The move tools
-// therefore need the "trash" permission as well as "move" when the destination is the Trash folder, or an
-// ALLOWED_ACTIONS list that leaves out "trash" could be sidestepped by moving to Trash instead.
+type MoveTargetImap = { isTrashFolder(path: string): Promise<boolean | undefined>; isArchiveFolder(path: string): Promise<boolean | undefined> };
+
+// Moving a message into the Trash folder is trashing it (trash_email is literally a move there), and moving it into the
+// Archive folder is archiving it. The move tools therefore need that permission as well as "move" for those destinations,
+// or an ALLOWED_ACTIONS list that leaves out "trash" or "archive" could be sidestepped by moving there instead.
 export async function ensureMoveTargetAllowed(
   runtime: ProtonRuntimeConfig,
-  imap: { isTrashFolder(path: string): Promise<boolean | undefined> } | Array<{ isTrashFolder(path: string): Promise<boolean | undefined> }>,
+  imap: MoveTargetImap | MoveTargetImap[],
   targetFolder: string | undefined,
 ): Promise<void> {
   if (!targetFolder) return;
-  // A call that can span accounts is checked against every account's own Trash folder: their names may differ.
+  const accounts = Array.isArray(imap) ? imap : [imap];
+  await ensureRoleTargetAllowed(runtime, "trash", "Trash", targetFolder, accounts.map((account) => () => account.isTrashFolder(targetFolder)));
+  if (!runtime.allowedActions.includes("archive")) {
+    await ensureRoleTargetAllowed(runtime, "archive", "Archive", targetFolder, accounts.map((account) => () => account.isArchiveFolder(targetFolder)));
+  }
+}
+
+// A call that can span accounts is checked against every account's own folder: their names may differ.
+async function ensureRoleTargetAllowed(
+  runtime: ProtonRuntimeConfig,
+  action: EmailAction,
+  role: string,
+  targetFolder: string,
+  checks: Array<() => Promise<boolean | undefined>>,
+): Promise<void> {
   let unknown = false;
-  for (const candidate of Array.isArray(imap) ? imap : [imap]) {
-    const isTrash = await candidate.isTrashFolder(targetFolder);
-    if (isTrash) {
-      ensureEmailActionAllowed(runtime, "trash");
+  for (const check of checks) {
+    const matches = await check();
+    if (matches) {
+      ensureEmailActionAllowed(runtime, action);
       return;
     }
-    if (isTrash === undefined) unknown = true;
+    if (matches === undefined) unknown = true;
   }
-  // Not being able to tell must not open a way round the permission: with "trash" not allowed, refuse.
-  if (unknown && !runtime.allowedActions.includes("trash")) {
+  // Not being able to tell must not open a way round the permission: with the action not allowed, refuse.
+  if (unknown && !runtime.allowedActions.includes(action)) {
     throw new McpError(
       ErrorCode.InternalError,
-      `Cannot tell whether ${targetFolder} is the Trash folder (the folder list could not be read), and the trash action is not allowed. Try again when Bridge answers.`,
+      `Cannot tell whether ${targetFolder} is the ${role} folder (the folder list could not be read), and the ${action} action is not allowed. Try again when Bridge answers.`,
     );
+  }
+}
+
+// restore takes mail back out of Trash, Spam or Archive. Out of any other folder it is a plain move and needs that permission.
+export async function ensureRestoreSourceAllowed(
+  runtime: ProtonRuntimeConfig,
+  imap: { isRestoreSourceFolder(path: string): Promise<boolean> },
+  emailIds: string[],
+): Promise<void> {
+  if (runtime.allowedActions.includes("move")) return;
+  for (const folder of new Set(emailIds.map((emailId) => parseEmailId(emailId).folder))) {
+    if (!(await imap.isRestoreSourceFolder(folder))) ensureEmailActionAllowed(runtime, "move");
   }
 }
 
