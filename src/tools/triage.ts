@@ -1,3 +1,4 @@
+import { isTrashPath } from "../utils/mail-security.js";
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import type { AccountBundle } from "../services/account-manager.js";
 import type { AppliedItem, PlanAction, PlanItem } from "../services/triage-plan-service.js";
@@ -93,7 +94,7 @@ export async function handleTriageTool(name: string, args: Record<string, unknow
         const target = typeof entry.target === "string" ? entry.target.trim() : undefined;
         if ((action === "move" || action === "label") && !target) throw new McpError(ErrorCode.InvalidParams, `An item with action ${action} needs a target.`);
         if (typeof entry.emailId !== "string") throw new McpError(ErrorCode.InvalidParams, "Each item needs an emailId.");
-        if (action === "move" && TRASH_LIKE.test(target as string)) throw new McpError(ErrorCode.InvalidParams, `A plan does not move mail to ${target}: use trash_email for that, one message at a time.`);
+        if (action === "move" && (TRASH_LIKE.test(target as string) || isTrashPath(target))) throw new McpError(ErrorCode.InvalidParams, `A plan does not move mail to ${target}: use trash_email for that, one message at a time.`);
         const resolved = resolveAccountForEmailId(entry.emailId);
         if (resolved.bundle !== bundle) throw new McpError(ErrorCode.InvalidParams, `${entry.emailId} belongs to another account than ${bundle.account.address}; make one plan per account.`);
         if (used.has(resolved.rest)) continue;

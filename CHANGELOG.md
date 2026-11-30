@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Security
+
+- Moving mail to Trash with `move_email`, `bulk_move`, `move_thread`, `restore_email` or a `move` batch or thread action is held for confirmation (and approval) after a high-risk message was read, as `trash_email` is.
+
+### Fixed
+
+- A `PROTONMAIL_TLS_CA_FILE` that cannot be read stops startup with a message naming it, instead of failing every connection. The setup wizard writes the path as an absolute one.
+
 ## [2.21.2] — 2026-11-30
 
 ### Changed — check these before upgrading

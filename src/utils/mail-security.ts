@@ -253,6 +253,14 @@ export const TAINT_GATED_TOOLS = new Set([
 // batch tools are gated for the actions that destroy, and the flag tools when they add \Deleted.
 const DESTRUCTIVE_ACTIONS = new Set(["delete", "trash"]);
 export const FLAG_TOOLS = new Set(["update_message_flags", "bulk_update_flags", "flag_thread"]);
+// The move tools and the argument naming where the mail goes. Moving into Trash is trashing, whichever tool does it.
+const MOVE_TARGET_ARGS: Record<string, string> = { move_email: "targetFolder", bulk_move: "targetFolder", restore_email: "targetFolder", move_thread: "destination" };
+// The spellings isTrashFolder takes for Bridge's Trash. A user folder of that name lives under "Folders/".
+export const isTrashPath = (folder: unknown): boolean => {
+  if (typeof folder !== "string") return false;
+  const path = folder.trim().replace(/^\/+|\/+$/g, "").trim().toLowerCase();
+  return path === "trash" || path === "inbox.trash";
+};
 export const addsDeletedFlag = (flags: unknown): boolean => Array.isArray(flags) && flags.some((flag) => String(flag).toLowerCase() === "\\deleted");
 
 /**
@@ -264,9 +272,12 @@ export const addsDeletedFlag = (flags: unknown): boolean => Array.isArray(flags)
 export function isGatedAction(name: string, args: Record<string, unknown>, declared: ReadonlySet<string>): boolean {
   if (name === "apply_rules") return normalizeBoolean(args.dryRun, true) === false;
   if (name === "batch_email_action" || name === "apply_thread_action") {
-    return typeof args.action === "string" && DESTRUCTIVE_ACTIONS.has(args.action.trim()) && !(declared.has("dryRun") && normalizeBoolean(args.dryRun, false));
+    const action = typeof args.action === "string" ? args.action.trim() : "";
+    const destroys = DESTRUCTIVE_ACTIONS.has(action) || (action === "move" && isTrashPath(args.targetFolder));
+    return destroys && !(declared.has("dryRun") && normalizeBoolean(args.dryRun, false));
   }
   if (FLAG_TOOLS.has(name)) return addsDeletedFlag(args.flagsToAdd) && !(declared.has("dryRun") && normalizeBoolean(args.dryRun, false));
+  if (name in MOVE_TARGET_ARGS) return isTrashPath(args[MOVE_TARGET_ARGS[name]]) && !(declared.has("dryRun") && normalizeBoolean(args.dryRun, false));
   if (!TAINT_GATED_TOOLS.has(name)) return false;
   if (declared.has("dryRun") && normalizeBoolean(args.dryRun, false)) return false;
   if (declared.has("enabled") && optionalBoolean(args.enabled) === false) return false;

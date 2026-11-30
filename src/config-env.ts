@@ -13,6 +13,18 @@ import { readFileSync } from "node:fs";
 import { execSync } from "node:child_process";
 import { type EmailAction, type SafetyMode, type AccountConfig, type ProtonMailConfig, type EmbeddingsConfig } from "./types/index.js";
 import { checkEmbeddingsEndpoint } from "./services/embedding-service.js";
+// Read once at startup: a stale path would otherwise fail every connection with a bare ENOENT.
+function parseCaFileEnv(name: string): string | undefined {
+  const path = process.env[name]?.trim();
+  if (!path) return undefined;
+  try {
+    readFileSync(path);
+  } catch (error) {
+    throw new Error(`${name} cannot be read (${(error as NodeJS.ErrnoException).code ?? "error"}): ${path}. Export the certificate from Bridge again, or unset the variable.`);
+  }
+  return path;
+}
+
 export const ALL_EMAIL_ACTIONS: EmailAction[] = [
   "mark_read",
   "mark_unread",
@@ -456,7 +468,7 @@ export function buildConfigFromEnv(): ProtonMailConfig {
       // The value is in KB despite the historical name; PROTONMAIL_MAX_INLINE_KB is the clear spelling and wins.
       maxInlineBytes: parseIntegerEnv("PROTONMAIL_MAX_INLINE_KB", parseIntegerEnv("PROTONMAIL_MAX_INLINE_BYTES", 40, 1, 10240), 1, 10240),
       shortenLinks: parseBooleanEnv("PROTONMAIL_SHORTEN_LINKS", false),
-      tlsCaFile: process.env.PROTONMAIL_TLS_CA_FILE?.trim() || undefined,
+      tlsCaFile: parseCaFileEnv("PROTONMAIL_TLS_CA_FILE"),
       tlsInsecureHosts: parseHostList(process.env.PROTONMAIL_TLS_INSECURE_HOSTS),
       pdfMaxMb: parseIntegerEnv("PROTONMAIL_PDF_MAX_MB", DEFAULT_PDF_MAX_MB, 1, 100),
       pdfMaxPages: parseIntegerEnv("PROTONMAIL_PDF_MAX_PAGES", DEFAULT_PDF_MAX_PAGES, 1, 2000),

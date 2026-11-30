@@ -93,7 +93,7 @@ test("approval: every tool that declares confirmed (and every taint-gated tool) 
   const names = TOOLS.filter((t) => Object.hasOwn(t.inputSchema?.properties ?? {}, "confirmed")).map((t) => t.name);
   const uncovered = names.filter((name) => {
     const declared = new Set(Object.keys(TOOLS.find((t) => t.name === name).inputSchema.properties));
-    const args = { dryRun: false, enabled: true, actions: { forwardTo: ["x@y.example"] }, flagsToAdd: ["\\Deleted"], action: "delete", permanent: true };
+    const args = { dryRun: false, enabled: true, actions: { forwardTo: ["x@y.example"] }, flagsToAdd: ["\\Deleted"], action: "delete", permanent: true, targetFolder: "Trash", destination: "Trash" };
     return !needsApproval(name, args, declared);
   });
   assert.deepEqual(uncovered, []);

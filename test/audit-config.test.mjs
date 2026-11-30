@@ -75,6 +75,8 @@ test("the server exits on an unknown tool profile, with or without credentials",
   }
 });
 
+// Any readable file: startup refuses a pin it cannot read.
+const PIN_FILE = fileURLToPath(import.meta.url);
 const accounts = (extra) => ({ PROTONMAIL_ACCOUNTS_JSON: JSON.stringify([{ address: "two@example.com", password: "p", ...extra }]) });
 
 test("PROTONMAIL_ACCOUNTS_JSON refuses a wrong-typed or unknown field and names it", () => {
@@ -96,9 +98,9 @@ test("PROTONMAIL_ACCOUNTS_JSON still takes every documented field", () => {
 });
 
 test("startup warns when an insecure host overrides the pinned certificate, and when remote embeddings use http", () => {
-  const pinned = stderrOf(() => withEnv({ PROTONMAIL_TLS_CA_FILE: "/tmp/pin.pem", PROTONMAIL_TLS_INSECURE_HOSTS: "bridge", ...accounts({ imapHost: "bridge" }) }, buildConfigFromEnv));
+  const pinned = stderrOf(() => withEnv({ PROTONMAIL_TLS_CA_FILE: PIN_FILE, PROTONMAIL_TLS_INSECURE_HOSTS: "bridge", ...accounts({ imapHost: "bridge" }) }, buildConfigFromEnv));
   assert.match(pinned, /pinned certificate \(PROTONMAIL_TLS_CA_FILE\) is not used for this host/);
-  assert.doesNotMatch(stderrOf(() => withEnv({ PROTONMAIL_TLS_CA_FILE: "/tmp/pin.pem", PROTONMAIL_TLS_INSECURE_HOSTS: "other" }, buildConfigFromEnv)), /is not used for this host/);
+  assert.doesNotMatch(stderrOf(() => withEnv({ PROTONMAIL_TLS_CA_FILE: PIN_FILE, PROTONMAIL_TLS_INSECURE_HOSTS: "other" }, buildConfigFromEnv)), /is not used for this host/);
 
   const embeddings = (url) => stderrOf(() => withEnv({ PROTONMAIL_EMBEDDINGS_URL: url, PROTONMAIL_EMBEDDINGS_ALLOW_REMOTE: "true" }, buildConfigFromEnv));
   assert.match(embeddings("http://gpu.example:11434/api/embed"), /plain http/);

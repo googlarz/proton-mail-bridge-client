@@ -64,7 +64,7 @@ export function buildWizardEnv(answers: WizardAnswers, sourceEnv: NodeJS.Process
   // Not asked by the wizard, but dropping a certificate pin set in the shell would leave the client unverified.
   const tlsCaFile = sourceEnv.PROTONMAIL_TLS_CA_FILE?.trim();
   return {
-    ...(tlsCaFile ? { PROTONMAIL_TLS_CA_FILE: tlsCaFile } : {}),
+    ...(tlsCaFile ? { PROTONMAIL_TLS_CA_FILE: resolve(tlsCaFile) } : {}),
     PROTONMAIL_USERNAME: answers.username.trim(),
     PROTONMAIL_PASSWORD: answers.password,
     PROTONMAIL_IMAP_HOST: answers.imapHost?.trim() || DEFAULT_IMAP_HOST,
