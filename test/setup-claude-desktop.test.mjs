@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { resolve } from "node:path";
 import {
   buildWizardEnv,
   normalizePortInput,
@@ -36,7 +37,7 @@ test("buildWizardEnv fills the standard Proton Bridge defaults", () => {
 
 test("buildWizardEnv carries a certificate pin set in the shell into the client config", () => {
   const answers = { username: "u@example.com", password: "p" };
-  assert.equal(buildWizardEnv(answers, { PROTONMAIL_TLS_CA_FILE: " /certs/bridge.pem " }).PROTONMAIL_TLS_CA_FILE, "/certs/bridge.pem");
+  assert.equal(buildWizardEnv(answers, { PROTONMAIL_TLS_CA_FILE: " /certs/bridge.pem " }).PROTONMAIL_TLS_CA_FILE, resolve("/certs/bridge.pem"));
   for (const env of [{}, { PROTONMAIL_TLS_CA_FILE: "  " }]) {
     assert.equal("PROTONMAIL_TLS_CA_FILE" in buildWizardEnv(answers, env), false);
   }
