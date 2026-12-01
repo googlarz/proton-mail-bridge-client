@@ -4,11 +4,13 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
-## [2.21.3] — 2026-11-30
+## [2.21.3] — 2026-12-01
 
 ### Security
 
 - Moving mail to Trash with `move_email`, `bulk_move`, `move_thread`, `restore_email` or a `move` batch or thread action is held for confirmation (and approval) after a high-risk message was read, as `trash_email` is.
+
+- `cross-spawn` 7.0.6 → 7.1.2 in the lockfile, for [GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m) (command injection on Windows when spawning batch files). It comes in through the MCP SDK.
 
 ### Fixed
 
