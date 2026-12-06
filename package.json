@@ -80,7 +80,7 @@
     "nodemailer": "^10.0.15",
     "sanitize-html": "^2.18.2",
     "turndown": "^7.2.5",
-    "unpdf": "2.2.2"
+    "unpdf": "2.2.3"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.9",
