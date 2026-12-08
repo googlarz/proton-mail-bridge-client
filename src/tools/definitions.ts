@@ -2222,13 +2222,15 @@ export const TOOLS = [
   },
   {
     name: "export_email",
-    description: "Save a message's full raw source (RFC822/.eml) to disk. Use for backup or migrating a message elsewhere. Requires PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to be configured, same as save_attachment.",
+    description: "Save a message to disk: its full raw source (.eml, the default; for backup or migration), or a printable page (format html or pdf) with headers, body and attachment names, without scripts or remote content. thread: true puts the conversation, as the local index knows it, in one html/pdf: Spam, Trash and Drafts are left out (never the requested message), differing copies are all printed, at most 50 messages; the result's notes say what is missing. pdf needs Chrome, Chromium, Edge or Brave installed. outputPath requires PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to be configured, same as save_attachment.",
     annotations: { destructiveHint: false },
     inputSchema: {
       type: "object",
       properties: {
         emailId: { type: "string", description: "Composite email id in FOLDER::UID format." },
-        outputPath: { type: "string", description: "Optional file or directory path to write the .eml to." },
+        outputPath: { type: "string", description: "Optional file or directory path to write to." },
+        format: { type: "string", enum: ["eml", "html", "pdf"], default: "eml", description: "eml = raw source; html or pdf = printable copy." },
+        thread: { type: "boolean", default: false, description: "html/pdf only: the conversation, oldest first, each message on a new page." },
       },
       required: ["emailId"],
     },

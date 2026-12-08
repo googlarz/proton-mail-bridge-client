@@ -6,10 +6,9 @@ import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import sanitizeHtml from "sanitize-html";
 import type { ProtonMailConfig, SendEmailInput } from "../types/index.js";
 import { htmlToMarkdown, isValidEmail } from "../utils/helpers.js";
+import { DATA_IMAGE_SRC } from "../utils/html-safety.js";
 import { isLikelyTlsMismatchError } from "./simple-imap-service.js";
 import { logger } from "../utils/logger.js";
-
-const DATA_IMAGE_SRC = /^data:image\/(png|jpe?g|gif);base64,[a-z0-9+/=\s]+$/i;
 
 // A real signature logo is a small, roughly-square raster icon; 512KB decoded is
 // generous for that while still bounding worst-case abuse (a prompt-injected

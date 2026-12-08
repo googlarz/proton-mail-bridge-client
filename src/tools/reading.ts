@@ -13,7 +13,9 @@ import { describeAccountFailure, accountSlugForTag, sortByDateDesc, paginateMerg
 import { emailSource, attachmentSource, threadSource } from "./resources.js";
 import { createTextResult } from "./results.js";
 import { optionalString, parseFieldsArg, requireString, parseStringListArg } from "./args.js";
-import { normalizeLimit, optionalInteger, normalizeBoolean, projectFields, withAccountPrefix, optionalBoolean, optionalNumber, splitAccountPrefix, trimAttachmentsForListing } from "../utils/helpers.js";
+import { normalizeLimit, optionalInteger, normalizeBoolean, projectFields, withAccountPrefix, optionalBoolean, optionalNumber, splitAccountPrefix, trimAttachmentsForListing, normalizeMessageId } from "../utils/helpers.js";
+import { isVirtualMailView } from "../services/simple-imap-service.js";
+import { excludedFolderKind } from "../utils/thread-print.js";
 import type { ToolContext } from "./context.js";
 import type { ToolResult } from "./results.js";
 
@@ -1197,8 +1199,38 @@ export async function handleReadingTool(name: string, args: Record<string, unkno
     case "export_email": {
       const rawEmailId = requireString(args, "emailId");
       const { bundle, rest: emailId } = resolveAccountForEmailId(rawEmailId);
+      const format = optionalString(args, "format")?.toLowerCase() ?? "eml";
+      const wholeThread = normalizeBoolean(args.thread, false);
+      if (format !== "eml" && format !== "html" && format !== "pdf") {
+        throw new McpError(ErrorCode.InvalidParams, 'format must be "eml", "html" or "pdf".');
+      }
+      if (wholeThread && format === "eml") {
+        throw new McpError(ErrorCode.InvalidParams, 'thread needs format "html" or "pdf"; an .eml file holds one message.');
+      }
+      const threadCandidates = async (messageId: string | undefined) => {
+        await maybeRefreshLocalIndex(bundle.imapService, bundle.localIndexService, { folder: "INBOX", limitPerFolder: 100 });
+        const thread = await bundle.localIndexService.getThreadForEmail(emailId, messageId);
+        if (!thread) {
+          throw new Error("This message is not in the local index, so its conversation is unknown. Run sync_emails for its folder, or export it without thread.");
+        }
+        return thread.messages.map((message) => ({
+          messageId: normalizeMessageId(message.messageId),
+          copies: message.locations.map((location) => ({
+            emailId: location.emailId,
+            folder: location.folder,
+            excluded: excludedFolderKind(location.folder, location.specialUse),
+            virtual: isVirtualMailView({ path: location.folder, specialUse: location.specialUse }),
+          })),
+        }));
+      };
       const result = await withAudit(auditService, name, args, async () =>
-        bundle.imapService.exportEmail(emailId, optionalString(args, "outputPath")),
+        format === "eml"
+          ? bundle.imapService.exportEmail(emailId, optionalString(args, "outputPath"))
+          : bundle.imapService.exportPrintable(emailId, {
+              format,
+              outputPath: optionalString(args, "outputPath"),
+              ...(wholeThread ? { thread: threadCandidates } : {}),
+            }),
       );
       result.emailId = prefixedIdFor(bundle, result.emailId);
       return createTextResult(result);

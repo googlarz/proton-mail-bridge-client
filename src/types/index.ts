@@ -607,6 +607,8 @@ export interface ProtonRuntimeConfig {
   pdfMaxPages?: number;
   /** OCR program for images and image-only PDF pages in get_attachment_text (PROTONMAIL_OCR_COMMAND, e.g. tesseract). Unset: no OCR. */
   ocrCommand?: string;
+  /** Chrome, Chromium, Edge or Brave program for export_email format "pdf" (PROTONMAIL_PDF_BROWSER). Unset: the standard install paths. */
+  pdfBrowser?: string;
   /** Also index the text of PDF, DOCX, XLSX and PPTX attachments for search_indexed_emails (PROTONMAIL_INDEX_ATTACHMENTS, default false). */
   indexAttachments?: boolean;
   /** Characters of each message's text kept in the local index for full-text search (PROTONMAIL_INDEX_BODY_CHARS, default 220 = the preview only, at most 20000). Changing it rebuilds the index. */

@@ -1322,6 +1322,18 @@ export class LocalIndexService {
       .filter((email) => !onlyFrom || onlyFrom.length === 0 || email.from.some((sender) => onlyFrom.some((wanted) => isSelfAddress(sender.address, wanted))));
   }
 
+  // The conversation a message belongs to, found by its Message-ID, or by its id when it has none.
+  async getThreadForEmail(emailId: string, messageId?: string): Promise<ThreadDetail | undefined> {
+    const db = await this.ensureDb();
+    const map = this.loadThreadMap(db);
+    const known = normalizeMessageId(messageId);
+    const canonicalId = known && map.keyByMessage.has(known)
+      ? known
+      : [...map.emailIdsByMessage].find(([, emailIds]) => emailIds.includes(emailId))?.[0];
+    const key = canonicalId === undefined ? undefined : map.keyByMessage.get(canonicalId);
+    return key === undefined ? undefined : this.loadThreadByKey(db, key);
+  }
+
   async getThreadById(threadId: string): Promise<ThreadDetail> {
     const db = await this.ensureDb();
     const imapPrefix = "imap:";

@@ -2,7 +2,16 @@
 
 All notable changes to this project are documented here.
 
-## [Unreleased]
+## [2.22.0] — 2026-12-08
+
+### Added
+
+- **Printable export.** `export_email` takes `format`: `eml` (the default), `html` or `pdf`, and `thread: true` for the conversation in one file, one message per page. CLI: `export-email <emailId> --format pdf --thread`. The page holds the headers, folder, sanitised body and attachment list, with no scripts, forms or remote content; the body is framed by a line it cannot draw or escape, and its styling cannot hide text. A conversation leaves out Spam, Trash and Drafts, prints every differing copy of a Message-ID, marks messages grouped by subject only, stops at 50 messages, 25 MB of printed text and images or 200 copies read, and says what is missing. A message known only through All Mail or a label is looked up in the real folders, and marked "Folder not verified" when none has it. PDF uses an installed Chrome, Chromium, Edge or Brave in headless mode (`PROTONMAIL_PDF_BROWSER`, also in the Claude Desktop settings, overrides the path); no new dependency.
+
+### Security
+
+- `export_email` no longer writes through a symbolic link at the destination: a dangling link inside the download directory made the `.eml` land outside it. An existing file is now replaced by a new owner-only one.
+- Saving without `outputPath` (`export_email`, `save_attachment`, `save_attachments`) now refuses a per-message folder that is a symbolic link leading outside the default directory.
 
 ## [2.21.3] — 2026-12-01
 

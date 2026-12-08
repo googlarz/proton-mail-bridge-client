@@ -27,6 +27,8 @@ declare module "mailparser" {
     text?: string;
     html?: string | false;
     messageId?: string;
+    inReplyTo?: string;
+    references?: string | string[];
     date?: Date;
     headers: Map<string, unknown>;
     from?: AddressObject;

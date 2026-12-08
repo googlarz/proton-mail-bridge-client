@@ -55,7 +55,7 @@ export interface ParsedCliArgs {
 // boolean regardless of what follows it, so the next token is correctly left as a positional.
 const BOOLEAN_FLAGS = new Set([
   "all", "checkConnections", "confirmed", "dry-run", "full", "help", "html", "json", "live",
-  "no-attachment-text", "no-check", "permanent", "read", "reply-all", "sent", "starred", "sync", "unread",
+  "no-attachment-text", "no-check", "permanent", "read", "reply-all", "sent", "starred", "sync", "thread", "unread",
   "unread-only", "unstar", "unstarred", "version", "wait",
 ]);
 
@@ -362,7 +362,7 @@ function specForCommand(command: string): CommandSpec | undefined {
   return {
     usage: `${entry.command}${positionals}${fileFlag.length ? " --file <path>" : ""} [--args '{...}' | --args-file <path>]`,
     description: `${entry.help} (MCP tool ${entry.tool})`,
-    flags: ["args", "args-file", ...fileFlag, ...(entry.boolFlags ?? [])],
+    flags: ["args", "args-file", ...fileFlag, ...(entry.valueFlags ?? []), ...(entry.boolFlags ?? [])],
   };
 }
 
@@ -2377,6 +2377,8 @@ interface ToolOnlyCommand {
   fileFieldBase64?: string;
   // Boolean flags forwarded to the tool under their own name (e.g. --checkConnections).
   boolFlags?: string[];
+  // Flags with a value, forwarded the same way (e.g. --format pdf).
+  valueFlags?: string[];
 }
 
 export const TOOL_ONLY_COMMANDS: ToolOnlyCommand[] = [
@@ -2470,7 +2472,7 @@ export const TOOL_ONLY_COMMANDS: ToolOnlyCommand[] = [
   { command: "get-attachment-text", tool: "get_attachment_text", positionals: ["emailId", "attachmentId"], help: "Extract text from a text-like attachment" },
   { command: "save-attachments", tool: "save_attachments", positionals: ["emailId"], help: "Save all attachments from an email to disk" },
   { command: "save-attachment", tool: "save_attachment", positionals: ["emailId", "attachmentId"], help: "Save one attachment to disk" },
-  { command: "export-email", tool: "export_email", positionals: ["emailId"], help: "Save raw .eml source to disk" },
+  { command: "export-email", tool: "export_email", positionals: ["emailId"], valueFlags: ["format"], boolFlags: ["thread"], help: "Save a message to disk: raw .eml, or --format html|pdf to print (--thread: the whole conversation)" },
   { command: "import-email", tool: "import_email", positionals: [], fileFieldBase64: "rawBase64", help: "Import a .eml message via IMAP APPEND (--file <path.eml>)" },
   { command: "clear-index", tool: "clear_index", positionals: [], help: "Delete the local SQLite mailbox index" },
   { command: "get-audit-logs", tool: "get_audit_logs", positionals: [], help: "Recent write-operation audit log entries" },
@@ -2501,6 +2503,10 @@ async function runToolOnlyCommand(entry: ToolOnlyCommand, parsed: ParsedCliArgs)
 
   for (const flag of entry.boolFlags ?? []) {
     if (isTruthyFlag(parsed.flags[flag])) args[flag] = true;
+  }
+  for (const flag of entry.valueFlags ?? []) {
+    const value = getStringFlag(parsed.flags, flag);
+    if (value !== undefined) args[flag] = value;
   }
 
   Object.assign(args, (await parseToolArgs(parsed)) ?? {});

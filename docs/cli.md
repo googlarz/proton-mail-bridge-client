@@ -409,6 +409,7 @@ proton-mail-bridge-client get-attachment-text INBOX::123 <attachmentId>
 proton-mail-bridge-client save-attachment INBOX::123 <attachmentId> --args '{"outputPath":"/tmp/out"}'
 proton-mail-bridge-client save-attachments INBOX::123 --args '{"outputPath":"/tmp/out"}'
 proton-mail-bridge-client export-email INBOX::123
+proton-mail-bridge-client export-email INBOX::123 --format pdf --thread
 proton-mail-bridge-client import-email --file message.eml
 ```
 

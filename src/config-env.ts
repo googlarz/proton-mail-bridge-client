@@ -383,6 +383,8 @@ export function buildConfigFromEnv(): ProtonMailConfig {
   const allowEmptyFolder = parseBooleanEnv("PROTONMAIL_ALLOW_EMPTY_FOLDER", false);
   const restrictOutboundToSelf = parseBooleanEnv("PROTONMAIL_RESTRICT_OUTBOUND_TO_SELF", false);
   const allowFileDownloadDir = process.env.PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR?.trim() || undefined;
+  // The Desktop bundle always passes this one: empty, or an unfilled "${user_config...}", is "not set".
+  const pdfBrowser = process.env.PROTONMAIL_PDF_BROWSER?.trim();
   const imapUsername = process.env.PROTONMAIL_IMAP_USERNAME?.trim() || username;
   const imapPassword = process.env.PROTONMAIL_IMAP_PASSWORD?.trim() || password;
   const opDelayMs = parseIntegerEnv("PROTONMAIL_OP_DELAY_MS", 0, 0, 5000);
@@ -473,6 +475,7 @@ export function buildConfigFromEnv(): ProtonMailConfig {
       pdfMaxMb: parseIntegerEnv("PROTONMAIL_PDF_MAX_MB", DEFAULT_PDF_MAX_MB, 1, 100),
       pdfMaxPages: parseIntegerEnv("PROTONMAIL_PDF_MAX_PAGES", DEFAULT_PDF_MAX_PAGES, 1, 2000),
       ocrCommand: process.env.PROTONMAIL_OCR_COMMAND?.trim() || undefined,
+      pdfBrowser: pdfBrowser && !pdfBrowser.startsWith("${") ? pdfBrowser : undefined,
       indexAttachments: parseBooleanEnv("PROTONMAIL_INDEX_ATTACHMENTS", false),
       indexBodyChars: parseIndexBodyCharsEnv("PROTONMAIL_INDEX_BODY_CHARS"),
       maxTriagePlans: parsePositiveIntegerEnv("PROTONMAIL_MAX_TRIAGE_PLANS", 200),

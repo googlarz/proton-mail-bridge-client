@@ -83,12 +83,13 @@ test("the tool profile setting is optional, has no default and leaves the tool t
   assert.match(userConfig.toolset.description, /full.*core.*reader/);
 });
 
-test("the approval, delegation, OCR, attachment-index and embeddings settings are exposed and default to off", () => {
+test("the approval, delegation, OCR, PDF browser, attachment-index and embeddings settings are exposed and default to off", () => {
   const wired = {
     PROTONMAIL_APPROVAL: "approval",
     PROTONMAIL_APPROVAL_TIMEOUT_SECONDS: "approval_timeout_seconds",
     PROTONMAIL_DELEGATION: "delegation",
     PROTONMAIL_OCR_COMMAND: "ocr_command",
+    PROTONMAIL_PDF_BROWSER: "pdf_browser",
     PROTONMAIL_INDEX_ATTACHMENTS: "index_attachments",
     PROTONMAIL_EMBEDDINGS_URL: "embeddings_url",
     PROTONMAIL_EMBEDDINGS_MODEL: "embeddings_model",
@@ -104,5 +105,5 @@ test("the approval, delegation, OCR, attachment-index and embeddings settings ar
   assert.equal(userConfig.approval_timeout_seconds.default, 120);
   assert.equal(userConfig.index_attachments.default, false);
   assert.equal(userConfig.embeddings_allow_remote.default, false);
-  for (const key of ["ocr_command", "embeddings_url", "embeddings_model"]) assert.equal(userConfig[key].default, undefined, `${key}: empty must mean unset`);
+  for (const key of ["ocr_command", "pdf_browser", "embeddings_url", "embeddings_model"]) assert.equal(userConfig[key].default, undefined, `${key}: empty must mean unset`);
 });

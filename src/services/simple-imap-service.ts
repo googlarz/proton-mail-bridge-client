@@ -1,8 +1,11 @@
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
-import { mkdir, open, stat, writeFile } from "node:fs/promises";
+import { existsSync, mkdirSync, realpathSync, lstatSync } from "node:fs";
+import { mkdir, open, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { ImapFlow, type FetchMessageObject, type ListResponse, type SearchObject } from "imapflow";
 import { simpleParser, type ParsedMail } from "mailparser";
+import { findPdfBrowser, type PdfRenderDeps, renderPdf } from "../utils/html-pdf.js";
+import { renderPrintableHtml } from "../utils/mail-print.js";
+import { assemblePrintableThread, excludedFolderKind, type LoadedMessage, type ThreadCandidate, type ThreadCopy } from "../utils/thread-print.js";
 import type {
   AttachmentContentResult,
   BulkMatchCriteria,
@@ -242,6 +245,8 @@ const BULK_BATCH_TIMEOUT_MS = 60_000;
 // single-message fetch.
 const LABEL_RESOLVE_PER_FOLDER_TIMEOUT_MS = 5_000;
 const LABEL_RESOLVE_BUDGET_MS = 15_000;
+// All folder lookups of one conversation export together.
+const LOCATE_BUDGET_MS = 20_000;
 // Deliberately not phrased like a generic integrity/checksum failure (that's
 // EMAIL_ID_INVALID_MESSAGE's job in helpers.ts, for a genuinely corrupted
 // id) — this is a *different* failure mode: the id's folder+uid are
@@ -788,6 +793,8 @@ export class SimpleIMAPService {
   private _pendingMailboxOps = 0;
   private consecutiveFastIdleReturns = 0;
   private identityChecked = false;
+  // How export_email starts the browser for a PDF; replaced in tests.
+  private pdfRenderDeps: PdfRenderDeps = {};
 
   constructor(
     private readonly config: ProtonMailConfig,
@@ -4950,7 +4957,7 @@ export class SimpleIMAPService {
         this.identityChecked = true;
       }
       const filename = sanitizeFileName(attachment.filename, attachment.id || "attachment");
-      const dirPath = join(this.defaultAttachmentDir(), attachmentDirName(emailId));
+      const dirPath = dirname(this.guardDefaultOutputPath(join(this.defaultAttachmentDir(), attachmentDirName(emailId), filename)));
       // 0o700/0o600: this writes the user's own private email content — restrict
       // it to the owner regardless of the destination directory's own permissions.
       await mkdir(dirPath, { recursive: true, mode: 0o700 });
@@ -5063,6 +5070,27 @@ export class SimpleIMAPService {
   }
 
 
+  // The per-message folder under the default directory has a predictable name: a symbolic link planted there must not
+  // take the file elsewhere. Only the folders are checked, as every writer refuses to follow a link at the file itself.
+  private guardDefaultOutputPath(target: string): string {
+    const base = this.defaultAttachmentDir();
+    // Nothing can have been planted below a directory that does not exist yet.
+    if (!existsSync(base)) return target;
+    const folder = dirname(target);
+    let existing = folder;
+    while (!lstatSync(existing, { throwIfNoEntry: false })) existing = dirname(existing);
+    let real: string | undefined;
+    try {
+      real = join(realpathSync(existing), relative(existing, folder));
+    } catch {
+      // a link that leads nowhere
+    }
+    if (real === undefined || !isPathInside(realpathSync(base), real) || isInsideServerState(real, this.config)) {
+      throw new Error(`The default save folder leads outside the directory it belongs in (a symbolic link?): ${folder}. Remove it, or pass outputPath.`);
+    }
+    return target;
+  }
+
   private async resolveAttachmentOutputPath(
     emailId: string,
     attachment: { id?: string; filename?: string },
@@ -5070,7 +5098,7 @@ export class SimpleIMAPService {
   ): Promise<string> {
     const filename = sanitizeFileName(attachment.filename, attachment.id || "attachment");
     if (!outputPath) {
-      return join(this.defaultAttachmentDir(), attachmentDirName(emailId), filename);
+      return this.guardDefaultOutputPath(join(this.defaultAttachmentDir(), attachmentDirName(emailId), filename));
     }
 
     // Whether a directory was meant has to be read from the string as given: resolve() strips a trailing slash.
@@ -5114,8 +5142,21 @@ export class SimpleIMAPService {
       outputPath,
     );
 
+    const { source } = await this.fetchRawMessage(emailId);
+
+    // 0o700/0o600: same reasoning as writeAttachmentToPath above — this is
+    // the user's own private email content, regardless of where they chose
+    // to save it. Never through a symbolic link: a dangling one at the target
+    // passes the path check above and would take the write outside.
+    await mkdir(dirname(resolvedPath), { recursive: true, mode: 0o700 });
+    await writeFileNoFollow(resolvedPath, source);
+
+    return { emailId, outputPath: resolvedPath };
+  }
+
+  private async fetchRawMessage(emailId: string): Promise<{ source: Buffer; internalDate?: Date | string }> {
     const { folder, uid, uidValidity: expectedUidValidity } = parseEmailId(emailId);
-    const source = await this.withMailbox(folder, true, async (client) => {
+    return this.withMailbox(folder, true, async (client) => {
       // Same stale-id protection as getParsedMailDetail: UIDs can be reused
       // after mailbox recreation (UIDVALIDITY change), so without this check
       // a stale id here would silently export a different real message's
@@ -5123,21 +5164,80 @@ export class SimpleIMAPService {
       // uidValidity (pre-this-fix format) still no-ops here via
       // assertMailboxUidValidity's own `if (!expectedUidValidity) return`.
       this.assertMailboxUidValidity(client, expectedUidValidity);
-      const message = await client.fetchOne(String(uid), { uid: true, source: true }, { uid: true });
+      const message = await client.fetchOne(String(uid), { uid: true, source: true, internalDate: true }, { uid: true });
       // biome-ignore lint/complexity/useOptionalChain: ImapFlow returns `false`, not undefined; `?.` does not type-check on it
       if (!message || !message.source) {
         throw new Error(`Email not found for id ${emailId}`);
       }
-      return message.source;
+      return { source: message.source, internalDate: message.internalDate };
     });
+  }
 
-    // 0o700/0o600: same reasoning as writeAttachmentToPath above — this is
-    // the user's own private email content, regardless of where they chose
-    // to save it.
+  // Copies of a message in real folders, Trash, Spam and Drafts first: for one seen only through All Mail or a label,
+  // whether or not those folders are indexed. Bounded in time; past the deadline the folder stays unknown.
+  private async *findHomeCopies(messageId: string, deadline: number): AsyncGenerator<ThreadCopy> {
+    const folders = (await this.getFolderStructure().catch(() => []))
+      .filter((entry) => !entry.noselect && !isVirtualMailView(entry))
+      .map((entry) => ({ path: entry.path, excluded: excludedFolderKind(entry.path, entry.specialUse) }))
+      .sort((left, right) => Number(!left.excluded) - Number(!right.excluded));
+    for (const { path, excluded } of folders) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return;
+      let emailIds: string[];
+      try {
+        emailIds = await this.withTimeout(
+          this.withMailbox(path, true, async (client) => {
+            const found = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
+            const uidValidity = (client.mailbox || undefined)?.uidValidity?.toString();
+            return (Array.isArray(found) ? found : []).slice(-5).map((uid) => createEmailId(path, uid, uidValidity));
+          }),
+          Math.min(remaining, LABEL_RESOLVE_PER_FOLDER_TIMEOUT_MS),
+          `Timed out looking for a message in ${path}`,
+        );
+      } catch {
+        continue;
+      }
+      // Yielded outside the mailbox lock: reading the copy takes it again.
+      for (const emailId of emailIds) yield { emailId, folder: path, excluded, virtual: false };
+    }
+  }
+
+  // The printable counterpart of exportEmail: the same destination rules, an HTML page or a PDF made from it.
+  // thread, when given, names the messages of the requested one's conversation, oldest first.
+  async exportPrintable(
+    emailId: string,
+    options: { format: "html" | "pdf"; outputPath?: string; thread?: (messageId: string | undefined) => Promise<ThreadCandidate[]> },
+  ): Promise<{ emailId: string; outputPath: string; format: "html" | "pdf"; messageCount: number; notes?: string[] }> {
+    const { format, outputPath, thread } = options;
+    // As in exportEmail, everything that can be refused is refused before the IMAP fetch.
+    const resolvedPath = await this.resolveAttachmentOutputPath(
+      emailId,
+      { filename: `${emailId.replace(/[/:]/g, "_")}${thread ? "_thread" : ""}.${format}` },
+      outputPath,
+    );
+    const browser = format === "pdf" ? findPdfBrowser(this.config.runtime?.pdfBrowser) : undefined;
+
+    const read = async (id: string): Promise<LoadedMessage> => {
+      const { source, internalDate } = await this.fetchRawMessage(id);
+      const parsed = await this.parseSource(source);
+      // Only names and sizes of attachments are printed; their bytes must not pile up across a conversation.
+      for (const attachment of parsed.attachments ?? []) attachment.content = Buffer.alloc(0);
+      const { folder } = parseEmailId(id);
+      return { parsed, internalDate, folders: [folder], virtual: isVirtualMailView({ path: folder }) };
+    };
+    const requested = await read(emailId);
+    let deadline: number | undefined;
+    const locate = (messageId: string) => this.findHomeCopies(messageId, (deadline ??= Date.now() + LOCATE_BUDGET_MS));
+    const { messages, notices } = thread
+      ? await assemblePrintableThread(emailId, requested, await thread(requested.parsed.messageId), read, { locate })
+      : { messages: [requested], notices: [] };
+
+    const html = renderPrintableHtml(messages, notices);
+    const content = browser ? await renderPdf(html, browser, this.pdfRenderDeps) : Buffer.from(html, "utf8");
     await mkdir(dirname(resolvedPath), { recursive: true, mode: 0o700 });
-    await writeFile(resolvedPath, source, { mode: 0o600 });
+    await writeFileNoFollow(resolvedPath, content);
 
-    return { emailId, outputPath: resolvedPath };
+    return { emailId, outputPath: resolvedPath, format, messageCount: messages.length, ...(notices.length ? { notes: notices } : {}) };
   }
 
   // Imports a raw RFC822 message (e.g. a .eml exported from another provider)

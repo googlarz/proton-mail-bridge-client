@@ -306,7 +306,7 @@ Reload the Cline extension after saving. Proton Mail tools will appear in Cline'
 For a server with no desktop, next to a headless Bridge. The image installs the published npm package and is published for each release to `ghcr.io/googlarz/proton-mail-bridge-client` (`:<version>` and `:latest`, linux/amd64 and linux/arm64). To build it yourself from this repo:
 
 ```bash
-docker build -f docker/Dockerfile --build-arg VERSION=2.21.3 -t proton-mail-bridge-client .
+docker build -f docker/Dockerfile --build-arg VERSION=2.22.0 -t proton-mail-bridge-client .
 docker run -i --rm --network host \
   -e PROTONMAIL_USERNAME=you@proton.me -e PROTONMAIL_PASSWORD_FILE=/run/secrets/bridge \
   -v /path/to/bridge-password:/run/secrets/bridge:ro -v bridge-client-data:/data \
@@ -780,6 +780,7 @@ PROTONMAIL_MAX_INLINE_KB='40'         # in KB (older name PROTONMAIL_MAX_INLINE_
 PROTONMAIL_PDF_MAX_MB='10'            # largest PDF get_attachment_text extracts text from (1-100 MB); bigger ones are refused with a message
 PROTONMAIL_PDF_MAX_PAGES='50'         # pages get_attachment_text reads from a PDF (1-2000); a longer PDF is cut off with a note saying how many pages are missing
 PROTONMAIL_OCR_COMMAND=''             # optional: a program run as '<command> <image file> stdout' (tesseract's convention) so get_attachment_text can read images and PDF pages without a text layer. Started without a shell, 60 s limit; unset, such images and scans fail
+PROTONMAIL_PDF_BROWSER=''             # optional: the Chrome, Chromium, Edge or Brave program file export_email uses for format "pdf", when it is not in a standard install path
 PROTONMAIL_INDEX_ATTACHMENTS='false'  # true: text of PDF, DOCX, XLSX and PPTX attachments is added to the local index so search finds it (bounded, no OCR); more disk, slower sync
 PROTONMAIL_INDEX_BODY_CHARS='220'      # how much of each message body the local index keeps for search: 220 (default) to 20000. Higher finds words deep in a message but stores more plain text in mail-index.sqlite (0600, not encrypted) and roughly doubles its size per character; changing it clears the index, which is rebuilt by the next syncs
 PROTONMAIL_MAX_TRIAGE_PLANS='200'      # most plan_inbox plans kept (positive integer; anything else = 200). Applied plans hold the undo data and are never dropped: when all stored plans are applied, plan_inbox refuses until you undo_plan some or raise this
@@ -857,6 +858,23 @@ With several accounts or a signature, the server sends from whichever `from` the
 
 ### Import/export & attachments
 `export_email` · `import_email` · `get_attachment_text` · `get_emails_by_ids`
+
+`export_email` saves a message as its raw source (`format: "eml"`, the default) or as a printable copy: `"html"` or `"pdf"`, with From, To, Cc, Date (this computer's time), Subject, the folder, the body and the names and sizes of the attachments (the attachments themselves are not included). From the command line: `export-email <emailId> --format pdf --thread`. The destination rules are those of the `.eml` export.
+
+`thread: true` (html and pdf only) puts the conversation in one file, oldest first, each message on a new page. The conversation is the one the local index knows, so run `sync_emails` for folders it has not seen. What goes in:
+
+- Copies in Spam, Trash and Drafts are left out; the message you asked for is always in.
+- A message the index knows only through All Mail or a label is looked up by Message-ID in the real folders over IMAP. If none has it (or the lookup runs out of time), it is printed and marked "Folder not verified", since it may be a draft, spam or a deleted message.
+- Copies that share a Message-ID but differ are all printed and marked, so a forged copy cannot stand in for the real one. Identical copies are printed once, with their folders.
+- A message that no In-Reply-To or References header connects to yours (grouped by subject) is marked.
+- At most 50 messages, 25 MB of printed text and images (attachments are not printed and do not count) and 200 copies read: yours and the newest are kept.
+- A message that can no longer be loaded is skipped.
+
+Whatever was left out is counted at the top of the file and in the result's `notes`. The grouping rests on headers a sender can write, so read From and Folder before relying on a page.
+
+The printable page is made from mail someone else wrote. It keeps text, simple formatting, links (each followed by its address as a browser reads it) and embedded PNG, JPEG and GIF images: no scripts, forms, frames, style sheets or remote images, and a Content-Security-Policy that forbids loading anything. The sender's colours, fonts, sizes, widths and sideways offsets are dropped and spacing is capped, so no text can be made invisible that way. Tables always take the width of the page with equal columns, and long words wrap, so nothing runs off the paper; a table with very many columns gets crowded. Each message starts with "Message N of M", and everything its sender wrote runs beside a vertical line, also onto later pages: a header block beside that line is part of the message text, not a message. It will look plainer than the mail does in Proton.
+
+`"pdf"` needs Chrome, Chromium, Edge or Brave on this computer; set `PROTONMAIL_PDF_BROWSER` to the program file if it is installed elsewhere. It runs headless with a temporary profile, its sandbox on and the network blocked, and is stopped after 45 seconds. If it cannot run (none installed, a Linux server running as root, a sandboxed Snap browser that cannot read the temporary folder), export `"html"` and print that from any browser.
 
 `get_attachment_text` reads text-like attachments and PDFs. A PDF comes back page by page, each page headed `--- Page N of M ---`, and the result has a `pdf` field with `totalPages`, `extractedPages`, `omittedPages` and `truncated`. It is limited by `PROTONMAIL_PDF_MAX_MB` (default 10) and `PROTONMAIL_PDF_MAX_PAGES` (default 50); past the page limit the text ends with a line saying how many pages were left out. A password-protected PDF, a damaged file and a scan without a text layer each fail with a short explanation. The PDF is read in memory with [unpdf](https://github.com/unjs/unpdf) (pure JavaScript, no native module): nothing is written to disk, nothing is downloaded, and a document that takes longer than 30 seconds is stopped.
 
