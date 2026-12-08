@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## [2.22.1] — 2026-12-08
+
+### Changed
+
+- Dependencies: mailparser 3.15.2, nodemailer 10.6.3, unpdf 2.2.3; CI uses actions/setup-node 7.2.0.
+
 ## [2.22.0] — 2026-12-08
 
 ### Added
