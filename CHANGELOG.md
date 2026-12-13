@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## [2.22.2] — 2026-12-13
+
+### Changed
+
+- Dependencies: unpdf 3.0.0 (its breaking change is in `unpdf/pdfjs`, which this project does not import), mailparser 3.15.4, nodemailer 10.6.6, Biome 2.6.10 (development only).
+
 ## [2.22.1] — 2026-12-08
 
 ### Changed
