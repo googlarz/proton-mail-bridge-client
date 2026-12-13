@@ -5,8 +5,8 @@
 class ProtonMailBridgeClient < Formula
   desc "Full-featured CLI and Claude Desktop MCP for Proton Mail via Proton Bridge"
   homepage "https://github.com/googlarz/proton-mail-bridge-client"
-  url "https://registry.npmjs.org/proton-mail-bridge-client/-/proton-mail-bridge-client-2.22.1.tgz"
-  sha256 "0702df7f6b88986699ba3a87ea3b91cddf46bda6071986471f6269e4e3cc431e"
+  url "https://registry.npmjs.org/proton-mail-bridge-client/-/proton-mail-bridge-client-2.22.2.tgz"
+  sha256 "5e76f76ae337dbfaa11dafa2e84fd23331adc2396029fda981b0a2c9465ee473"
   license "MIT"
 
   # Needs Node >= 24 (package.json engines). Homebrew has no way to state a minimum version for
@@ -34,6 +34,6 @@ class ProtonMailBridgeClient < Formula
 
   test do
     output = shell_output("#{bin}/proton-mail-bridge-client --version 2>&1")
-    assert_match "2.22.1", output
+    assert_match "2.22.2", output
   end
 end
