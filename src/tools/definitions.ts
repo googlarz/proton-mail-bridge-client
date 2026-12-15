@@ -8,10 +8,31 @@ const ACCOUNT_FILTER_PROPERTY = {
   description: "Only this account (its address or slug). Without it the tool covers every configured account.",
 } as const;
 
+// Shared by every tool that composes mail with attachments: the files to attach from disk (see utils/attachment-files.ts).
+const ATTACHMENT_PATHS_PROPERTY = {
+  type: "array",
+  maxItems: 20,
+  description: "Files on this computer to attach, read from disk when the call runs. They must lie inside PROTONMAIL_ALLOW_ATTACH_DIR (which has to be set; a relative path is relative to that folder; symbolic links are refused). Each item is a path, or {path, filename?, contentType?}. Counted together with attachments against the limit of 25 MB per message (PROTONMAIL_MAX_ATTACHMENT_BYTES): a bigger file cannot be attached. For such a file ASK THE USER before uploading or sharing anything: if the Proton Drive MCP tools drive_upload and drive_share_set_url are available, then after the user agrees upload it (drive_upload with its local path) and share it (drive_share_set_url with a password and an expiration), put the link in the body and send the password through a different channel; if they are not available, offer the user to install proton-drive-mcp (https://github.com/googlarz/proton-drive-mcp) and explain how. If PROTONMAIL_ALLOW_ATTACH_DIR is not set the call fails: ask the user which local folder to use; only the user can set it (CLI: setup-attachments). The files and their sizes are shown in dryRun and in the approval question.",
+  items: {
+    oneOf: [
+      { type: "string" },
+      {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "File path." },
+          filename: { type: "string", description: "Name the recipient sees (default: the file's name)." },
+          contentType: { type: "string", description: "MIME type (default: from the file extension)." },
+        },
+        required: ["path"],
+      },
+    ],
+  },
+} as const;
+
 export const TOOLS = [
   {
     name: "send_email",
-    description: "Compose and send a new outbound email through Proton Bridge SMTP. Use for one-shot messages that need no review. Prefer create_draft when you want to save and review before sending, or reply_to_email when responding to an existing message. Fails if PROTONMAIL_ALLOW_SEND is false or if Bridge SMTP is unreachable. If PROTONMAIL_SEND_DELAY_SECONDS is set, this queues the send instead of sending immediately and returns a cancelable id — call cancel_send within the window to abort. Otherwise returns delivery confirmation immediately.",
+    description: "Compose and send a new outbound email through Proton Bridge SMTP. Use for one-shot messages that need no review. Prefer create_draft when you want to save and review before sending, or reply_to_email when responding to an existing message. Attach files from disk with attachmentPaths (up to 25 MB in total; for larger files, after asking the user, send a Proton Drive share link made with the Proton Drive MCP's drive_upload and drive_share_set_url, or offer to help install that MCP if those tools are missing). Fails if PROTONMAIL_ALLOW_SEND is false or if Bridge SMTP is unreachable. If PROTONMAIL_SEND_DELAY_SECONDS is set, this queues the send instead of sending immediately and returns a cancelable id — call cancel_send within the window to abort. Otherwise returns delivery confirmation immediately.",
     annotations: { destructiveHint: true },
     inputSchema: {
       type: "object",
@@ -34,9 +55,10 @@ export const TOOLS = [
         replyTo: { type: "string", description: "Optional reply-to email address." },
         requestReadReceipt: { type: "boolean", description: "Request a read receipt (MDN) via a Disposition-Notification-To header. Most mail clients ask the recipient before honoring it — this is a request, not a guarantee.", default: false },
         appendSignature: { type: "boolean", description: "Append PROTONMAIL_SIGNATURE (if configured) to the body. Set false to send without it for this one message.", default: true },
+        attachmentPaths: ATTACHMENT_PATHS_PROPERTY,
         attachments: {
           type: "array",
-          description: "Attachments with base64 encoded content.",
+          description: "Attachments with base64 encoded content (small files; for a file on disk use attachmentPaths).",
           items: {
             type: "object",
             properties: {
@@ -195,6 +217,7 @@ export const TOOLS = [
         fromName: { type: "string", description: "Optional display name for the From header." },
         from: { type: "string", description: "Send as this address instead of the Bridge login's default (e.g. an alias or additional address on the same Proton account). Proton accepts any address verified on the account; an address not on the account is rejected by Proton at send time." },
         sanitizeHtml: { type: "boolean", description: "Strip scripts and remote image beacons from HTML before delivery. Defaults to true.", default: true },
+        attachmentPaths: ATTACHMENT_PATHS_PROPERTY,
         attachments: {
           type: "array",
           description: "Attachments with base64 encoded content.",
@@ -235,6 +258,7 @@ export const TOOLS = [
         fromName: { type: "string", description: "Optional display name for the From header." },
         from: { type: "string", description: "Send as this address instead of the Bridge login's default (e.g. an alias or additional address on the same Proton account). Proton accepts any address verified on the account; an address not on the account is rejected by Proton at send time." },
         sanitizeHtml: { type: "boolean", description: "Strip scripts and remote image beacons from HTML before delivery. Defaults to true.", default: true },
+        attachmentPaths: ATTACHMENT_PATHS_PROPERTY,
         attachments: {
           type: "array",
           description: "Attachments with base64 encoded content.",
@@ -276,6 +300,7 @@ export const TOOLS = [
         fromName: { type: "string", description: "Optional display name for the From header." },
         from: { type: "string", description: "Send as this address instead of the Bridge login's default (e.g. an alias or additional address on the same Proton account). Proton accepts any address verified on the account; an address not on the account is rejected by Proton at send time." },
         sanitizeHtml: { type: "boolean", description: "Strip scripts and remote image beacons from HTML before delivery. Defaults to true.", default: true },
+        attachmentPaths: ATTACHMENT_PATHS_PROPERTY,
         attachments: {
           type: "array",
           description: "Attachments with base64 encoded content.",
@@ -322,6 +347,8 @@ export const TOOLS = [
           description: "Whether to sync the draft to the Proton Drafts mailbox when IMAP is available.",
           default: true,
         },
+        confirmed: { type: "boolean", description: "Only needed with attachmentPaths, when the call is held for confirmation (a message read in this session looked like an attempt to steer an AI, or PROTONMAIL_APPROVAL asks the person): set true after the user agreed to attach those local files." },
+        attachmentPaths: ATTACHMENT_PATHS_PROPERTY,
         attachments: {
           type: "array",
           description: "Attachments with base64 encoded content.",
@@ -361,6 +388,8 @@ export const TOOLS = [
           description: "Whether to sync the draft to the Proton Drafts mailbox when IMAP is available.",
           default: true,
         },
+        confirmed: { type: "boolean", description: "Only needed with attachmentPaths, when the call is held for confirmation (a message read in this session looked like an attempt to steer an AI, or PROTONMAIL_APPROVAL asks the person): set true after the user agreed to attach those local files." },
+        attachmentPaths: ATTACHMENT_PATHS_PROPERTY,
         attachments: {
           type: "array",
           description: "Attachments with base64 encoded content.",
@@ -401,6 +430,8 @@ export const TOOLS = [
           default: true,
         },
         includeAttachments: { type: "boolean", description: "Include the original email's attachments in the draft.", default: true },
+        confirmed: { type: "boolean", description: "Only needed with attachmentPaths, when the call is held for confirmation (a message read in this session looked like an attempt to steer an AI, or PROTONMAIL_APPROVAL asks the person): set true after the user agreed to attach those local files." },
+        attachmentPaths: ATTACHMENT_PATHS_PROPERTY,
         attachments: {
           type: "array",
           description: "Attachments with base64 encoded content.",
@@ -455,14 +486,14 @@ export const TOOLS = [
       type: "object",
       properties: {
         draftId: { type: "string", description: "Draft id returned by create_draft, list_drafts, or a create_*_draft call." },
-        includeAttachmentContent: { type: "boolean", description: "Return each attachment's full base64 content instead of just its metadata. Off by default — see the tool description.", default: false },
+        includeAttachmentContent: { type: "boolean", description: "Return each attachment's full base64 content instead of just its metadata. Off by default — see the tool description. Attachments that were read from a file on disk (attachmentPaths) are never returned as bytes, only their metadata and sourcePath.", default: false },
       },
       required: ["draftId"],
     },
   },
   {
     name: "update_draft",
-    description: "Update an existing locally saved draft's recipients, subject, body, or other fields. Use to edit a draft before sending. Only provided fields are updated — omitted fields retain their current values. After updating, call send_draft to send or sync_draft_to_remote to push to Proton Drafts. The response's attachments are metadata only (filename/contentType/size, no base64 content) even if the draft has attachments from a previous call — use get_draft if you need the actual attachment bytes back.",
+    description: "Update an existing locally saved draft's recipients, subject, body, or other fields. Use to edit a draft before sending. Only provided fields are updated — omitted fields retain their current values. After updating, call send_draft to send or sync_draft_to_remote to push to Proton Drafts. The response's attachments are metadata only (filename/contentType/size, no base64 content) even if the draft has attachments from a previous call — use get_draft if you need the actual attachment bytes back. attachmentPaths are added to the draft's current attachments (a file attached again replaces its earlier copy); attachments, when given, replaces the whole list.",
     annotations: { destructiveHint: false },
     inputSchema: {
       type: "object",
@@ -496,6 +527,8 @@ export const TOOLS = [
           description: "Whether to sync the updated draft to the Proton Drafts mailbox when IMAP is available.",
           default: true,
         },
+        confirmed: { type: "boolean", description: "Only needed with attachmentPaths, when the call is held for confirmation (a message read in this session looked like an attempt to steer an AI, or PROTONMAIL_APPROVAL asks the person): set true after the user agreed to attach those local files." },
+        attachmentPaths: ATTACHMENT_PATHS_PROPERTY,
         attachments: {
           type: "array",
           description: "Attachments with base64 encoded content.",
@@ -2126,6 +2159,8 @@ export const TOOLS = [
           description: "Whether to sync the draft to the Proton Drafts mailbox when IMAP is available.",
           default: true,
         },
+        confirmed: { type: "boolean", description: "Only needed with attachmentPaths, when the call is held for confirmation (a message read in this session looked like an attempt to steer an AI, or PROTONMAIL_APPROVAL asks the person): set true after the user agreed to attach those local files." },
+        attachmentPaths: ATTACHMENT_PATHS_PROPERTY,
         attachments: {
           type: "array",
           description: "Attachments with base64 encoded content.",
@@ -2171,7 +2206,7 @@ export const TOOLS = [
         attachmentId: { type: "string", description: "Stable attachment id returned by list_attachments." },
         includeBase64: { type: "boolean", description: "Include base64 payload in the response.", default: false },
         asImage: { type: "boolean", description: "For png, jpeg, gif and webp attachments: return the picture as MCP image content (which a vision-capable client shows to the model) instead of base64 text. Subject to the same inline size limit.", default: false },
-        saveTo: { type: "string", description: "Relative path within PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to save attachment to disk. Returns file path and size instead of inline base64. Requires env var to be set. A trailing / saves into that folder under the attachment\u0027s file name. Set PROTONMAIL_MAX_INLINE_KB (default 40) to configure the inline size threshold." },
+        saveTo: { type: "string", description: "Relative path within PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to save attachment to disk. Returns the absolute file path, size and sha256 instead of inline base64. Requires env var to be set. A trailing / saves into that folder under the attachment\u0027s file name. Set PROTONMAIL_MAX_INLINE_KB (default 40) to configure the inline size threshold." },
       },
       required: ["emailId", "attachmentId"],
     },
@@ -2191,23 +2226,24 @@ export const TOOLS = [
   },
   {
     name: "save_attachments",
-    description: "Save all qualifying attachments from an email to a directory on disk, with optional filename substring or content-type filters. Use to batch-download attachments from a single email. Returns the list of written file paths. Prefer save_attachment when you need to save one specific attachment by its attachmentId.",
+    description: "Save all qualifying attachments from an email to a directory on disk, with optional filename substring or content-type filters. Use to batch-download attachments from a single email. Each saved file is reported with its absolute outputPath, bytes and sha256, so a follow-up (for example drive_upload in the Proton Drive MCP, the way to move files too big for mail, only after the user agrees) can use it directly. Pass threadId or emailIds (at most 50 messages) instead of emailId to save the attachments of a whole thread or of several messages flat into one folder, named <yyyy-mm-dd>_<sender>_<original file name>; an existing file is never replaced (a taken name gets \" (1)\", \" (2)\"...), and without outputPath the folder is created under the download directory. Prefer save_attachment when you need to save one specific attachment by its attachmentId.",
     annotations: { destructiveHint: false },
     inputSchema: {
       type: "object",
       properties: {
-        emailId: { type: "string", description: "Composite email id in FOLDER::UID format, as returned by get_emails or search_emails." },
-        outputPath: { type: "string", description: "Optional target directory or file path." },
+        emailId: { type: "string", description: "Composite email id in FOLDER::UID format, as returned by get_emails or search_emails. Give exactly one of emailId, emailIds, threadId." },
+        emailIds: { type: "array", items: { type: "string" }, maxItems: 50, description: "Several composite email ids (at most 50): all their attachments are saved flat into one folder with dated names." },
+        threadId: { type: "string", description: "A thread id from get_threads or search_indexed_emails: the attachments of every message in the thread (at most 50 messages) are saved flat into one folder with dated names." },
+        outputPath: { type: "string", description: "Optional target directory or file path (with threadId or emailIds: the folder)." },
         includeInline: { type: "boolean", description: "Include inline attachments.", default: false },
         filenameContains: { type: "string", description: "Optional filename substring filter." },
         contentType: { type: "string", description: "Optional exact content type filter." },
       },
-      required: ["emailId"],
     },
   },
   {
     name: "save_attachment",
-    description: "Save a single email attachment to disk by its attachmentId and return the written file path. Use when you have a specific attachmentId from list_attachments and want to write that file. Prefer save_attachments to save all or filtered attachments from an email without needing individual attachment IDs.",
+    description: "Save a single email attachment to disk by its attachmentId and return the written file path (absolute), its size in bytes and its sha256. Use when you have a specific attachmentId from list_attachments and want to write that file. Prefer save_attachments to save all or filtered attachments from an email without needing individual attachment IDs.",
     annotations: { destructiveHint: false },
     inputSchema: {
       type: "object",
@@ -2215,7 +2251,7 @@ export const TOOLS = [
         emailId: { type: "string", description: "Composite email id in FOLDER::UID format, as returned by get_emails or search_emails." },
         attachmentId: { type: "string", description: "Stable attachment id returned by list_attachments." },
         outputPath: { type: "string", description: "Optional file or directory path to write to." },
-        saveTo: { type: "string", description: "Relative path within PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to save attachment to disk. Returns file path and size instead of inline base64. Requires env var to be set. A trailing / saves into that folder under the attachment\u0027s file name. Set PROTONMAIL_MAX_INLINE_KB (default 40) to configure the inline size threshold." },
+        saveTo: { type: "string", description: "Relative path within PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to save attachment to disk. Returns the absolute file path, size and sha256 instead of inline base64. Requires env var to be set. A trailing / saves into that folder under the attachment\u0027s file name. Set PROTONMAIL_MAX_INLINE_KB (default 40) to configure the inline size threshold." },
       },
       required: ["emailId", "attachmentId"],
     },

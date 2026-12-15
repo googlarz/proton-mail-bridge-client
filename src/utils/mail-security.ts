@@ -1,5 +1,6 @@
 import type { EmailAddress } from "../types/index.js";
 import { normalizeBoolean, optionalBoolean } from "./helpers.js";
+import { hasAttachmentPaths } from "./attachment-files.js";
 
 // Looks at one message for signs that it is written to manipulate a model or to deceive a reader, so the model can be
 // told and the tools that act on the outside world can ask for a confirmation after such a message was read. It judges
@@ -252,6 +253,10 @@ export const TAINT_GATED_TOOLS = new Set([
 // Tools that only act for some arguments: apply_rules runs its rules when dryRun is false (it previews otherwise), the
 // batch tools are gated for the actions that destroy, and the flag tools when they add \Deleted.
 const DESTRUCTIVE_ACTIONS = new Set(["delete", "trash"]);
+// The draft tools read local files into a message only when attachmentPaths is given: a file on this computer ends up in mail
+// that a later send_draft delivers (and syncing the draft puts it on Proton's servers), so after a high-risk message was read
+// they ask like the send tools do, and with PROTONMAIL_APPROVAL on the person sees the paths.
+export const FILE_ATTACHING_DRAFT_TOOLS = new Set(["create_draft", "update_draft", "create_reply_draft", "create_forward_draft", "create_thread_reply_draft"]);
 export const FLAG_TOOLS = new Set(["update_message_flags", "bulk_update_flags", "flag_thread"]);
 // The move tools and the argument naming where the mail goes. Moving into Trash is trashing, whichever tool does it.
 const MOVE_TARGET_ARGS: Record<string, string> = { move_email: "targetFolder", bulk_move: "targetFolder", restore_email: "targetFolder", move_thread: "destination" };
@@ -278,6 +283,7 @@ export function isGatedAction(name: string, args: Record<string, unknown>, decla
   }
   if (FLAG_TOOLS.has(name)) return addsDeletedFlag(args.flagsToAdd) && !(declared.has("dryRun") && normalizeBoolean(args.dryRun, false));
   if (name in MOVE_TARGET_ARGS) return isTrashPath(args[MOVE_TARGET_ARGS[name]]) && !(declared.has("dryRun") && normalizeBoolean(args.dryRun, false));
+  if (FILE_ATTACHING_DRAFT_TOOLS.has(name)) return hasAttachmentPaths(args);
   if (!TAINT_GATED_TOOLS.has(name)) return false;
   if (declared.has("dryRun") && normalizeBoolean(args.dryRun, false)) return false;
   if (declared.has("enabled") && optionalBoolean(args.enabled) === false) return false;

@@ -7,6 +7,7 @@ import { isGrantableTool } from "../utils/delegation.js";
 import { normalizeBoolean, parseEmails } from "../utils/helpers.js";
 import { logger } from "../utils/logger.js";
 import { type MailTaint, isGatedAction } from "../utils/mail-security.js";
+import { hasAttachmentPaths } from "../utils/attachment-files.js";
 import { optionalAddressList, optionalString } from "./args.js";
 import { sanitizeAuditValue } from "./audit.js";
 import { getReplyRecipients, uniqueAddresses } from "./compose.js";
@@ -57,6 +58,8 @@ export class Delegation {
     try {
       // A preview is not gated; and a session that read steering mail needs the person, not a standing permission.
       if (!isGatedAction(name, args, options.declared) || taint.current()) return false;
+      // A grant names recipients, not files: local files read from disk always need the person.
+      if (hasAttachmentPaths(args)) return false;
       // Only a call that would otherwise be stopped (the person asked, or the handler wanting confirmed: true) spends a grant.
       const personWouldBeAsked = options.approval === "require" || (options.approval === "elicit" && options.canElicit);
       if (!personWouldBeAsked && !(config.runtime.confirmDestructive && !normalizeBoolean(args.confirmed, false))) return false;
@@ -148,6 +151,8 @@ export class Delegation {
         if (!draftId) return undefined;
         const { bundle: stored, rest } = this.deps.resolveAccountForEmailId(draftId);
         const draft = await stored.draftStore.getDraft(rest);
+        // A draft holding files read from disk needs the person, as attachmentPaths does on a send tool.
+        if (draft.attachments.some((attachment) => attachment.sourcePath)) return undefined;
         return { bundle: sendingAs(draft.from, stored), recipients: [...draft.to, ...draft.cc, ...draft.bcc] };
       }
       default:

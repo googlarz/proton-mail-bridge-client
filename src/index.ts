@@ -46,7 +46,7 @@ import { handleMessageActionTool } from "./tools/message-actions.js";
 import { autoresponderPatch, handleTemplateAndReminderTool } from "./tools/templates-and-reminders.js";
 import { logger } from "./utils/logger.js";
 import { ToolResult, createTextResult } from "./tools/results.js";
-import { withIgnoredArgumentsNote, asObject, optionalAddressList, requireAddressList, requireString } from "./tools/args.js";
+import { withIgnoredArgumentsNote, asObject, optionalAddressList, optionalAttachmentList, requireAddressList, requireString } from "./tools/args.js";
 import { addressValues, extractUnsubscribeInfo, getReplyRecipients, uniqueAddresses } from "./tools/compose.js";
 import { effectiveRule } from "./services/rules-service.js";
 import { parseInvite } from "./utils/ical-reply.js";
@@ -61,6 +61,7 @@ import { cardsForImport, contactPatchFromArgs, handleContactTool, readVcfFile } 
 import { recipientHint } from "./tools/recipient-resolver.js";
 import { assessMail, isGatedAction, withRiskScan } from "./utils/mail-security.js";
 import { applyApprovalPolicy, clientCanElicit, contentDigest, type ApprovalLookups } from "./utils/approval.js";
+import { loadAttachmentFiles, parseAttachmentPaths, sizedBase64 } from "./utils/attachment-files.js";
 import { parseVcf } from "./utils/vcard.js";
 import { buildEmailResourceUri, buildEventsResourceUri, buildThreadResourceUri, buildDraftResourceUri, formatEmailResource, formatThreadResource, formatDraftResource, parseResourceUri } from "./tools/resources.js";
 import { MissingCredentialsError, buildConfigFromEnv } from "./config-env.js";
@@ -141,6 +142,15 @@ function approvalLookups(ctx: ReturnType<typeof createToolContext>): ApprovalLoo
         const reason = fixableReason(error);
         if (reason) return { refused: reason };
         throw error;
+      }
+    },
+    // The files attachmentPaths names, through the guards the call itself uses but without reading them (and the size limit, with the base64 attachments).
+    attachmentFiles: async (args) => {
+      try {
+        const files = await loadAttachmentFiles(ctx.config, parseAttachmentPaths(args.attachmentPaths), { existing: sizedBase64(optionalAttachmentList(args.attachments) ?? []), read: false });
+        return { files: files.map(({ path, filename, size }) => ({ path, filename, size })) };
+      } catch (error) {
+        return { files: [], error: error instanceof Error ? error.message : String(error) };
       }
     },
     draft: async (id) => {

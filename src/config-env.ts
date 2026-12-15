@@ -7,8 +7,10 @@ import { DEFAULT_APPROVAL_TIMEOUT_SECONDS, parseApprovalEnv } from "./utils/appr
 import { parseDelegationEnv } from "./utils/delegation.js";
 import { homedir } from "node:os";
 import { join, isAbsolute } from "node:path";
+import { attachFolderProblem } from "./utils/attach-folder-policy.js";
 import { DEFAULT_INDEX_BODY_CHARS, MAX_INDEX_BODY_CHARS, isValidEmail, slugifyAccountAddress } from "./utils/helpers.js";
 import { parseListValues } from "./tools/args.js";
+import { DEFAULT_DRIVE_FOLDER, DEFAULT_MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_BYTES_CEILING, isDriveFolderName } from "./utils/attachment-files.js";
 import { readFileSync } from "node:fs";
 import { execSync } from "node:child_process";
 import { type EmailAction, type SafetyMode, type AccountConfig, type ProtonMailConfig, type EmbeddingsConfig } from "./types/index.js";
@@ -106,6 +108,36 @@ function parsePositiveIntegerEnv(name: string, defaultValue: number): number {
   if (!raw || !/^\d+$/.test(raw)) return defaultValue;
   const parsed = Number.parseInt(raw, 10);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : defaultValue;
+}
+
+// Strict like the other safety values: a typo must stop the start, not quietly become the default. Empty, or an unfilled
+// "${user_config...}" from a host that did not substitute it, is "not set".
+export function parseAttachmentLimitEnv(name: string): number {
+  const raw = process.env[name]?.trim();
+  if (!raw || raw.startsWith("${")) return DEFAULT_MAX_ATTACHMENT_BYTES;
+  const parsed = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_ATTACHMENT_BYTES_CEILING) {
+    throw new Error(`${name} must be a whole number of bytes between 1 and ${MAX_ATTACHMENT_BYTES_CEILING} (got "${raw}"). Unset it for the default of ${DEFAULT_MAX_ATTACHMENT_BYTES} bytes (25 MB).`);
+  }
+  return parsed;
+}
+
+// A Proton Drive folder name that only appears in messages as a suggestion: plain text, short, no ".." segments.
+export function parseDriveFolderEnv(name: string): string {
+  const raw = process.env[name]?.trim();
+  if (!raw || raw.startsWith("${")) return DEFAULT_DRIVE_FOLDER;
+  if (!isDriveFolderName(raw)) {
+    throw new Error(`${name} must be a folder name of up to 100 letters, digits, spaces, dots, dashes, underscores or slashes (got "${raw}").`);
+  }
+  return raw;
+}
+
+// The folder files may be attached from: absolute, so it cannot mean different places depending on where the server was started.
+export function parseAttachDirEnv(name: string): string | undefined {
+  const raw = process.env[name]?.trim();
+  if (!raw || raw.startsWith("${")) return undefined;
+  if (!isAbsolute(raw)) throw new Error(`${name} must be an absolute path, got: ${raw}`);
+  return raw;
 }
 
 // Ports need a hard failure, not the silent clamping parseIntegerEnv applies
@@ -383,6 +415,8 @@ export function buildConfigFromEnv(): ProtonMailConfig {
   const allowEmptyFolder = parseBooleanEnv("PROTONMAIL_ALLOW_EMPTY_FOLDER", false);
   const restrictOutboundToSelf = parseBooleanEnv("PROTONMAIL_RESTRICT_OUTBOUND_TO_SELF", false);
   const allowFileDownloadDir = process.env.PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR?.trim() || undefined;
+  const allowAttachDir = parseAttachDirEnv("PROTONMAIL_ALLOW_ATTACH_DIR");
+  const maxAttachmentBytes = parseAttachmentLimitEnv("PROTONMAIL_MAX_ATTACHMENT_BYTES");
   // The Desktop bundle always passes this one: empty, or an unfilled "${user_config...}", is "not set".
   const pdfBrowser = process.env.PROTONMAIL_PDF_BROWSER?.trim();
   const imapUsername = process.env.PROTONMAIL_IMAP_USERNAME?.trim() || username;
@@ -398,6 +432,12 @@ export function buildConfigFromEnv(): ProtonMailConfig {
 
   if (dataDir && !isAbsolute(dataDir)) {
     throw new Error("PROTONMAIL_DATA_DIR must be absolute, got: " + dataDir);
+  }
+  // The same checks as the setup wizard makes: a folder set by hand (or by the Desktop bundle's picker) must not be the home directory,
+  // a filesystem root, the data directory, or one that holds keys or this program's own settings: everything in it can be attached.
+  if (allowAttachDir) {
+    const problem = attachFolderProblem(allowAttachDir, { dataDirs: [dataDir], claudeConfigFiles: process.env.CLAUDE_DESKTOP_CONFIG_PATH?.trim() ? [process.env.CLAUDE_DESKTOP_CONFIG_PATH.trim()] : [] });
+    if (problem) throw new Error(`PROTONMAIL_ALLOW_ATTACH_DIR ${allowAttachDir} ${problem} Choose a dedicated folder (proton-mail-bridge-client setup-attachments does this for you).`);
   }
   const embeddings = parseEmbeddingsEnv();
 
@@ -467,6 +507,9 @@ export function buildConfigFromEnv(): ProtonMailConfig {
       allowEmptyFolder,
       restrictOutboundToSelf,
       allowFileDownloadDir,
+      allowAttachDir,
+      maxAttachmentBytes,
+      driveFolder: parseDriveFolderEnv("PROTONMAIL_DRIVE_FOLDER"),
       // The value is in KB despite the historical name; PROTONMAIL_MAX_INLINE_KB is the clear spelling and wins.
       maxInlineBytes: parseIntegerEnv("PROTONMAIL_MAX_INLINE_KB", parseIntegerEnv("PROTONMAIL_MAX_INLINE_BYTES", 40, 1, 10240), 1, 10240),
       shortenLinks: parseBooleanEnv("PROTONMAIL_SHORTEN_LINKS", false),

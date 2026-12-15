@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "proton-mail-bridge-client",
   "display_name": "Proton Mail Bridge",
-  "version": "2.22.2",
+  "version": "2.23.0",
   "description": "Proton Mail for Claude Desktop via Proton Bridge. Can be set to read-only or drafts-only, to ask your approval for sends and deletes, and keeps a tamper-evident audit log. Default is full mode (sending allowed). The server and index run locally; text Claude reads goes to the model provider.",
   "long_description": "Give Claude full access to your Proton Mail inbox: read, search, send, draft, triage threads, manage folders and labels, save attachments, and more — 129 tools in total.\n\nThe server and its index are local: Proton Bridge decrypts your mail and exposes it over local IMAP/SMTP, this server reads that connection and builds a local SQLite search index, and Claude Desktop talks to it as a local stdio process. The text of mail that Claude reads goes to the model provider (unless the model is local); mail leaves your machine otherwise only through your own Proton account when you send.\n\nThe default mode is full (sending allowed, no approval). The safety settings below can restrict it: read-only, drafts, assisted, or approval of sends and deletes.\n\nRequires Proton Bridge to be installed, signed in, and running first — see proton.me/mail/bridge.",
   "author": {
@@ -39,6 +39,8 @@
         "PROTONMAIL_ACCOUNTS_JSON": "${user_config.accounts_json}",
         "PROTONMAIL_DATA_DIR": "${user_config.data_dir}",
         "PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR": "${user_config.download_dir}",
+        "PROTONMAIL_ALLOW_ATTACH_DIR": "${user_config.attach_dir}",
+        "PROTONMAIL_DRIVE_FOLDER": "${user_config.drive_folder}",
         "PROTONMAIL_TOOL_TIER": "${user_config.tool_tier}",
         "PROTONMAIL_TOOLSET": "${user_config.toolset}",
         "PROTONMAIL_APPROVAL": "${user_config.approval}",
@@ -143,6 +145,18 @@
       "type": "directory",
       "title": "Attachment download directory",
       "description": "Folder that save_attachment and export_email may write into. Leave empty to disable saving to disk.",
+      "required": false
+    },
+    "attach_dir": {
+      "type": "directory",
+      "title": "Attachment source directory",
+      "description": "Folder whose files send_email, drafts, replies and forwards may attach (attachmentPaths). Files outside it are never read. Leave empty to disable attaching files from disk. Attachments are limited to 25 MB in total; larger files go as a Proton Drive link.",
+      "required": false
+    },
+    "drive_folder": {
+      "type": "string",
+      "title": "Proton Drive folder hint",
+      "description": "Name of the Proton Drive folder the assistant is told to suggest when a file is too big for mail (default Mail). Only a hint in messages; it grants nothing.",
       "required": false
     },
     "tool_tier": {

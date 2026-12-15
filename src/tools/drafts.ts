@@ -8,10 +8,12 @@ import { createTextResult } from "./results.js";
 import { syncDraftToRemote, clearRemoteDraft, pickReplyTargetFromThread, verifySentCopy } from "./actions.js";
 import { withAudit, sanitizeAuditValue } from "./audit.js";
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
-import { optionalAddressList, optionalAttachmentList, optionalClearableString, optionalString, parseBodyEdits, requireAddressList, requireString } from "./args.js";
+import { optionalAddressList, optionalClearableString, optionalString, parseBodyEdits, requireAddressList, requireString } from "./args.js";
 import { parseEmails, ensureValidEmails, isValidEmail, normalizeBoolean, normalizeLimit, withAccountPrefix, projectFields, optionalBoolean } from "../utils/helpers.js";
 import { parseWhen } from "../utils/dates.js";
 import { ensureMailboxWriteAllowed, resolveRemoteDraftSync, ensureRemoteDraftSyncAllowed, ensureDestructiveConfirmed, ensureSendAllowed, ensureOutboundRecipientsAllowed } from "../utils/runtime-policy.js";
+import { collectAttachments } from "./outgoing-attachments.js";
+import { assertAttachmentsWithinLimit, parseAttachmentPaths } from "../utils/attachment-files.js";
 import type { ToolContext } from "./context.js";
 import type { ToolResult } from "./results.js";
 import type { SendEmailInput } from "../types/index.js";
@@ -34,7 +36,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       const body = requireString(args, "body");
       const replyTo = optionalString(args, "replyTo");
       const from = optionalString(args, "from");
-      const attachments = optionalAttachmentList(args.attachments);
+      const attachments = await collectAttachments(args, config);
       const priority = optionalString(args, "priority");
 
       ensureValidEmails(to, "to");
@@ -135,7 +137,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       const body = requireString(args, "body");
       const isHtml = normalizeBoolean(args.isHtml, false);
       const replyAll = normalizeBoolean(args.replyAll, false);
-      const attachments = optionalAttachmentList(args.attachments);
+      const attachments = await collectAttachments(args, config);
       const extraCc = parseEmails(optionalAddressList(args, "cc"));
       const extraBcc = parseEmails(optionalAddressList(args, "bcc"));
       const recipients = getReplyRecipients(detail, createReplyReadBundle.config.smtp.username, replyAll, allAccountAddresses());
@@ -247,7 +249,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       const to = parseEmails(requireAddressList(args, "to"));
       const cc = parseEmails(optionalAddressList(args, "cc"));
       const bcc = parseEmails(optionalAddressList(args, "bcc"));
-      const callerAttachments = optionalAttachmentList(args.attachments) ?? [];
+      const callerAttachments = (await collectAttachments(args, config)) ?? [];
 
       ensureValidEmails(to, "to");
       ensureValidEmails(cc, "cc");
@@ -268,6 +270,8 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
           )
         : [];
       const attachments = [...originalAttachments, ...callerAttachments];
+      // The size limit counts the forwarded message's own attachments too.
+      assertAttachmentsWithinLimit(config, attachments);
 
       // Same from-based draftStore routing as create_reply_draft — defaults to
       // the ORIGINAL MESSAGE's own account, not always primary, when `from`
@@ -419,9 +423,12 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       // default now (same redaction as list_drafts/update_draft/create_draft),
       // with an explicit opt-in for the rare case the caller actually needs
       // the raw bytes back.
+      // Never the bytes of a file that was read from disk (attachmentPaths): handing them back would let the same
+      // content be re-attached as base64, past the grant and taint rules that apply to files from disk.
+      const redacted = redactDraftAttachmentsForListing(draft);
       const draftResponse = normalizeBoolean(args.includeAttachmentContent, false)
-        ? draft
-        : redactDraftAttachmentsForListing(draft);
+        ? { ...draft, attachments: draft.attachments.map((attachment, index) => (attachment.sourcePath ? redacted.attachments[index] : attachment)) }
+        : redacted;
       return createTextResult(
         draftResponse,
         false,
@@ -460,7 +467,12 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       const replyTo = optionalClearableString(args, "replyTo");
       const from = optionalString(args, "from");
       const priority = optionalString(args, "priority");
-      const attachments = args.attachments === undefined ? undefined : optionalAttachmentList(args.attachments);
+      // attachmentPaths add to the draft's current attachments (a given `attachments` list replaces them, as before).
+      // A value of the wrong type is an error, never silently ignored (parseAttachmentPaths throws on it); an empty list adds nothing.
+      const attachmentsGiven = args.attachments !== undefined || parseAttachmentPaths(args.attachmentPaths).length > 0;
+      const attachments = attachmentsGiven
+        ? await collectAttachments(args, config, args.attachments === undefined ? (await updateDraftBundle.draftStore.getDraft(updateDraftIdRest)).attachments : undefined)
+        : undefined;
 
       if (to) {
         ensureValidEmails(to, "to");
@@ -678,7 +690,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       const body = requireString(args, "body");
       const isHtml = normalizeBoolean(args.isHtml, false);
       const replyAll = normalizeBoolean(args.replyAll, false);
-      const attachments = optionalAttachmentList(args.attachments);
+      const attachments = await collectAttachments(args, config);
       const extraCc = parseEmails(optionalAddressList(args, "cc"));
       const extraBcc = parseEmails(optionalAddressList(args, "bcc"));
       const recipients = getReplyRecipients(detail, threadReplyBundle.config.smtp.username, replyAll, allAccountAddresses());
@@ -834,6 +846,8 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       // see send_email's comment. isSelfAddress also fixes the IMAP-vs-SMTP
       // username mismatch the old inline check's comment warned about.
       ensureOutboundRecipientsAllowed(config.runtime, sendBundleForDraft.config.smtp.username, [...draft.to, ...draft.cc, ...draft.bcc]);
+      // The limit may be lower now than when the draft was made.
+      assertAttachmentsWithinLimit(config, draft.attachments);
 
       const draftPayload: SendEmailInput = {
         to: draft.to,
@@ -1064,6 +1078,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       // Shared helper, and the sending account's own address as "self" —
       // see send_draft's identical fix.
       ensureOutboundRecipientsAllowed(config.runtime, sendBundleForScheduleDraft.config.smtp.username, [...draft.to, ...draft.cc, ...draft.bcc]);
+      assertAttachmentsWithinLimit(config, draft.attachments);
 
       await ctx.delegation.claim(args, name, sendBundleForScheduleDraft, [...draft.to, ...draft.cc, ...draft.bcc]);
       const queued = await withAudit(auditService, name, args, async () =>

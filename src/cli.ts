@@ -5,6 +5,8 @@ import { accessSync, constants as fsConstants, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { homedir, release as osRelease } from "node:os";
+import { resolve as resolvePath } from "node:path";
+import { detectDriveMcp, driveMcpLine, type DriveMcpCheck } from "./utils/drive-mcp-detect.js";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -26,6 +28,7 @@ import { buildSchedule, defaultSchedulerSystem, findStableAlias, parseTimeOfDay,
 import { getClaudeDesktopInstallStatus } from "./scripts/check-claude-desktop.js";
 import { installClaudeDesktopConfig } from "./scripts/install-claude-desktop.js";
 import { runClaudeDesktopSetupWizard } from "./scripts/setup-claude-desktop.js";
+import { type SetupAttachmentsOptions, type SetupAttachmentsResult, setupAttachmentsFolder } from "./scripts/attachments-folder.js";
 
 let _pkgVersion: string | undefined;
 async function getPkgVersion(): Promise<string> {
@@ -44,6 +47,8 @@ export interface ParsedCliArgs {
   subcommand?: string;
   positionals: string[];
   flags: CliFlags;
+  /** Flags that may be given more than once (--attach), every value in the order given. */
+  lists?: Record<string, string[]>;
 }
 
 // Every flag this CLI reads via isTruthyFlag() below — none of them ever takes a value in
@@ -59,6 +64,9 @@ const BOOLEAN_FLAGS = new Set([
   "unread-only", "unstar", "unstarred", "version", "wait",
 ]);
 
+// Flags that take a value and may be repeated: each use adds one.
+const REPEATABLE_FLAGS = new Set(["attach"]);
+
 // A command-line mistake (unknown flag, malformed number, repeated flag, missing filter):
 // reported on stderr and exits 2, as opposed to a runtime failure, which exits 1.
 export class CliUsageError extends Error {}
@@ -70,6 +78,7 @@ export class CliUsageError extends Error {}
 export function parseCliArgs(argv: string[]): ParsedCliArgs {
   const positionals: string[] = [];
   const flags: CliFlags = {};
+  const lists: Record<string, string[]> = {};
   let optionsEnded = false;
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -106,6 +115,11 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       }
     }
 
+    if (REPEATABLE_FLAGS.has(key)) {
+      if (typeof value !== "string" || value === "") throw new CliUsageError(`--${key} needs a value (--${key} <path>; repeat it for more).`);
+      (lists[key] ??= []).push(value);
+      continue;
+    }
     if (Object.hasOwn(flags, key) && !BOOLEAN_FLAGS.has(key)) {
       throw new CliUsageError(`--${key} was given more than once; pass it a single time.`);
     }
@@ -121,6 +135,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     subcommand,
     positionals: positionals.slice(consumed),
     flags,
+    lists,
   };
 }
 
@@ -216,6 +231,7 @@ function printHelp(): void {
       "  claude check           Check Claude Desktop integration status",
       "  claude update          Alias for claude install",
       "  setup-claude-desktop   Run the Claude Desktop setup wizard (works from any install)",
+      "  setup-attachments      Choose the folder the assistant may attach files from (you set it; the assistant cannot)",
       "",
       "Global flags:",
       "  --version, -v          Print version and exit",
@@ -273,6 +289,8 @@ interface CommandSpec {
 const BODY_FLAGS = ["body"];
 const SEARCH_FLAGS = ["folder", "limit", "live", "sync", "label", "from", "to", "subject", "domain", "dateFrom", "dateTo", "read", "unread", "starred", "unstarred"];
 const DRAFT_COPY_FLAGS = ["cc", "bcc", "notes"];
+// The draft commands ask for a person's yes (--confirmed) only when they read files from disk and the session needs one.
+const DRAFT_ATTACH_FLAGS = ["attach", "confirmed"];
 const BULK_FILTER_FLAGS = ["from", "subject", "since", "before"];
 
 export const COMMAND_SPECS: Record<string, CommandSpec> = {
@@ -280,6 +298,7 @@ export const COMMAND_SPECS: Record<string, CommandSpec> = {
   schedule: { usage: "schedule [--job digest|brief] [--at HH:MM] [--system launchd|systemd|cron|schtasks] [--output <file>] [--password-file <file>]", description: "Print the scheduler definition that runs `digest` (or `brief`, as a notification) every day, with the commands to switch it on (installs nothing)", flags: ["job", "at", "system", "output", "password-file"] },
   help: { usage: "help [command]", description: "Show the command list, or the help for one command", flags: [] },
   version: { usage: "version [--check]", description: "Print the version and exit; --check also asks the npm registry whether a newer release exists", flags: ["check"] },
+  "setup-attachments": { usage: "setup-attachments [--dir <path>]", description: "Choose the one local folder the assistant may attach files from (PROTONMAIL_ALLOW_ATTACH_DIR) and write it into the Claude Desktop config; asks you at a terminal, creates the folder if missing. Only you can set it: there is no assistant tool for this", flags: ["dir"] },
   "setup-claude-desktop": { usage: "setup-claude-desktop [--no-check]", description: "Run the Claude Desktop setup wizard (works from any install); afterwards it makes a read-only check of your mailbox unless --no-check is given", flags: ["no-check"] },
   claude: { usage: "claude <setup|install|check|update|doctor> [--no-check]", description: "Claude Desktop integration: setup wizard, install or update the runtime, check status (update is an alias for install, doctor for check); --no-check skips the wizard's mailbox check", flags: ["no-check"] },
   status: { usage: "status", description: "Show local config, index, runtime, and Claude Desktop status", flags: [] },
@@ -313,9 +332,9 @@ export const COMMAND_SPECS: Record<string, CommandSpec> = {
   batch: { usage: "batch <action> <emailId...> [--ids <a,b,c>] [--folder <name>] [--dry-run]", description: "Apply an action (mark_read|mark_unread|star|unstar|archive|trash|restore) to multiple emails; exits 1 if any item failed", flags: ["action", "ids", "folder", "dry-run"] },
   "bulk-delete": { usage: "bulk-delete (--from <v> | --subject <v> | --since <date> | --before <date>)... [--folder <name>] [--dry-run] [--permanent] [--max <n>] [--confirmed]", description: "Delete emails matching the filters (moves to Trash unless --permanent). At least one filter is required; use --dry-run first", flags: [...BULK_FILTER_FLAGS, "folder", "dry-run", "permanent", "max", "confirmed"] },
   "bulk-move": { usage: "bulk-move <folder> (--from <v> | --subject <v> | --since <date> | --before <date>)... [--folder <name>] [--dry-run] [--max <n>]", description: "Move emails matching the filters to a folder. At least one filter is required; use --dry-run first", flags: [...BULK_FILTER_FLAGS, "target-folder", "folder", "dry-run", "max"] },
-  send: { usage: "send --to <addr> --subject <text> (--body <text> | stdin) [--cc <a>] [--bcc <a>] [--html] [--dry-run] [--confirmed] [--undo-window <s>] [--wait]", description: "Send an email", flags: ["to", "cc", "bcc", "subject", ...BODY_FLAGS, "html", "dry-run", "confirmed", "undo-window", "wait"] },
-  reply: { usage: "reply <emailId> (--body <text> | stdin) [--reply-all] [--confirmed] [--undo-window <s>]", description: "Reply to an email", flags: [...BODY_FLAGS, "reply-all", "all", "confirmed", "undo-window"] },
-  forward: { usage: "forward <emailId> --to <addr> [--body <text> | stdin] [--confirmed] [--undo-window <s>]", description: "Forward an email", flags: ["to", ...BODY_FLAGS, "confirmed", "undo-window"] },
+  send: { usage: "send --to <addr> --subject <text> (--body <text> | stdin) [--cc <a>] [--bcc <a>] [--attach <file>]... [--html] [--dry-run] [--confirmed] [--undo-window <s>] [--wait]", description: "Send an email (--attach adds a file from disk, repeatable; needs PROTONMAIL_ALLOW_ATTACH_DIR)", flags: ["to", "cc", "bcc", "subject", ...BODY_FLAGS, "attach", "html", "dry-run", "confirmed", "undo-window", "wait"] },
+  reply: { usage: "reply <emailId> (--body <text> | stdin) [--reply-all] [--attach <file>]... [--confirmed] [--undo-window <s>]", description: "Reply to an email (--attach adds a file from disk, repeatable)", flags: [...BODY_FLAGS, "reply-all", "all", "attach", "confirmed", "undo-window"] },
+  forward: { usage: "forward <emailId> --to <addr> [--body <text> | stdin] [--attach <file>]... [--confirmed] [--undo-window <s>]", description: "Forward an email (--attach adds a file from disk, repeatable)", flags: ["to", ...BODY_FLAGS, "attach", "confirmed", "undo-window"] },
   "test-email": { usage: "test-email <addr> [--message <text>] [--confirmed]", description: "Send a test email to verify SMTP (--confirmed if required)", flags: ["to", "message", "confirmed"] },
   thread: { usage: "thread <threadId>", description: "Fetch a full thread by id", flags: ["id"] },
   "thread-brief": { usage: "thread-brief <threadId>", description: "Summarise a thread (latest in/out, next action)", flags: ["id"] },
@@ -334,15 +353,15 @@ export const COMMAND_SPECS: Record<string, CommandSpec> = {
   notify: { usage: "notify [--folder <name>] [--timeout <s>]", description: "Daemon: watch a folder and send a system notification on new mail, and when it cannot reach or log in to Bridge (once per problem, and when it recovers)", flags: ["folder", "timeout"] },
   drafts: { usage: "drafts [--sent]", description: "List local drafts", flags: ["sent"] },
   "remote-drafts": { usage: "remote-drafts [--limit <n>] [--offset <n>]", description: "List drafts in the Proton Drafts mailbox", flags: ["limit", "offset"] },
-  "draft-create": { usage: "draft-create --subject <text> [--to <addr>] (--body <text> | stdin) [--cc <a>] [--bcc <a>]", description: "Create a draft", flags: ["to", "cc", "bcc", "subject", ...BODY_FLAGS] },
+  "draft-create": { usage: "draft-create --subject <text> [--to <addr>] (--body <text> | stdin) [--cc <a>] [--bcc <a>] [--attach <file>]... [--confirmed]", description: "Create a draft (--attach adds a file from disk, repeatable)", flags: ["to", "cc", "bcc", "subject", ...BODY_FLAGS, ...DRAFT_ATTACH_FLAGS] },
   "draft-read": { usage: "draft-read <id>", description: "Read a saved draft", flags: ["id"] },
-  "draft-update": { usage: "draft-update <id> [--subject <text>] [--body <text> | stdin] [--to <a>] [--cc <a>] [--bcc <a>] [--notes <text>]", description: "Update a draft", flags: ["id", "to", "cc", "bcc", "subject", ...BODY_FLAGS, "notes"] },
-  "draft-reply": { usage: "draft-reply <emailId> (--body <text> | stdin) [--reply-all]", description: "Create a reply draft", flags: ["id", ...BODY_FLAGS, "reply-all", "all", ...DRAFT_COPY_FLAGS] },
-  "draft-forward": { usage: "draft-forward <emailId> --to <addr> [--body <text> | stdin]", description: "Create a forward draft", flags: ["id", "to", ...BODY_FLAGS, ...DRAFT_COPY_FLAGS] },
+  "draft-update": { usage: "draft-update <id> [--subject <text>] [--body <text> | stdin] [--to <a>] [--cc <a>] [--bcc <a>] [--notes <text>] [--attach <file>]... [--confirmed]", description: "Update a draft (--attach adds files from disk to the draft's attachments)", flags: ["id", "to", "cc", "bcc", "subject", ...BODY_FLAGS, "notes", ...DRAFT_ATTACH_FLAGS] },
+  "draft-reply": { usage: "draft-reply <emailId> (--body <text> | stdin) [--reply-all] [--attach <file>]... [--confirmed]", description: "Create a reply draft (--attach adds a file from disk, repeatable)", flags: ["id", ...BODY_FLAGS, "reply-all", "all", ...DRAFT_COPY_FLAGS, ...DRAFT_ATTACH_FLAGS] },
+  "draft-forward": { usage: "draft-forward <emailId> --to <addr> [--body <text> | stdin] [--attach <file>]... [--confirmed]", description: "Create a forward draft (--attach adds a file from disk, repeatable)", flags: ["id", "to", ...BODY_FLAGS, ...DRAFT_COPY_FLAGS, ...DRAFT_ATTACH_FLAGS] },
   "draft-sync": { usage: "draft-sync <id>", description: "Sync a local draft to the Proton Drafts mailbox", flags: ["id"] },
   "draft-send": { usage: "draft-send <id> [--args '{...}']", description: "Send a saved draft (dryRun etc. via --args)", flags: ["id", "args", "args-file"] },
   "draft-delete": { usage: "draft-delete <id>", description: "Delete a saved draft", flags: ["id"] },
-  "draft-thread-reply": { usage: "draft-thread-reply <threadId> (--body <text> | stdin) [--reply-all]", description: "Create a reply draft for a thread", flags: ["id", ...BODY_FLAGS, "reply-all", "all", ...DRAFT_COPY_FLAGS] },
+  "draft-thread-reply": { usage: "draft-thread-reply <threadId> (--body <text> | stdin) [--reply-all] [--attach <file>]... [--confirmed]", description: "Create a reply draft for a thread (--attach adds a file from disk, repeatable)", flags: ["id", ...BODY_FLAGS, "reply-all", "all", ...DRAFT_COPY_FLAGS, ...DRAFT_ATTACH_FLAGS] },
   "grant-create": { usage: "grant-create --tools <a,b> --recipients <addr|@domain,...> --expires <30m|12h|7d|ISO> [--uses <n>] [--note <text>] [--account <slug|address>]", description: `Give the assistant a narrow, expiring permission to send (tools: ${GRANTABLE_TOOLS.join(", ")}; every To/Cc/Bcc must match; at most ${MAX_GRANT_USES} uses and ${MAX_GRANT_DAYS} days; an --expires date or time without a UTC offset is local time, and a bare date ends the grant as that day starts). Honoured only by a server started with PROTONMAIL_DELEGATION=on`, flags: ["tools", "recipients", "expires", "uses", "note", "account"] },
   "grant-list": { usage: "grant-list [--all] [--account <slug|address>]", description: "List the delegation grants in force (--all also shows used up, expired and revoked ones)", flags: ["all", "account"] },
   "grant-revoke": { usage: "grant-revoke <id> [--account <slug|address>]", description: "Revoke a delegation grant at once", flags: ["account"] },
@@ -470,7 +489,7 @@ function assertKnownFlags(parsed: ParsedCliArgs): void {
   const spec = specForCommand(parsed.command);
   if (!spec) return;
   const allowed = new Set([...GLOBAL_FLAGS, ...spec.flags]);
-  const unknown = Object.keys(parsed.flags).filter((flag) => !allowed.has(flag));
+  const unknown = [...Object.keys(parsed.flags), ...Object.keys(parsed.lists ?? {})].filter((flag) => !allowed.has(flag));
   if (unknown.length === 0) return;
   const valid = [...allowed].filter((flag) => flag !== "v").map((flag) => `--${flag}`).join(", ");
   throw new CliUsageError(
@@ -486,6 +505,13 @@ function isTruthyFlag(value: string | boolean | undefined): boolean {
     return false;
   }
   return ["1", "true", "yes", "y"].includes(value.trim().toLowerCase());
+}
+
+// --attach <path> (repeatable) as the attachmentPaths of the tool call. A path is taken from where the command was run, then made
+// absolute, so the server (which may run elsewhere) is told the file the user meant; it still only reads inside PROTONMAIL_ALLOW_ATTACH_DIR.
+function attachmentPathsFlag(parsed: ParsedCliArgs): string[] | undefined {
+  const paths = parsed.lists?.attach;
+  return paths && paths.length > 0 ? paths.map((path) => resolvePath(path)) : undefined;
 }
 
 function getStringFlag(flags: CliFlags, key: string): string | undefined {
@@ -813,6 +839,9 @@ function renderStatus(status: Record<string, unknown>): string {
     }
   }
 
+  const drive = status.protonDriveMcp as DriveMcpCheck | undefined;
+  if (drive) lines.push(driveMcpLine(drive));
+
   return `${lines.join("\n")}\n`;
 }
 
@@ -836,9 +865,10 @@ function buildSearchFilters(parsed: ParsedCliArgs): SearchEmailsInput {
 async function runStatus(parsed: ParsedCliArgs): Promise<void> {
   const wantJson = isTruthyFlag(parsed.flags.json);
   await withServices(async ({ config, localIndexService, backgroundSyncService }) => {
-    const [index, claudeDesktop] = await Promise.all([
+    const [index, claudeDesktop, protonDriveMcp] = await Promise.all([
       localIndexService.getStatus(),
       getClaudeDesktopInstallStatus(),
+      detectDriveMcp(),
     ]);
 
     const result = {
@@ -855,6 +885,7 @@ async function runStatus(parsed: ParsedCliArgs): Promise<void> {
       index,
       backgroundSync: backgroundSyncService.getStatus(),
       claudeDesktop,
+      protonDriveMcp,
     };
 
     process.stdout.write(wantJson ? json(result) : renderStatus(result));
@@ -934,6 +965,8 @@ async function runDoctor(parsed: ParsedCliArgs): Promise<void> {
       // Top-level fields describe the first account shown; ok covers all of them.
       ok: checked.every((entry) => entry.ok),
       claudeDesktopInstalled: claudeDesktop.installed,
+      // Offline guess from config files; "not found" never means absent.
+      protonDriveMcp: await detectDriveMcp(),
       ...(isTruthyFlag(parsed.flags["check-updates"]) ? { update: await checkForUpdate(await getPkgVersion()) } : {}),
       ...(checked.length > 1 ? { accounts: checked } : {}),
     };
@@ -992,9 +1025,11 @@ export function reportRuntime(runtime: ProtonMailConfig["runtime"], home = homed
   const sanitized = sanitizeRuntimeConfig(runtime) as Record<string, unknown>;
   const folders = typeof sanitized.autoSyncFolder === "string" ? sanitized.autoSyncFolder.split(",").filter((entry) => entry.trim()).length : undefined;
   const download = typeof sanitized.allowFileDownloadDir === "string" ? sanitized.allowFileDownloadDir : undefined;
+  const attach = typeof sanitized.allowAttachDir === "string" ? sanitized.allowAttachDir : undefined;
   return {
     ...sanitized,
     autoSyncFolder: folders === undefined ? undefined : `${folders} folder${folders === 1 ? "" : "s"}`,
+    allowAttachDir: attach ? (home && attach.startsWith(home) ? `~${attach.slice(home.length)}` : attach) : sanitized.allowAttachDir,
     allowFileDownloadDir: download ? (home && download.startsWith(home) ? `~${download.slice(home.length)}` : download) : sanitized.allowFileDownloadDir,
   };
 }
@@ -1390,6 +1425,7 @@ async function runSend(parsed: ParsedCliArgs): Promise<void> {
         dryRun: isTruthyFlag(parsed.flags["dry-run"]) || undefined,
         confirmed: isTruthyFlag(parsed.flags.confirmed) || undefined,
         undoWindowSeconds,
+        attachmentPaths: attachmentPathsFlag(parsed),
       },
     });
     const parsedResult = result as Record<string, unknown>;
@@ -1477,7 +1513,7 @@ async function runReply(parsed: ParsedCliArgs): Promise<void> {
   await withMcpClient(async (client) => {
     const result = await client.callTool({
       name: "reply_to_email",
-      arguments: { emailId, body, replyAll: replyAll || undefined, confirmed: isTruthyFlag(parsed.flags.confirmed) || undefined, undoWindowSeconds: parseUndoWindowFlag(parsed) },
+      arguments: { emailId, body, replyAll: replyAll || undefined, confirmed: isTruthyFlag(parsed.flags.confirmed) || undefined, undoWindowSeconds: parseUndoWindowFlag(parsed), attachmentPaths: attachmentPathsFlag(parsed) },
     });
     printToolCallResult(result as Record<string, unknown>, wantJson);
     noteIfQueued(result as Record<string, unknown>, wantJson);
@@ -1497,7 +1533,7 @@ async function runForward(parsed: ParsedCliArgs): Promise<void> {
   await withMcpClient(async (client) => {
     const result = await client.callTool({
       name: "forward_email",
-      arguments: { emailId, to: to.join(", "), body, confirmed: isTruthyFlag(parsed.flags.confirmed) || undefined, undoWindowSeconds: parseUndoWindowFlag(parsed) },
+      arguments: { emailId, to: to.join(", "), body, confirmed: isTruthyFlag(parsed.flags.confirmed) || undefined, undoWindowSeconds: parseUndoWindowFlag(parsed), attachmentPaths: attachmentPathsFlag(parsed) },
     });
     printToolCallResult(result as Record<string, unknown>, wantJson);
     noteIfQueued(result as Record<string, unknown>, wantJson);
@@ -2012,7 +2048,7 @@ async function runDraftCreate(parsed: ParsedCliArgs): Promise<void> {
   await withMcpClient(async (client) => {
     const result = await client.callTool({
       name: "create_draft",
-      arguments: { to, subject, body, cc: getStringFlag(parsed.flags, "cc") || "", bcc: getStringFlag(parsed.flags, "bcc") || "" },
+      arguments: { to, subject, body, cc: getStringFlag(parsed.flags, "cc") || "", bcc: getStringFlag(parsed.flags, "bcc") || "", attachmentPaths: attachmentPathsFlag(parsed), confirmed: isTruthyFlag(parsed.flags.confirmed) || undefined },
     });
     printToolCallResult(result as Record<string, unknown>, wantJson);
   });
@@ -2044,6 +2080,8 @@ async function runDraftUpdate(parsed: ParsedCliArgs): Promise<void> {
         subject: getStringFlag(parsed.flags, "subject"),
         body: body || undefined,
         notes: getTextFlag(parsed.flags, "notes"),
+        attachmentPaths: attachmentPathsFlag(parsed),
+        confirmed: isTruthyFlag(parsed.flags.confirmed) || undefined,
       },
     });
     printToolCallResult(result as Record<string, unknown>, wantJson);
@@ -2066,6 +2104,8 @@ async function runDraftReply(parsed: ParsedCliArgs): Promise<void> {
         cc: getStringFlag(parsed.flags, "cc"),
         bcc: getStringFlag(parsed.flags, "bcc"),
         notes: getTextFlag(parsed.flags, "notes"),
+        attachmentPaths: attachmentPathsFlag(parsed),
+        confirmed: isTruthyFlag(parsed.flags.confirmed) || undefined,
       },
     });
     printToolCallResult(result as Record<string, unknown>, wantJson);
@@ -2082,7 +2122,7 @@ async function runDraftForward(parsed: ParsedCliArgs): Promise<void> {
   await withMcpClient(async (client) => {
     const result = await client.callTool({
       name: "create_forward_draft",
-      arguments: { emailId, to, body: body || undefined, cc: getStringFlag(parsed.flags, "cc"), bcc: getStringFlag(parsed.flags, "bcc"), notes: getTextFlag(parsed.flags, "notes") },
+      arguments: { emailId, to, body: body || undefined, cc: getStringFlag(parsed.flags, "cc"), bcc: getStringFlag(parsed.flags, "bcc"), notes: getTextFlag(parsed.flags, "notes"), attachmentPaths: attachmentPathsFlag(parsed), confirmed: isTruthyFlag(parsed.flags.confirmed) || undefined },
     });
     printToolCallResult(result as Record<string, unknown>, wantJson);
   });
@@ -2125,6 +2165,8 @@ async function runDraftThreadReply(parsed: ParsedCliArgs): Promise<void> {
         cc: getStringFlag(parsed.flags, "cc"),
         bcc: getStringFlag(parsed.flags, "bcc"),
         notes: getTextFlag(parsed.flags, "notes"),
+        attachmentPaths: attachmentPathsFlag(parsed),
+        confirmed: isTruthyFlag(parsed.flags.confirmed) || undefined,
       },
     });
     printToolCallResult(result as Record<string, unknown>, wantJson);
@@ -2229,6 +2271,12 @@ function requireTerminal(terminal: GrantTerminal, what: string): void {
 async function confirmAtTerminal(terminal: GrantTerminal, summary: string, phrase: string): Promise<void> {
   const answer = await terminal.ask(`${summary}\nTo confirm, type exactly: ${phrase}\n> `);
   if (answer.trim() !== phrase) throw new Error("Not confirmed. Nothing was changed.");
+}
+
+// Interactive and human-run only, like grant-create: a script or the assistant cannot answer for the person.
+export async function runSetupAttachments(parsed: ParsedCliArgs, terminal: GrantTerminal = grantTerminal, options: SetupAttachmentsOptions = {}): Promise<SetupAttachmentsResult> {
+  requireTerminal(terminal, "setup-attachments");
+  return await setupAttachmentsFolder(terminal, { ...options, dir: getStringFlag(parsed.flags, "dir") ?? options.dir });
 }
 
 export async function runGrantCreate(parsed: ParsedCliArgs, terminal: GrantTerminal = grantTerminal): Promise<void> {
@@ -2603,6 +2651,9 @@ export async function main(): Promise<void> {
       }
       return;
     }
+    case "setup-attachments":
+      await runSetupAttachments(parsed);
+      return;
     case "setup-claude-desktop":
       await runClaudeDesktopSetupWizard({ skipCheck: isTruthyFlag(parsed.flags["no-check"]), diagnose: diagnoseConnectionFailure });
       return;

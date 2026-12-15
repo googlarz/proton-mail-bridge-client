@@ -1,12 +1,16 @@
-import { join, resolve as pathResolve, sep as pathSep } from "node:path";
+import { createHash } from "node:crypto";
+import { dirname, join, resolve as pathResolve, sep as pathSep } from "node:path";
 import { writeAttachmentToDownloadDir } from "./drafts-support.js";
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { attachmentSource } from "./resources.js";
 import { createTextResult } from "./results.js";
-import { normalizeBoolean, sanitizeFileName, isPathInside } from "../utils/helpers.js";
+import { normalizeBoolean, sanitizeFileName, isPathInside, splitAccountPrefix, withAccountPrefix } from "../utils/helpers.js";
+import { maybeRefreshLocalIndex } from "./index-refresh.js";
+import { attachFolderHelp } from "../utils/attachment-files.js";
 import { requireString, optionalString } from "./args.js";
 import type { ToolContext } from "./context.js";
 import type { ToolResult } from "./results.js";
+import type { AttachmentContentResult } from "../types/index.js";
 // The attachment tools: list, read as data or text, and save to the download directory.
 
 export async function handleAttachmentTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
@@ -59,13 +63,13 @@ export async function handleAttachmentTool(name: string, args: Record<string, un
         // what is returned in the reply) does not apply. Checked before the attachment is fetched.
         const downloadDir = config.runtime.allowFileDownloadDir;
         if (!downloadDir) {
-          throw new McpError(ErrorCode.InvalidParams, "PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR env var is not set.");
+          throw new McpError(ErrorCode.InvalidParams, attachFolderHelp(config.runtime.driveFolder, "PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR"));
         }
         const saving = await bundle.imapService.getAttachmentContent(emailId, requireString(args, "attachmentId"), { forSave: true });
         const buf = Buffer.from(saving.base64 ?? "", "base64");
         const target = /[\\/]$/.test(saveTo) ? saveTo + sanitizeFileName(saving.attachment?.filename, "attachment") : saveTo;
         const savedPath = await writeAttachmentToDownloadDir(downloadDir, target, buf, config);
-        return createTextResult({ saved: true, path: savedPath, bytes: buf.length, filename: saving.attachment?.filename });
+        return createTextResult({ saved: true, path: pathResolve(savedPath), bytes: buf.length, sha256: createHash("sha256").update(buf).digest("hex"), filename: saving.attachment?.filename });
       }
       const result = await bundle.imapService.getAttachmentContent(
         emailId,
@@ -113,7 +117,7 @@ export async function handleAttachmentTool(name: string, args: Record<string, un
       let resolvedPath = outputPath;
       if (saveTo) {
         const allowDir = config.runtime.allowFileDownloadDir;
-        if (!allowDir) throw new McpError(ErrorCode.InvalidParams, "PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR must be set to use saveTo.");
+        if (!allowDir) throw new McpError(ErrorCode.InvalidParams, attachFolderHelp(config.runtime.driveFolder, "PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR"));
         const absDir = pathResolve(allowDir);
         const absTarget = pathResolve(join(absDir, saveTo));
         // See the identical fix/comment in get_attachment_content above —
@@ -135,6 +139,14 @@ export async function handleAttachmentTool(name: string, args: Record<string, un
 
     case "save_attachments":
     {
+      const rawThreadId = optionalString(args, "threadId");
+      const rawEmailIds = Array.isArray(args.emailIds) ? args.emailIds.filter((id): id is string => typeof id === "string" && id.trim() !== "").map((id) => id.trim()) : [];
+      if (rawThreadId || rawEmailIds.length > 0) {
+        if ((rawThreadId ? 1 : 0) + (rawEmailIds.length > 0 ? 1 : 0) + (optionalString(args, "emailId") ? 1 : 0) !== 1) {
+          throw new McpError(ErrorCode.InvalidParams, "Pass exactly one of emailId, emailIds or threadId.");
+        }
+        return await saveAttachmentsOfSeveral(args, ctx, rawThreadId, rawEmailIds);
+      }
       const rawEmailId = requireString(args, "emailId");
       const { bundle, rest: emailId } = resolveAccountForEmailId(rawEmailId);
       const result = await bundle.imapService.saveAttachments({
@@ -155,4 +167,65 @@ export async function handleAttachmentTool(name: string, args: Record<string, un
     default:
       throw new Error(`handleAttachmentTool: unexpected tool ${name}`);
   }
+}
+
+// The most messages one save_attachments call takes (a thread, or a list of emailIds).
+const MAX_SAVE_MESSAGES = 50;
+
+// save_attachments for a whole thread or a list of messages: every attachment flat into one folder, named
+// <yyyy-mm-dd>_<sender>_<file>, no existing file replaced, same download-directory guards as a single save.
+async function saveAttachmentsOfSeveral(args: Record<string, unknown>, ctx: ToolContext, threadId: string | undefined, emailIds: string[]): Promise<ToolResult> {
+  const { accountManager, resolveAccountForEmailId, prefixedIdFor } = ctx;
+  let targets: Array<{ rawId: string }>;
+  let folderName: string;
+  if (threadId) {
+    const { accountSlug, rest } = splitAccountPrefix(threadId, accountManager.additionalSlugs());
+    const bundle = accountManager.bySlugOrPrimary(accountSlug);
+    await maybeRefreshLocalIndex(bundle.imapService, bundle.localIndexService, { folder: "INBOX", limitPerFolder: 100 });
+    const thread = await bundle.localIndexService.getThreadById(rest);
+    // Oldest first, so the earlier message keeps a plain name when two attachments are called the same.
+    const withFiles = thread.messages
+      .filter((message) => message.hasAttachments)
+      .sort((left, right) => Date.parse(left.date ?? left.internalDate ?? "") - Date.parse(right.date ?? right.internalDate ?? "") || 0);
+    targets = withFiles.map((message) => ({ rawId: accountSlug ? withAccountPrefix(accountSlug, message.primaryEmailId) : message.primaryEmailId }));
+    folderName = `thread-${rest}`;
+  } else {
+    targets = [...new Set(emailIds)].map((rawId) => ({ rawId }));
+    folderName = `emails-${createHash("sha256").update(targets.map((target) => target.rawId).join("\n")).digest("hex").slice(0, 12)}`;
+  }
+  if (targets.length > MAX_SAVE_MESSAGES) {
+    throw new McpError(ErrorCode.InvalidParams, `${targets.length} messages have attachments; at most ${MAX_SAVE_MESSAGES} are saved in one call. Save them in smaller groups with emailIds.`);
+  }
+  const outputPath = optionalString(args, "outputPath");
+  const saved: AttachmentContentResult[] = [];
+  const failed: Array<{ emailId: string; id?: string; filename?: string; error: string }> = [];
+  let skipped = 0;
+  let firstError: unknown;
+  for (const target of targets) {
+    const { bundle, rest } = resolveAccountForEmailId(target.rawId);
+    const prefixedId = prefixedIdFor(bundle, rest);
+    try {
+      const one = await bundle.imapService.saveAttachments({
+        emailId: rest,
+        outputPath,
+        includeInline: normalizeBoolean(args.includeInline, false),
+        filenameContains: optionalString(args, "filenameContains"),
+        contentType: optionalString(args, "contentType"),
+        datedNames: { defaultName: folderName },
+      });
+      for (const entry of one.saved) saved.push({ ...entry, emailId: prefixedId });
+      for (const entry of one.failed) failed.push({ emailId: prefixedId, ...entry });
+      skipped += one.skipped;
+    } catch (error) {
+      firstError ??= error;
+      failed.push({ emailId: prefixedId, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  if (saved.length === 0 && failed.length > 0) throw firstError;
+  const first = saved[0]?.outputPath;
+  return createTextResult(
+    { ...(threadId ? { threadId } : {}), messages: targets.length, folder: first ? dirname(first) : undefined, saved, failed, skipped },
+    false,
+    saved.map((entry) => attachmentSource(entry.emailId, entry.attachment)),
+  );
 }

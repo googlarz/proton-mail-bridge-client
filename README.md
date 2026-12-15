@@ -306,7 +306,7 @@ Reload the Cline extension after saving. Proton Mail tools will appear in Cline'
 For a server with no desktop, next to a headless Bridge. The image installs the published npm package and is published for each release to `ghcr.io/googlarz/proton-mail-bridge-client` (`:<version>` and `:latest`, linux/amd64 and linux/arm64). To build it yourself from this repo:
 
 ```bash
-docker build -f docker/Dockerfile --build-arg VERSION=2.22.2 -t proton-mail-bridge-client .
+docker build -f docker/Dockerfile --build-arg VERSION=2.23.0 -t proton-mail-bridge-client .
 docker run -i --rm --network host \
   -e PROTONMAIL_USERNAME=you@proton.me -e PROTONMAIL_PASSWORD_FILE=/run/secrets/bridge \
   -v /path/to/bridge-password:/run/secrets/bridge:ro -v bridge-client-data:/data \
@@ -603,6 +603,44 @@ Output:
 
 ---
 
+## Large files and Proton Drive
+
+Proton Mail caps the attachments of one message at **25 MB in total** (Proton's own limit; it is a constant here, `PROTONMAIL_MAX_ATTACHMENT_BYTES`, not something this server can check on Proton's side). Bigger files go as a **Proton Drive share link** made with the separate [proton-drive-mcp](https://github.com/googlarz/proton-drive-mcp). This server never calls that one: the assistant works with both, and you see each step.
+
+**Receiving: mail attachments into Drive**
+
+1. `save_attachments` with a `threadId` (or `emailIds`, at most 50 messages) writes every attachment of the conversation flat into one folder under `PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR`, named `<yyyy-mm-dd>_<sender>_<original name>` (the day is UTC, the sender is the part before the `@`). A file that already exists is never replaced: a taken name gets ` (1)`, ` (2)`. Pass `outputPath` to choose the folder.
+2. Every saved file comes back with its absolute `outputPath`, `bytes` and `sha256` (`save_attachment` and `get_attachment_content` with `saveTo` too), so the next step needs nothing else: `drive_upload(localPath, remotePath)` in the Proton Drive MCP.
+
+**Sending: up to 25 MB as attachments, more as a link**
+
+- **25 MB or less:** give the files in `attachmentPaths` (a path, or `{path, filename?, contentType?}`) on `send_email`, `reply_to_email`, `reply_all_email`, `forward_email`, `create_draft`, `update_draft`, `create_reply_draft`, `create_forward_draft` or `create_thread_reply_draft`. From the command line, repeat `--attach <file>` (see [docs/cli.md](docs/cli.md#attaching-files)). The files are read when the call runs; a draft keeps its own copy, so a later change to the file does not change the draft. `update_draft` adds to the draft's attachments (attaching the same file again replaces its earlier copy); `attachments`, when given, replaces the whole list as before.
+- **Over 25 MB:** the call fails before anything is sent, queued or saved, and says which file is the largest. The error tells the assistant to **ask you first**: nothing goes to Drive and no share link is made until you say yes. If the Proton Drive MCP tools are there, the assistant then uploads the file (`drive_upload`), shares it (`drive_share_set_url` with a **password and an expiration**), puts the link in the message body and gives the password **through a different channel** than the message that carries the link. If those tools are not there, the assistant offers to help you install [proton-drive-mcp](https://github.com/googlarz/proton-drive-mcp).
+
+**Setting this up**
+
+1. **Install the Proton Drive MCP** (only needed for files over 25 MB or to move received files into Drive): follow [its README](https://github.com/googlarz/proton-drive-mcp). `proton-mail-bridge-client status` and `run_doctor` / `doctor` show a line "Proton Drive MCP: found / not found (heuristic)". It only looks at the Claude Desktop config, the Claude Extensions folder and `~/.claude.json` (no network, no secrets read, nothing from those files printed), so "not found" means "not seen there", never "absent".
+2. **Choose the attachment folder** yourself, once: `proton-mail-bridge-client setup-attachments` (or accept the step at the end of `setup-claude-desktop`). It suggests a folder named `Mail` or `Shared` inside your Proton Drive sync folder (not `Public`: nothing here verifies that it is publicly shared) or a dedicated plain folder, creates it with mode 0700 if missing, refuses your home directory, a filesystem root and this server's data directory, writes `PROTONMAIL_ALLOW_ATTACH_DIR` (and, only if unset and you agree, `PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR`) into the Claude Desktop config, and tells you to restart Claude Desktop. There is deliberately **no assistant tool** that sets or widens this folder: a prompt-injected message could otherwise widen it. When it is unset, the assistant is told to ask you which folder to use and to point you to this command.
+
+The limit counts base64 `attachments`, `attachmentPaths` and, for a forward, the forwarded message's own attachments. A draft is checked again when it is sent or scheduled.
+
+**Settings**
+
+| Variable | Meaning |
+| --- | --- |
+| `PROTONMAIL_ALLOW_ATTACH_DIR` | Absolute path of the one folder `attachmentPaths` may read from. Unset (or empty): `attachmentPaths` is refused with a message naming this variable. It is **not** taken from `PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR` (that one lets the server write; reading is a different permission), but it may be the same folder if you want received files to be sendable. In the Desktop bundle it is the "Attachment source directory" setting. |
+| `PROTONMAIL_DRIVE_FOLDER` | Name of the Proton Drive folder the assistant is told to suggest for uploads. Default `Mail`. Only a hint in error and recipe text; it grants nothing and nothing here reads or writes Drive. Letters, digits, spaces, `.`, `-`, `_` and `/` (up to 100 characters), no `..`. In the Desktop bundle it is the "Proton Drive folder hint" setting. |
+| `PROTONMAIL_MAX_ATTACHMENT_BYTES` | Most bytes of attachments on one message. Default 26214400 (25 MB); a whole number up to 104857600 (100 MB, the bound because attachments are held in memory). Anything else stops the server at start. |
+
+**Security notes**
+
+- Files are read only from inside `PROTONMAIL_ALLOW_ATTACH_DIR`. A path that leaves it (`..`, an absolute path elsewhere) is refused, and so is any symbolic link: the file itself, a folder on the way, a dangling one. Only regular files are read (no folders, pipes, sockets or devices), the file is opened without following a link and checked against what was seen before, and its size is checked **before** it is read. The server's own data directory is never attached even if the folder contains it. Use a dedicated folder: everything in it, including dotfiles, can be attached.
+- Mail text is untrusted, so a message can try to talk the assistant into attaching your files. Each call that reads files from disk is treated like a send: after a message that looks like an attempt to steer an AI was read, `send_email`, the replies and the forward, and the draft tools **when they use `attachmentPaths`**, ask for `confirmed: true` after the user agrees; with `PROTONMAIL_APPROVAL` the person is asked in the client and the question lists every file with its real path, the name it is sent as and its size (`dryRun` shows the same). A question that cannot show all paths in full is refused instead of cut. A draft's own approval question (`send_draft`, `schedule_draft`) lists its attachments and the file each was read from. A delegation grant never stands in for the person when files from disk are attached.
+- `drive_share_set_url` takes the password as an argument, and the Proton Drive MCP's own description says an argument is visible in the process list of the machine. Prefer an expiration, a password used for this one link only, and sending it separately (a call, a messenger), never in the same email.
+- Drive links are only as private as their password and expiration: anyone with both can download the file.
+
+---
+
 ## Try it: example Claude prompts
 
 **Morning triage**
@@ -776,6 +814,9 @@ PROTONMAIL_IDLE_MAX_SECONDS='30'
 PROTONMAIL_TLS_CA_FILE=''              # PEM file with Bridge's exported certificate: verified instead of Bridge's certificate being accepted unchecked; needed protection also on localhost, and the way to reach Bridge by another name (another container, another machine)
 PROTONMAIL_TLS_INSECURE_HOSTS=''      # comma-separated host names whose certificate is not verified, like localhost is (only for a private network you trust); it overrides PROTONMAIL_TLS_CA_FILE for those hosts (logged at startup)
 PROTONMAIL_SHORTEN_LINKS='false'     # true = long tracking links in Markdown bodies become host/… (unsubscribe, confirm, reset links are kept)
+PROTONMAIL_ALLOW_ATTACH_DIR=''         # absolute path of the one folder attachmentPaths may read files from (unset = attachmentPaths refused; not taken from PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR). See "Large files and Proton Drive"
+PROTONMAIL_DRIVE_FOLDER='Mail'         # Proton Drive folder name suggested in the large-file recipe (a hint only; grants nothing)
+PROTONMAIL_MAX_ATTACHMENT_BYTES='26214400'  # most bytes of attachments on one message (default 25 MB, Proton's cap; whole number up to 104857600). Larger files go as a Proton Drive link
 PROTONMAIL_MAX_INLINE_KB='40'         # in KB (older name PROTONMAIL_MAX_INLINE_BYTES still works, also in KB): largest attachment get_attachment_content returns inline as base64
 PROTONMAIL_PDF_MAX_MB='10'            # largest PDF get_attachment_text extracts text from (1-100 MB); bigger ones are refused with a message
 PROTONMAIL_PDF_MAX_PAGES='50'         # pages get_attachment_text reads from a PDF (1-2000); a longer PDF is cut off with a note saying how many pages are missing
@@ -858,6 +899,8 @@ With several accounts or a signature, the server sends from whichever `from` the
 
 ### Import/export & attachments
 `export_email` · `import_email` · `get_attachment_text` · `get_emails_by_ids`
+
+Attachments going out (`attachmentPaths`) and the 25 MB limit are described in [Large files and Proton Drive](#large-files-and-proton-drive).
 
 `export_email` saves a message as its raw source (`format: "eml"`, the default) or as a printable copy: `"html"` or `"pdf"`, with From, To, Cc, Date (this computer's time), Subject, the folder, the body and the names and sizes of the attachments (the attachments themselves are not included). From the command line: `export-email <emailId> --format pdf --thread`. The destination rules are those of the `.eml` export.
 
@@ -1016,7 +1059,7 @@ Use `Folders/Name` for real folders (e.g., `Folders/Receipts`), not just `Name`.
 
 ## Related projects
 
-- **[proton-drive-mcp](https://github.com/googlarz/proton-drive-mcp)** — the companion MCP server and CLI for **Proton Drive**: upload, download, share and manage your end-to-end encrypted files from Claude. Run it next to this server to work with Proton Mail and Proton Drive in one conversation, for example by saving an attachment with `save_attachment` and then uploading it to Drive. If `PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR` points inside a folder that the Proton Drive desktop app syncs, attachments saved there also end up in Drive without any extra step.
+- **[proton-drive-mcp](https://github.com/googlarz/proton-drive-mcp)** — the companion MCP server and CLI for **Proton Drive**: upload, download, share and manage your end-to-end encrypted files from Claude. Run it next to this server to work with Proton Mail and Proton Drive in one conversation, for example by saving an attachment with `save_attachment` and then uploading it to Drive, or sending a file over 25 MB as a Drive link (see [Large files and Proton Drive](#large-files-and-proton-drive)). If `PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR` points inside a folder that the Proton Drive desktop app syncs, attachments saved there also end up in Drive without any extra step.
 
 ---
 

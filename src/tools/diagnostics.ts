@@ -1,3 +1,4 @@
+import { detectDriveMcp } from "../utils/drive-mcp-detect.js";
 import { PACKAGE_VERSION } from "../package-info.js";
 import { paginateRecentRecords } from "./merge.js";
 import { parseBooleanEnv } from "../config-env.js";
@@ -356,6 +357,8 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
                   diagnosis: diagnoseFailure(idleProbe.reason),
                 },
         backgroundSync: backgroundSyncService.getStatus(),
+        // Offline guess from config files only; see drive-mcp-detect.ts.
+        protonDriveMcp: await detectDriveMcp(),
         index: indexStatus,
         integrity,
         drafts: {

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { attachFolderHelp } from "../utils/attachment-files.js";
 import { existsSync, mkdirSync, realpathSync, lstatSync } from "node:fs";
 import { mkdir, open, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -84,6 +86,15 @@ const FETCH_DETAIL_QUERY = {
 // Non-enumerable, so the (large) sweep never shows up in a tool's JSON output or in a persisted checkpoint.
 function attachFlagSweep(checkpoint: MailboxSyncCheckpoint, sweep: MailboxSyncCheckpoint["flagSweep"]): void {
   if (sweep) Object.defineProperty(checkpoint, "flagSweep", { value: sweep, enumerable: false });
+}
+
+// The file name a batch save of a whole thread gives an attachment: the day it was sent (UTC), the sender's address up to the @
+// (cut to file-name safe characters), then the original name. Mail data, so every part is sanitised.
+export function datedAttachmentName(date: Date | string | undefined, from: string | undefined, filename: string): string {
+  const parsed = date ? new Date(date) : undefined;
+  const day = parsed && !Number.isNaN(parsed.getTime()) ? parsed.toISOString().slice(0, 10) : "undated";
+  const sender = (from ?? "").split("@")[0].replace(/[^A-Za-z0-9._+-]+/g, "_").replace(/^[._]+|[._]+$/g, "").slice(0, 40) || "unknown";
+  return sanitizeFileName(`${day}_${sender}_${filename}`, "attachment");
 }
 
 // A folder name inside an id may already be percent-encoded, and encoding the whole id again gave names like
@@ -1853,13 +1864,15 @@ export class SimpleIMAPService {
     includeInline?: boolean;
     filenameContains?: string;
     contentType?: string;
+    /** Save flat into the folder as <yyyy-mm-dd>_<sender>_<file name>, never replacing a file (used for a whole thread). `defaultName` is the folder under the default directory when no outputPath is given. */
+    datedNames?: { defaultName: string };
   }): Promise<{
     emailId: string;
     saved: AttachmentContentResult[];
     failed: Array<{ id?: string; filename?: string; error: string }>;
     skipped: number;
   }> {
-    const { parsed } = await this.getParsedMailDetail(input.emailId);
+    const { detail, parsed } = await this.getParsedMailDetail(input.emailId);
     const attachments = this.mapParsedAttachmentsWithContent(parsed);
     const saved: AttachmentContentResult[] = [];
     const failed: Array<{ id?: string; filename?: string; error: string }> = [];
@@ -1893,6 +1906,17 @@ export class SimpleIMAPService {
       const attachmentId = attachment.id || attachment.filename || attachment.checksum;
       if (!attachmentId) {
         skipped += 1;
+        continue;
+      }
+
+      if (input.datedNames) {
+        const name = datedAttachmentName(detail.date ?? detail.internalDate, detail.from?.[0]?.address, sanitizeFileName(attachment.filename, attachmentId));
+        try {
+          saved.push(await this.writeAttachmentDated(input.emailId, attachment, { outputPath: input.outputPath, defaultName: input.datedNames.defaultName }, name));
+        } catch (error) {
+          firstError ??= error;
+          failed.push({ id: attachment.id, filename: attachment.filename, error: error instanceof Error ? error.message : String(error) });
+        }
         continue;
       }
 
@@ -4970,6 +4994,16 @@ export class SimpleIMAPService {
       await writeFileNoFollow(outputFilePath, attachment.content);
     }
 
+    return this.attachmentSaveResult(emailId, attachment, outputFilePath);
+  }
+
+  // What a save returns: where the file is (absolute), how many bytes were written and their SHA-256, so a follow-up
+  // (an upload to Proton Drive, a checksum comparison) can use the file without reading it again.
+  private attachmentSaveResult(
+    emailId: string,
+    attachment: EmailDetail["attachments"][number] & { content: Buffer; checksum?: string },
+    outputFilePath: string,
+  ): AttachmentContentResult {
     return {
       emailId,
       attachment: {
@@ -4985,8 +5019,33 @@ export class SimpleIMAPService {
         isCalendarInvite: attachment.isCalendarInvite,
         isSignature: attachment.isSignature,
       },
-      outputPath: outputFilePath,
+      outputPath: resolve(outputFilePath),
+      bytes: attachment.content.length,
+      sha256: createHash("sha256").update(attachment.content).digest("hex"),
     };
+  }
+
+  // One attachment of a batch saved flat into a folder under its dated name. Never replaces a file that is already there
+  // (a name taken gets " (1)", " (2)"...), and the folder passes the same guards as outputPath, or as the default folder.
+  private async writeAttachmentDated(
+    emailId: string,
+    attachment: EmailDetail["attachments"][number] & { content: Buffer; checksum?: string },
+    folder: { outputPath?: string; defaultName: string },
+    name: string,
+  ): Promise<AttachmentContentResult> {
+    let dirPath: string;
+    if (folder.outputPath) {
+      dirPath = dirname(this.guardAttachmentOutputPath(join(resolve(this.resolveOutputPath(folder.outputPath)), name)));
+    } else {
+      if (!this.identityChecked) {
+        await ensureAccountIdentityMatches(this.config.dataDir, this.config.smtp.username);
+        this.identityChecked = true;
+      }
+      dirPath = dirname(this.guardDefaultOutputPath(join(this.defaultAttachmentDir(), sanitizeFileName(folder.defaultName, "attachments"), name)));
+    }
+    await mkdir(dirPath, { recursive: true, mode: 0o700 });
+    const outputFilePath = await this.writeAttachmentUnique(dirPath, name, attachment.content);
+    return this.attachmentSaveResult(emailId, attachment, outputFilePath);
   }
 
   // Writes `content` under dirPath as `filename`, guaranteeing the result
@@ -5034,7 +5093,7 @@ export class SimpleIMAPService {
   private guardAttachmentOutputPath(outputPath: string): string {
     const allowDir = (this.config.runtime?.allowFileDownloadDir ?? process.env.PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR)?.trim();
     if (!allowDir) {
-      throw new Error("outputPath requires PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to be configured.");
+      throw new Error(`outputPath requires PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to be configured. ${attachFolderHelp(this.config.runtime?.driveFolder, "PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR")}`);
     }
 
     const targetPath = resolve(outputPath);

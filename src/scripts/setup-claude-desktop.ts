@@ -10,6 +10,8 @@ import {
   resolveClaudeDesktopConfigPath,
 } from "./install-claude-desktop.js";
 import { type Diagnose, setupFollowUp } from "./bridge-self-test.js";
+import { setupAttachmentsFolder } from "./attachments-folder.js";
+import { detectDriveMcp, driveMcpLine } from "../utils/drive-mcp-detect.js";
 
 const DEFAULT_IMAP_HOST = "127.0.0.1";
 const DEFAULT_IMAP_PORT = 1143;
@@ -215,6 +217,25 @@ function portFromEnv(rawValue: string | undefined, fallback: number): number {
   }
 }
 
+// Optional last step: the folder the assistant may attach files from. Same code as `setup-attachments`; a failure here
+// never undoes the install that just succeeded.
+async function attachmentsStep(rl: ReturnType<typeof createInterface>, configPath: string, serverName: string): Promise<void> {
+  output.write("\nAttaching files from disk is off until you choose a folder.\n");
+  output.write(`${driveMcpLine(await detectDriveMcp())}\n`);
+  if (!(await promptYesNo(rl, "Choose the folder the assistant may attach files from now", false))) {
+    output.write("- Skipped. Later: proton-mail-bridge-client setup-attachments\n");
+    return;
+  }
+  try {
+    await setupAttachmentsFolder(
+      { ask: (text) => rl.question(text), write: (text) => void output.write(text) },
+      { configPath, serverName, extraDataDirs: [process.env.PROTONMAIL_DATA_DIR ?? ""].filter(Boolean) },
+    );
+  } catch (error) {
+    output.write(`Could not set the attachment folder: ${error instanceof Error ? error.message : String(error)}\nLater: proton-mail-bridge-client setup-attachments\n`);
+  }
+}
+
 export interface SetupWizardOptions {
   // --no-check: skip the read-only live check against Bridge after the config is written.
   skipCheck?: boolean;
@@ -306,6 +327,7 @@ export async function runClaudeDesktopSetupWizard(options: SetupWizardOptions = 
       output.write(`- Previous config backup: ${result.backupPath}\n`);
     }
     output.write("- Keep Proton Bridge open while using the tools.\n");
+    await attachmentsStep(rl, result.configPath, result.serverName);
     output.write("- If Bridge settings change later, run this wizard again.\n");
     output.write(await setupFollowUp(wizardEnv, options));
   } finally {

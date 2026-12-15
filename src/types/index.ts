@@ -53,6 +53,8 @@ export interface EmailAttachmentInput {
   contentType?: string;
   cid?: string;
   contentDisposition?: string;
+  /** The file this attachment was read from (attachmentPaths); informational, shown in previews and approval questions. */
+  sourcePath?: string;
 }
 
 // "waking" is a brief transitional claim state — see SnoozeService.wake()'s
@@ -377,7 +379,11 @@ export interface AttachmentContentResult {
   attachment: EmailAttachmentSummary;
   text?: string;
   base64?: string;
+  /** Where a save wrote the file (absolute). */
   outputPath?: string;
+  /** Bytes written by a save, and their SHA-256 (hex). */
+  bytes?: number;
+  sha256?: string;
 }
 
 export interface CitationSource {
@@ -594,6 +600,12 @@ export interface ProtonRuntimeConfig {
   allowEmptyFolder: boolean;
   restrictOutboundToSelf: boolean;
   allowFileDownloadDir?: string;
+  /** Folder outgoing attachments may be read from (PROTONMAIL_ALLOW_ATTACH_DIR). Unset: attachmentPaths is refused. */
+  allowAttachDir?: string;
+  /** Most bytes of attachments on one message (PROTONMAIL_MAX_ATTACHMENT_BYTES, default 25 MiB). */
+  maxAttachmentBytes?: number;
+  /** Proton Drive folder name suggested in the large-file recipe (PROTONMAIL_DRIVE_FOLDER, default "Mail"). A hint in messages only; it grants nothing. */
+  driveFolder?: string;
   maxInlineBytes: number;
   /** PEM file with Bridge's certificate (PROTONMAIL_TLS_CA_FILE): trusted for a Bridge reached by a name other than localhost. */
   tlsCaFile?: string;

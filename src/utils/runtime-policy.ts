@@ -1,5 +1,6 @@
 import type { EmailAction, ProtonRuntimeConfig } from "../types/index.js";
 import { isSelfAddress } from "./helpers.js";
+import { DEFAULT_MAX_ATTACHMENT_BYTES } from "./attachment-files.js";
 
 export function sanitizeRuntimeConfig(runtime: ProtonRuntimeConfig): Record<string, unknown> {
   return {
@@ -20,6 +21,8 @@ export function sanitizeRuntimeConfig(runtime: ProtonRuntimeConfig): Record<stri
     allowEmptyFolder: runtime.allowEmptyFolder,
     restrictOutboundToSelf: runtime.restrictOutboundToSelf,
     allowFileDownloadDir: runtime.allowFileDownloadDir ?? null,
+    allowAttachDir: runtime.allowAttachDir ?? null,
+    maxAttachmentBytes: runtime.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES,
     shortenLinks: runtime.shortenLinks ?? false,
     tlsCaFileSet: Boolean(runtime.tlsCaFile),
     tlsInsecureHosts: runtime.tlsInsecureHosts ?? [],

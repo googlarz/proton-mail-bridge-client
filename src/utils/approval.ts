@@ -116,7 +116,7 @@ export interface DigestableDraft {
   from?: string;
   inReplyTo?: string;
   references?: string[];
-  attachments?: Array<{ filename: string; content: string; contentType?: string; cid?: string; contentDisposition?: string }>;
+  attachments?: Array<{ filename: string; content: string; contentType?: string; cid?: string; contentDisposition?: string; sourcePath?: string }>;
 }
 
 export interface PlanItemForApproval {
@@ -154,6 +154,8 @@ export interface ApprovalLookups {
   applyPlan(args: Record<string, unknown>): Promise<{ rules: Array<{ name: string; actions: unknown; matches: number }>; total: number; limit: number } | undefined>;
   /** Messages in the folder that match the call's filter, from the local index; no count when the index has nothing for the folder. */
   matches(name: string, args: Record<string, unknown>): Promise<{ count?: number; subjects: string[] } | undefined>;
+  /** The files attachmentPaths names, checked by the same guards as the call itself but not read: real path, name and size, or why they are refused. */
+  attachmentFiles?(args: Record<string, unknown>): Promise<{ files: Array<{ path: string; filename: string; size: number }>; error?: string } | undefined>;
   unsubscribe(emailId: string): Promise<{ mailto?: string; host?: string } | undefined>;
   invite(emailId: string): Promise<{ organizer?: string; summary?: string } | undefined>;
 }
@@ -212,6 +214,15 @@ const MAX_MESSAGE_CHARS = 1500;
 // These carry a block (the reply text, a rule's conditions and actions) that the person needs to read in full.
 const LONG_QUESTIONS = new Set(["set_autoresponder", "set_rule", "apply_rules"]);
 const MAX_LONG_MESSAGE_CHARS = 2500;
+// A question that lists files read from disk: every path must be on screen, so it is never cut; if it does not fit the call is refused.
+const MAX_FILES_MESSAGE_CHARS = 4000;
+// The server's own refusal of a file call (an unset folder, a file over the limit) carries the steps the assistant must pass on, so it
+// is relayed nearly whole: more than the longest template plus a 300-character name and a 500-character path, and still bounded.
+const MAX_FILE_REFUSAL_CHARS = 4000;
+const MAX_REFUSAL_CHARS = 400;
+// A path or file name longer than this is not shown cut (a long path could hide the real file name): the call is refused instead.
+const FILE_PATH_WIDTH = 500;
+const FILE_NAME_WIDTH = 300;
 // A contact question puts what the call does first and the people it started from last, so that a cut only ever takes the
 // tail; an import lists up to 20 cards after its summary and may still be cut in the rows (the summary, the effect and the
 // "More" line come before them).
@@ -277,9 +288,10 @@ export async function buildApprovalMessage(name: string, args: Record<string, un
   return (await buildApproval(name, args, lookups)).message;
 }
 
-async function buildApproval(name: string, args: Record<string, unknown>, lookups: ApprovalLookups): Promise<{ message: string; bound?: Bound; refused?: string }> {
+async function buildApproval(name: string, args: Record<string, unknown>, lookups: ApprovalLookups): Promise<{ message: string; bound?: Bound; refused?: string; refusedCap?: number }> {
   let bound: Bound | undefined;
   let refused: string | undefined;
+  let refusedCap = MAX_REFUSAL_CHARS;
   const lines: string[] = [`Approve ${name}?`, `Account: ${quoted(lookups.account(args))}`];
   const add = (label: string, text: string | undefined) => { if (text) lines.push(`${label}: ${text}`); };
   const recipients = (label: string, values: unknown) => { const list = strings(values); if (list.length) add(label, listed(list)); };
@@ -291,6 +303,30 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
   const messages = async (ids: string[]) => {
     add("Messages", String(ids.length));
     for (const id of ids.slice(0, SHOWN_MESSAGES)) await message("Message", id);
+  };
+  // Files that attachmentPaths reads from disk: where they really are, under what name, how big. Shown in full or not at all:
+  // a value too long to show whole (it could hide the real file name) refuses the call, and so does a lookup that did not finish.
+  let filesShown = false;
+  const whole = (value: string, width: number): string => {
+    const cleaned = cleanForPrompt(value, Number.MAX_SAFE_INTEGER);
+    if ([...cleaned].length > width) refused ??= `a file path or name is longer than ${width} characters, too long to show the person in full (a long path can hide the real file name). Use a shorter path or name.`;
+    return JSON.stringify(cleaned);
+  };
+  const files = async () => {
+    if (!Array.isArray(args.attachmentPaths) || args.attachmentPaths.length === 0) return;
+    filesShown = true;
+    const found = await within(async () => lookups.attachmentFiles?.(args));
+    if (!found) { refused = "the attached files could not be checked in time (or at all), so the person could not be shown what would be attached. Try again."; return; }
+    if (found.error) { refused = found.error; refusedCap = MAX_FILE_REFUSAL_CHARS; return; }
+    add("Files from this computer", `${found.files.length}, ${found.files.reduce((sum, file) => sum + file.size, 0)} bytes in total`);
+    for (const file of found.files) add("File", `${whole(file.path, FILE_PATH_WIDTH)} sent as ${whole(file.filename, FILE_NAME_WIDTH)}, ${file.size} bytes`);
+  };
+  // What a stored draft carries when it goes out: names, sizes, and the file each one was read from, if any.
+  const draftAttachments = (list: DigestableDraft["attachments"]) => {
+    if (!list?.length) return;
+    filesShown ||= list.some((file) => file.sourcePath);
+    add("Attachments", `${list.length}, ${list.reduce((sum, file) => sum + Buffer.byteLength(file.content, "base64"), 0)} bytes in total`);
+    for (const file of list) add("Attachment", `${whole(file.filename, FILE_NAME_WIDTH)}, ${Buffer.byteLength(file.content, "base64")} bytes${file.sourcePath ? `, read from this computer: ${whole(file.sourcePath, FILE_PATH_WIDTH)}` : ""}`);
   };
   // How many messages a filter or a folder covers, from the local index, which may lag behind the mailbox.
   const counted = async () => {
@@ -304,6 +340,7 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
       recipients("To", args.to); recipients("Cc", args.cc); recipients("Bcc", args.bcc);
       add("Subject", quoted(args.subject)); add("Send as", typeof args.from === "string" ? quoted(args.from, 80) : undefined);
       if (Array.isArray(args.attachments) && args.attachments.length) add("Attachments", String(args.attachments.length));
+      await files();
       break;
     case "send_test_email":
       recipients("To", args.to); add("Send as", typeof args.from === "string" ? quoted(args.from, 80) : undefined);
@@ -321,6 +358,7 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
         add("To", "unknown (the message could not be read)"); recipients("Extra Cc", args.cc); recipients("Extra Bcc", args.bcc);
       }
       add("Send as", typeof args.from === "string" ? quoted(args.from, 80) : undefined);
+      await files();
       break;
     }
     case "forward_email": {
@@ -328,8 +366,23 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
       const target = await within(() => lookups.target(name, args));
       recipients("To", target ? target.to : args.to); recipients("Cc", target ? target.cc : args.cc); recipients("Bcc", target ? target.bcc : args.bcc);
       add("Send as", typeof args.from === "string" ? quoted(args.from, 80) : undefined);
+      await files();
       break;
     }
+    case "create_draft":
+    case "update_draft":
+    case "create_reply_draft":
+    case "create_forward_draft":
+    case "create_thread_reply_draft":
+      // Only asked about when it reads files from disk (isGatedAction): the person sees which files go into the draft.
+      if (name === "update_draft") add("Draft", quoted(args.draftId, 80));
+      else if (name === "create_reply_draft") await message("Replying to", args.emailId);
+      else if (name === "create_forward_draft") await message("Forwarding", args.emailId);
+      else if (name === "create_thread_reply_draft") add("Reply to thread", quoted(args.threadId, 80));
+      recipients("To", args.to); recipients("Cc", args.cc); recipients("Bcc", args.bcc);
+      add("Subject", typeof args.subject === "string" ? quoted(args.subject) : undefined);
+      await files();
+      break;
     case "send_draft":
     case "schedule_draft":
     case "delete_draft": {
@@ -337,8 +390,11 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
       const draft = draftId ? await within(() => lookups.draft(draftId)) : undefined;
       bound = { kind: "draft", digest: draft ? draftApprovalDigest(draft) : undefined };
       add("Draft", quoted(draftId, 80));
-      if (draft) { recipients("To", draft.to); recipients("Cc", draft.cc); recipients("Bcc", draft.bcc); add("Subject", quoted(draft.subject)); }
+      // Before the attachment lines, so the length cap can never cut it off.
       if (name === "schedule_draft") add("Send at", quoted(args.sendAt, 40));
+      if (draft) { recipients("To", draft.to); recipients("Cc", draft.cc); recipients("Bcc", draft.bcc); add("Subject", quoted(draft.subject)); }
+      // Deleting is not sending: the files are not listed, so a draft that cannot be shown whole can still be deleted.
+      if (draft && name !== "delete_draft") draftAttachments(draft.attachments);
       break;
     }
     case "respond_to_invite": {
@@ -567,8 +623,14 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
     }
   }
   const text = lines.join("\n");
-  const cap = name === "import_contacts" ? MAX_IMPORT_MESSAGE_CHARS : name === "set_contact" ? MAX_CONTACT_MESSAGE_CHARS : LONG_QUESTIONS.has(name) ? MAX_LONG_MESSAGE_CHARS : MAX_MESSAGE_CHARS;
-  return { message: text.length > cap ? `${text.slice(0, cap - 1)}…` : text, bound, refused };
+  const listsFiles = filesShown;
+  if (listsFiles && !refused && text.length > MAX_FILES_MESSAGE_CHARS) {
+    refused = name === "send_draft" || name === "schedule_draft"
+      ? "this draft's attachments (names and the files they were read from) are too long to show the person in full, so it cannot be approved for sending. Remove some attachments or re-attach with shorter paths (update_draft), then try again."
+      : "the attached file paths are too long to show the person in full. Attach fewer files, or use shorter paths.";
+  }
+  const cap = listsFiles ? MAX_FILES_MESSAGE_CHARS : name === "import_contacts" ? MAX_IMPORT_MESSAGE_CHARS : name === "set_contact" ? MAX_CONTACT_MESSAGE_CHARS : LONG_QUESTIONS.has(name) ? MAX_LONG_MESSAGE_CHARS : MAX_MESSAGE_CHARS;
+  return { message: text.length > cap ? `${text.slice(0, cap - 1)}…` : text, bound, refused, refusedCap };
 }
 
 type ElicitingServer = Pick<Server, "elicitInput" | "getClientCapabilities">;
@@ -633,9 +695,9 @@ export async function applyApprovalPolicy(options: {
     throw refuse(`${name} needs the user's approval and PROTONMAIL_APPROVAL=require, but this client does not support MCP elicitation, so the user cannot be asked. Use a client that supports it, or set PROTONMAIL_APPROVAL=elicit (or off) to go back to confirmed: true.`);
   }
   const seconds = options.timeoutSeconds ?? DEFAULT_APPROVAL_TIMEOUT_SECONDS;
-  const { message, bound, refused } = await buildApproval(name, args, options.lookups);
+  const { message, bound, refused, refusedCap } = await buildApproval(name, args, options.lookups);
   // A call that would be refused anyway is not put to the person: a yes would change nothing.
-  if (refused) throw refuse(`${name} would be refused, so the user was not asked: ${cleanForPrompt(refused, 400)}`);
+  if (refused) throw refuse(`${name} would be refused, so the user was not asked: ${cleanForPrompt(refused, refusedCap ?? MAX_REFUSAL_CHARS)}`);
   let answer;
   try {
     answer = await server.elicitInput({ message, requestedSchema: { type: "object", properties: {} } }, { timeout: seconds * 1000 });

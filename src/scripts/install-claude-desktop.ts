@@ -615,6 +615,51 @@ export function redactEnv(env: Record<string, string>): Record<string, string> {
   );
 }
 
+/** Writes the merged config the one way the installer always did: a backup of the old file, then a temp file renamed into place. Returns the backup's path. */
+async function writeClaudeDesktopConfig(configPath: string, merged: Record<string, unknown>): Promise<string | undefined> {
+  await mkdir(dirname(configPath), { recursive: true, mode: 0o700 });
+  const backupPath = await backupConfigIfPresent(configPath);
+  // Temp file in the same directory + rename, so a crash never leaves a half-written config.
+  // See backupConfigIfPresent's comment: this file holds live Bridge credentials.
+  const tempPath = `${configPath}.tmp-${process.pid}`;
+  try {
+    await writeFile(tempPath, `${JSON.stringify(merged, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    await chmod(tempPath, 0o600);
+    await rename(tempPath, configPath);
+  } catch (error) {
+    await rm(tempPath, { force: true });
+    throw error;
+  }
+  return backupPath;
+}
+
+/** The env of this server's entry in the Claude Desktop config ({} when there is none). Values may be secrets: never print them. */
+export async function readClaudeDesktopServerEnv(options: { configPath?: string; serverName?: string } = {}): Promise<Record<string, string>> {
+  const existing = await readExistingConfig(resolveClaudeDesktopConfigPath(options.configPath));
+  const servers = existing.mcpServers && typeof existing.mcpServers === "object" ? (existing.mcpServers as Record<string, { env?: Record<string, string> }>) : {};
+  return { ...(servers[options.serverName || DEFAULT_SERVER_NAME]?.env ?? {}) };
+}
+
+/**
+ * Sets env keys on the existing server entry of the Claude Desktop config and nothing else (the runtime is not touched), through
+ * the same write as the installer. Refuses when there is no entry yet: the setup wizard makes that first.
+ */
+export async function setClaudeDesktopServerEnv(options: { configPath?: string; serverName?: string; env: Record<string, string> }): Promise<{ configPath: string; backupPath?: string }> {
+  const configPath = resolveClaudeDesktopConfigPath(options.configPath);
+  const serverName = options.serverName || DEFAULT_SERVER_NAME;
+  const existing = await readExistingConfig(configPath);
+  await assertConfigWritable(configPath);
+  const servers = existing.mcpServers && typeof existing.mcpServers === "object" && !Array.isArray(existing.mcpServers) ? (existing.mcpServers as Record<string, unknown>) : {};
+  const entry = servers[serverName];
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    throw new Error(`There is no "${serverName}" entry in ${configPath} yet. Run the setup wizard first (proton-mail-bridge-client setup-claude-desktop); it also asks for this folder.`);
+  }
+  const current = (entry as { env?: Record<string, string> }).env ?? {};
+  const merged = { ...existing, mcpServers: { ...servers, [serverName]: { ...entry, env: { ...current, ...options.env } } } };
+  const backupPath = await writeClaudeDesktopConfig(configPath, merged);
+  return { configPath, backupPath };
+}
+
 export async function installClaudeDesktopConfig(options: InstallOptions = {}): Promise<{
   configPath: string;
   backupPath?: string;
@@ -640,19 +685,7 @@ export async function installClaudeDesktopConfig(options: InstallOptions = {}): 
   const existing = await readExistingConfig(configPath);
   const merged = mergeClaudeDesktopConfig(existing, serverName, serverConfig, options.newInstallEnv);
 
-  await mkdir(dirname(configPath), { recursive: true, mode: 0o700 });
-  const backupPath = await backupConfigIfPresent(configPath);
-  // Temp file in the same directory + rename, so a crash never leaves a half-written config.
-  // See backupConfigIfPresent's comment: this file holds live Bridge credentials.
-  const tempPath = `${configPath}.tmp-${process.pid}`;
-  try {
-    await writeFile(tempPath, `${JSON.stringify(merged, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-    await chmod(tempPath, 0o600);
-    await rename(tempPath, configPath);
-  } catch (error) {
-    await rm(tempPath, { force: true });
-    throw error;
-  }
+  const backupPath = await writeClaudeDesktopConfig(configPath, merged);
 
   return {
     configPath,

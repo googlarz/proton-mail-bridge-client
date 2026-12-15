@@ -9,7 +9,9 @@ import { withAudit } from "./audit.js";
 import { type SendEmailInput } from "../types/index.js";
 import { createTextResult } from "./results.js";
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
-import { optionalAddressList, optionalAttachmentList, optionalString, requireAddressList, requireString } from "./args.js";
+import { optionalAddressList, optionalString, requireAddressList, requireString } from "./args.js";
+import { collectAttachments } from "./outgoing-attachments.js";
+import { assertAttachmentsWithinLimit } from "../utils/attachment-files.js";
 import { normalizeBoolean, parseEmails, renderMarkdown, ensureValidEmails, isValidEmail, withAccountPrefix, normalizeLimit } from "../utils/helpers.js";
 import { ensureDestructiveConfirmed, ensureSendAllowed, ensureOutboundRecipientsAllowed, ensureMailboxWriteAllowed } from "../utils/runtime-policy.js";
 import type { ToolContext } from "./context.js";
@@ -42,7 +44,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       const fromName = optionalString(args, "fromName");
       const from = optionalString(args, "from");
       const sanitizeHtml = normalizeBoolean(args.sanitizeHtml, true);
-      const attachments = optionalAttachmentList(args.attachments);
+      const attachments = await collectAttachments(args, config);
 
       ensureValidEmails(to, "to");
       ensureValidEmails(cc, "cc");
@@ -302,7 +304,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       const sendBundleReply = fromReply ? accountManager.byAddress(fromReply) : undefined;
       const sendBundleForReply = sendBundleReply ?? readBundleReply;
       const sanitizeHtmlReply = normalizeBoolean(args.sanitizeHtml, true);
-      const attachments = optionalAttachmentList(args.attachments);
+      const attachments = await collectAttachments(args, config);
       const extraCc = parseEmails(optionalAddressList(args, "cc"));
       const extraBcc = parseEmails(optionalAddressList(args, "bcc"));
       const recipients = getReplyRecipients(detail, readBundleReply.config.smtp.username, replyAll, allAccountAddresses());
@@ -408,7 +410,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       const sendBundleRa = fromRa ? accountManager.byAddress(fromRa) : undefined;
       const sendBundleForRa = sendBundleRa ?? readBundleRa;
       const sanitizeHtmlRa = normalizeBoolean(args.sanitizeHtml, true);
-      const attachmentsRa = optionalAttachmentList(args.attachments);
+      const attachmentsRa = await collectAttachments(args, config);
       const extraCcRa = parseEmails(optionalAddressList(args, "cc"));
       const extraBccRa = parseEmails(optionalAddressList(args, "bcc"));
       const recipientsRa = getReplyRecipients(detailRa, readBundleRa.config.smtp.username, true, allAccountAddresses());
@@ -618,7 +620,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       // content manually. attachmentParts was accepted in the schema and
       // documented but never read at all. Found live: forwarding a fixture
       // with one attachment produced a forward with zero attachments.
-      const attachments = optionalAttachmentList(args.attachments) ?? [];
+      const attachments = (await collectAttachments(args, config)) ?? [];
       const includeAttachments = normalizeBoolean(args.includeAttachments, true);
       const attachmentParts = Array.isArray(args.attachmentParts)
         ? (args.attachmentParts as unknown[]).map(String)
@@ -649,6 +651,8 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
           )
         : [];
       const fwdAttachments = [...originalAttachments, ...attachments];
+      // The size limit counts the forwarded message's own attachments too.
+      assertAttachmentsWithinLimit(config, fwdAttachments);
 
       // Signature goes right after the user's own note, before the
       // "---------- Forwarded message ---------" block — not at the very

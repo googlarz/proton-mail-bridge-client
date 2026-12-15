@@ -73,6 +73,8 @@ test("sanitized runtime config excludes secrets and preserves policy flags", () 
     allowEmptyFolder: false,
     restrictOutboundToSelf: false,
     allowFileDownloadDir: null,
+    allowAttachDir: null,
+    maxAttachmentBytes: 25 * 1024 * 1024,
     shortenLinks: false,
     tlsCaFileSet: false,
     tlsInsecureHosts: [],

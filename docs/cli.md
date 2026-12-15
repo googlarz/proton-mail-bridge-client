@@ -115,6 +115,30 @@ proton-mail-bridge-client reply INBOX::25642 --reply-all --body "On it."
 proton-mail-bridge-client forward INBOX::25642 --to carol@example.com
 ```
 
+### Attaching files
+
+`--attach <file>` adds a file from disk to `send`, `reply`, `forward`, `draft-create`, `draft-update`, `draft-reply`, `draft-forward` and `draft-thread-reply`. It may be repeated (up to 20 files), and is the `attachmentPaths` argument of the tools.
+
+```bash
+proton-mail-bridge-client send --to bob@example.com --subject "Report" --body "Attached." --attach ~/Mail/out/report.pdf --attach ./figures.zip
+proton-mail-bridge-client send --to bob@example.com --subject "Report" --body "Attached." --attach report.pdf --dry-run   # lists name, size and path, sends nothing
+```
+
+- A relative path is taken from the folder you ran the command in and made absolute before it is sent to the server. The file must be inside `PROTONMAIL_ALLOW_ATTACH_DIR` (set it with `setup-attachments` below, or in the environment of the server the CLI starts; without it the command fails and says so); symbolic links are refused.
+- All attachments of one message together are limited to 25 MB (`PROTONMAIL_MAX_ATTACHMENT_BYTES`). A bigger file fails before anything is sent, with the way around it: the assistant is told to ask you first, then use the Proton Drive MCP to upload the file and send a link (or offer to help you install it if it is missing; see "Large files and Proton Drive" in the README).
+- With `PROTONMAIL_APPROVAL` on, or after a message that looks like an attempt to steer an AI was read, the draft commands also need `--confirmed` when they use `--attach`. `draft-update --attach` adds to the draft's attachments; attaching the same file again replaces its earlier copy.
+- To save everything of a conversation for an upload to Drive: `proton-mail-bridge-client save-attachments --args '{"threadId":"<threadId>"}'` writes the files into one folder under `PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR` as `<yyyy-mm-dd>_<sender>_<name>` and prints each file's path, size and sha256.
+
+### Choosing the attachment folder
+
+```bash
+proton-mail-bridge-client setup-attachments [--dir <path>]
+```
+
+Asks you, at a terminal, which one local folder the assistant may attach files from. It suggests a folder named `Mail` or `Shared` inside your Proton Drive sync folder (found if present; not `Public`, which is not known to be publicly shared) and a dedicated plain folder; you pick a number or type a full path (`--dir` is the first answer, still checked). The folder is created with mode 0700 if missing and must be an absolute path that is not your home directory (or above it), not a filesystem root, not this server's data directory (or a link into it), not `~/.ssh`, `~/.gnupg`, `~/.aws` or `~/.config` (nor inside them), not the Claude Desktop configuration folder (nor a folder containing it) and not this program's own install folder. The server applies the same rules at start to `PROTONMAIL_ALLOW_ATTACH_DIR`, wherever it was set, and refuses to start on a folder that breaks them. If a folder is already set, the command asks `[y/N]` before replacing it (there is no `--yes`: it only runs at a terminal). Everything inside it, dotfiles included, can then be attached, and the command says so. It writes `PROTONMAIL_ALLOW_ATTACH_DIR` into the Claude Desktop config (and `PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR` only if that one is unset and you answer yes), with the same backup and atomic write as the installer, and tells you to restart Claude Desktop. It needs an interactive terminal and an existing install (`setup-claude-desktop`, whose last step offers the same question); a script or the assistant cannot answer for you, and there is no assistant tool that sets this folder.
+
+`status` and `doctor` also print a heuristic line "Proton Drive MCP: found / not found". It reads only the Claude Desktop config, the Claude Extensions folder and `~/.claude.json`, and matches a server by its name or by the `proton-drive-mcp` package it starts; "not found" never means absent.
+
 ### Calendar invitations
 
 Answer an invitation in a message. `respond-to-invite` reads the invitation, then sends the organizer a calendar reply from the account that holds the message (or the account the invitation names, when that is exactly one of yours), and warns when the organizer is not the sender of the message; `--args '{"dryRun":true}'` shows who would be answered and what the reply says without sending. It follows the same send settings as `reply`.
@@ -408,6 +432,8 @@ proton-mail-bridge-client get-attachment-content INBOX::123 <attachmentId>
 proton-mail-bridge-client get-attachment-text INBOX::123 <attachmentId>
 proton-mail-bridge-client save-attachment INBOX::123 <attachmentId> --args '{"outputPath":"/tmp/out"}'
 proton-mail-bridge-client save-attachments INBOX::123 --args '{"outputPath":"/tmp/out"}'
+proton-mail-bridge-client save-attachments --args '{"threadId":"imap:abc123","outputPath":"contracts"}'
+proton-mail-bridge-client save-attachments --args '{"emailIds":["INBOX::123","INBOX::124"]}'
 proton-mail-bridge-client export-email INBOX::123
 proton-mail-bridge-client export-email INBOX::123 --format pdf --thread
 proton-mail-bridge-client import-email --file message.eml
