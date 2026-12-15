@@ -328,7 +328,8 @@ test("the folder check creates a missing folder with mode 0700 and expands ~", a
     const made = await validateAttachmentsFolder("~/Mail out", context);
     assert.equal(made.path, join(home, "Mail out"));
     assert.equal(made.created, true);
-    assert.equal((await stat(made.path)).mode & 0o777, 0o700);
+    // Windows has no Unix permission bits.
+    if (process.platform !== "win32") assert.equal((await stat(made.path)).mode & 0o777, 0o700);
     const again = await validateAttachmentsFolder(made.path, context);
     assert.equal(again.created, false);
   } finally { await cleanup(); }
@@ -424,7 +425,7 @@ test("setup-attachments writes PROTONMAIL_ALLOW_ATTACH_DIR into the Claude Deskt
     assert.equal(env.PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR, undefined, "download dir only on a yes");
     assert.deepEqual(written.mcpServers.other, { command: "other" });
     assert.equal(written.theme, "dark");
-    assert.equal((await stat(configPath)).mode & 0o777, 0o600);
+    if (process.platform !== "win32") assert.equal((await stat(configPath)).mode & 0o777, 0o600);
     assert.match(terminal.out.join(""), /Restart Claude Desktop/);
     assert.ok(!terminal.out.join("").includes("pw\""), "no config value is printed");
   } finally { await cleanup(); }
