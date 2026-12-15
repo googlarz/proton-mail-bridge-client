@@ -18,3 +18,8 @@ test("mcpb/manifest.json and server.json carry the package.json version", () => 
 test("the npm version lifecycle runs the sync script", () => {
   assert.equal(read("package.json").scripts.version, "node scripts/sync-versions.mjs");
 });
+
+// The MCP registry refuses a server.json whose description is longer than 100 characters.
+test("server.json description fits the MCP registry limit", () => {
+  assert.ok(read("server.json").description.length <= 100);
+});

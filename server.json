@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.googlarz/proton-mail-bridge-client",
-  "description": "CLI and Claude Desktop MCP server for Proton Mail via Proton Bridge. Can be set to read-only or drafts-only, to require your approval before anything is sent or deleted, and keeps a tamper-evident audit log. The default mode is full (sending allowed). The server and index run locally over Bridge's IMAP/SMTP; text the AI model reads goes to the model provider unless the model is local.",
+  "description": "Proton Mail via Bridge: read, search, draft and send, with approvals, read-only mode, audit log.",
   "repository": {
     "url": "https://github.com/googlarz/proton-mail-bridge-client",
     "source": "github"

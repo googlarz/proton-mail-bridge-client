@@ -16,3 +16,4 @@
    node scripts/homebrew-formula.mjs <version> --write homebrew/proton-mail-bridge-client.rb
    ```
    Commit that file here, then copy it to `Formula/proton-mail-bridge-client.rb` in `googlarz/homebrew-tap` and push the tap. The script downloads the published tarball and computes the sha256 itself; never paste an npm `shasum` (40 characters) in its place.
+6. Publish the new version to the MCP registry once the npm tarball is live (it needs your GitHub login, so run it yourself): `mcp-publisher login github && mcp-publisher publish`. The registry rejects a `server.json` description over 100 characters; `mcp-publisher validate` checks it.
