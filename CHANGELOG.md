@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### Fixed
+
+- **The Claude Desktop extension starts when optional settings are left blank.** Claude Desktop passes a blank optional setting as its literal template (`${user_config.embeddings_url}`) and may pass the data directory's default unexpanded (`${HOME}/.proton-mail-bridge-client`). The server exited at startup with "PROTONMAIL_DATA_DIR must be absolute" or "PROTONMAIL_EMBEDDINGS_URL is not a valid URL", which Claude Desktop shows only as "Server disconnected". Such values now mean "not set" for the embeddings URL and model, download folder, OCR command, PDF browser, additional accounts, hosts and ports, and a leading `${HOME}` in the data directory is expanded. A blank signature setting is no longer appended to sent mail as the text `${user_config.signature}`.
+
 ## [2.23.0] — 2026-12-15
 
 ### Added

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { attachFolderHelp } from "../utils/attachment-files.js";
+import { optionalEnv } from "../utils/env.js";
 import { existsSync, mkdirSync, realpathSync, lstatSync } from "node:fs";
 import { mkdir, open, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -5091,7 +5092,7 @@ export class SimpleIMAPService {
   // passed. Returning the already-realpath'd path collapses that into the
   // single unavoidable race between this check and the actual write.
   private guardAttachmentOutputPath(outputPath: string): string {
-    const allowDir = (this.config.runtime?.allowFileDownloadDir ?? process.env.PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR)?.trim();
+    const allowDir = (this.config.runtime?.allowFileDownloadDir ?? optionalEnv("PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR"))?.trim();
     if (!allowDir) {
       throw new Error(`outputPath requires PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to be configured. ${attachFolderHelp(this.config.runtime?.driveFolder, "PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR")}`);
     }
