@@ -15,6 +15,7 @@ import { readFileSync } from "node:fs";
 import { execSync } from "node:child_process";
 import { type EmailAction, type SafetyMode, type AccountConfig, type ProtonMailConfig, type EmbeddingsConfig } from "./types/index.js";
 import { checkEmbeddingsEndpoint } from "./services/embedding-service.js";
+import { optionalEnv, optionalPathEnv } from "./utils/env.js";
 // Read once at startup: a stale path would otherwise fail every connection with a bare ENOENT.
 function parseCaFileEnv(name: string): string | undefined {
   const path = process.env[name]?.trim();
@@ -145,7 +146,7 @@ export function parseAttachDirEnv(name: string): string | undefined {
 // should abort startup with a clear message instead of quietly becoming 65535
 // and failing later with a confusing connection error.
 export function validatePortEnv(name: string): void {
-  const raw = process.env[name]?.trim();
+  const raw = optionalEnv(name);
   if (!raw) {
     return;
   }
@@ -221,7 +222,7 @@ export function parseAllowedActionsEnv(name: string): EmailAction[] {
 // passwordFile, passwordCommand and autoSyncFolder); any other key or a value of the wrong type is an error.
 // Example: [{"address":"me@pm.me","password":"..."},{"address":"me@example.com","password":"...","imapUsername":"me@example.com"}]
 export function parseAdditionalAccountsEnv(primary: AccountConfig): AccountConfig[] {
-  const raw = process.env.PROTONMAIL_ACCOUNTS_JSON?.trim();
+  const raw = optionalEnv("PROTONMAIL_ACCOUNTS_JSON");
   if (!raw) {
     return [];
   }
@@ -352,7 +353,7 @@ export function readAccountPassword(value: Record<string, unknown>, index: numbe
 // than this machine is refused unless PROTONMAIL_EMBEDDINGS_ALLOW_REMOTE=true, since every indexed message's text goes there.
 export function parseEmbeddingsEnv(): EmbeddingsConfig | undefined {
   const allowRemote = parseBooleanEnv("PROTONMAIL_EMBEDDINGS_ALLOW_REMOTE", false);
-  const raw = process.env.PROTONMAIL_EMBEDDINGS_URL?.trim();
+  const raw = optionalEnv("PROTONMAIL_EMBEDDINGS_URL");
   if (!raw) {
     return undefined;
   }
@@ -363,7 +364,7 @@ export function parseEmbeddingsEnv(): EmbeddingsConfig | undefined {
       logger.warn("The remote embedding endpoint uses plain http, so mail text crosses the network unencrypted (PROTONMAIL_EMBEDDINGS_URL).", "MCPServer", { url });
     }
   }
-  return { url, api, model: process.env.PROTONMAIL_EMBEDDINGS_MODEL?.trim() || "nomic-embed-text", allowRemote };
+  return { url, api, model: optionalEnv("PROTONMAIL_EMBEDDINGS_MODEL") || "nomic-embed-text", allowRemote };
 }
 
 // The one configuration error the server can still answer: without a login it cannot reach Bridge, but it can
@@ -414,21 +415,22 @@ export function buildConfigFromEnv(): ProtonMailConfig {
   const confirmDestructive = (preset.confirmDestructive ?? false) || parseBooleanEnv("PROTONMAIL_CONFIRM_DESTRUCTIVE", false);
   const allowEmptyFolder = parseBooleanEnv("PROTONMAIL_ALLOW_EMPTY_FOLDER", false);
   const restrictOutboundToSelf = parseBooleanEnv("PROTONMAIL_RESTRICT_OUTBOUND_TO_SELF", false);
-  const allowFileDownloadDir = process.env.PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR?.trim() || undefined;
+  const allowFileDownloadDir = optionalEnv("PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR");
   const allowAttachDir = parseAttachDirEnv("PROTONMAIL_ALLOW_ATTACH_DIR");
   const maxAttachmentBytes = parseAttachmentLimitEnv("PROTONMAIL_MAX_ATTACHMENT_BYTES");
   // The Desktop bundle always passes this one: empty, or an unfilled "${user_config...}", is "not set".
-  const pdfBrowser = process.env.PROTONMAIL_PDF_BROWSER?.trim();
+  const pdfBrowser = optionalEnv("PROTONMAIL_PDF_BROWSER");
   const imapUsername = process.env.PROTONMAIL_IMAP_USERNAME?.trim() || username;
   const imapPassword = process.env.PROTONMAIL_IMAP_PASSWORD?.trim() || password;
   const opDelayMs = parseIntegerEnv("PROTONMAIL_OP_DELAY_MS", 0, 0, 5000);
   const sendDelaySeconds = parseIntegerEnv("PROTONMAIL_SEND_DELAY_SECONDS", 0, 0, 300);
-  const smtpHost = process.env.PROTONMAIL_SMTP_HOST || "127.0.0.1";
+  const smtpHost = optionalEnv("PROTONMAIL_SMTP_HOST") || "127.0.0.1";
   // 127.0.0.1, not "localhost": Bridge listens on IPv4 loopback only, and "localhost" may
   // resolve to ::1 first (and matches what the README and the SMTP default already say).
-  const imapHost = process.env.PROTONMAIL_IMAP_HOST || "127.0.0.1";
+  const imapHost = optionalEnv("PROTONMAIL_IMAP_HOST") || "127.0.0.1";
   const imapSecure = parseBooleanEnv("PROTONMAIL_IMAP_SECURE", false);
-  const dataDir = process.env.PROTONMAIL_DATA_DIR?.trim() || join(homedir(), ".proton-mail-bridge-client");
+  // The bundle's default is "${HOME}/.proton-mail-bridge-client", which a host may pass unexpanded.
+  const dataDir = optionalPathEnv("PROTONMAIL_DATA_DIR") || join(homedir(), ".proton-mail-bridge-client");
 
   if (dataDir && !isAbsolute(dataDir)) {
     throw new Error("PROTONMAIL_DATA_DIR must be absolute, got: " + dataDir);
@@ -517,8 +519,8 @@ export function buildConfigFromEnv(): ProtonMailConfig {
       tlsInsecureHosts: parseHostList(process.env.PROTONMAIL_TLS_INSECURE_HOSTS),
       pdfMaxMb: parseIntegerEnv("PROTONMAIL_PDF_MAX_MB", DEFAULT_PDF_MAX_MB, 1, 100),
       pdfMaxPages: parseIntegerEnv("PROTONMAIL_PDF_MAX_PAGES", DEFAULT_PDF_MAX_PAGES, 1, 2000),
-      ocrCommand: process.env.PROTONMAIL_OCR_COMMAND?.trim() || undefined,
-      pdfBrowser: pdfBrowser && !pdfBrowser.startsWith("${") ? pdfBrowser : undefined,
+      ocrCommand: optionalEnv("PROTONMAIL_OCR_COMMAND"),
+      pdfBrowser,
       indexAttachments: parseBooleanEnv("PROTONMAIL_INDEX_ATTACHMENTS", false),
       indexBodyChars: parseIndexBodyCharsEnv("PROTONMAIL_INDEX_BODY_CHARS"),
       maxTriagePlans: parsePositiveIntegerEnv("PROTONMAIL_MAX_TRIAGE_PLANS", 200),

@@ -1,5 +1,6 @@
 import { tlsOptionsFor } from "../utils/tls.js";
 import { parseBooleanEnv } from "../config-env.js";
+import { optionalEnv } from "../utils/env.js";
 import { randomUUID } from "node:crypto";
 import nodemailer, { type Transporter } from "nodemailer";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
@@ -109,7 +110,8 @@ export function applySignature(
   // escape the signature and join with <br> instead of a raw newline.
   isHtml?: boolean,
 ): { body: string; htmlBody: string | undefined } {
-  const signature = process.env.PROTONMAIL_SIGNATURE?.trim();
+  // A blank signature setting reaches us as an unfilled "${user_config.signature}": it must not end up in sent mail.
+  const signature = optionalEnv("PROTONMAIL_SIGNATURE");
   const shouldAppend = appendSignature !== false && Boolean(signature);
   if (!shouldAppend) {
     return { body, htmlBody };
