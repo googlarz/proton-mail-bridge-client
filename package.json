@@ -83,9 +83,9 @@
     "unpdf": "3.0.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.10",
+    "@biomejs/biome": "2.6.11",
     "@types/better-sqlite3": "^9.6.0",
-    "@types/node": "^24.19.4",
+    "@types/node": "^24.19.5",
     "@types/sanitize-html": "^2.16.1",
     "@types/turndown": "^5.0.6",
     "typescript": "^7.0.2"
