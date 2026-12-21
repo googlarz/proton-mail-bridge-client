@@ -1,14 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extractOfficeText, officeKind, OfficeTextError } from "../dist/utils/office-text.js";
 import { openZip, ZipError } from "../dist/utils/zip-reader.js";
-import { runOcr, OcrError } from "../dist/utils/ocr.js";
+import { runOcr, OcrError, OCR_MAX_IMAGE_BYTES } from "../dist/utils/ocr.js";
 import { extractPdfText } from "../dist/utils/pdf-text.js";
 import { SimpleIMAPService } from "../dist/services/simple-imap-service.js";
-import { buildDocx, buildImagePdf, buildPptx, buildXlsx, buildZip, para, run, tabRun } from "./helpers/office-fixtures.mjs";
+import { tinyPng, buildDocx, buildImagePdf, buildPptx, buildXlsx, buildZip, para, run, tabRun } from "./helpers/office-fixtures.mjs";
 
 // get_attachment_text read only text and PDFs; Word, Excel and PowerPoint files and scans could not be read in a chat.
 // The documents are built in code (helpers/office-fixtures.mjs), including the hostile ones.
@@ -153,9 +153,9 @@ process.stdout.write("OCR TEXT ext=" + path.extname(file) + " out=" + out + " pn
 test("runOcr passes the image as a file argument, without a shell, and returns what the program prints", posixOnly, async () => {
   const stub = await ocrStub(ECHO_STUB);
   try {
-    const result = await runOcr(stub.path, Buffer.from("fake-jpeg; rm -rf /"), ".jpg");
+    const result = await runOcr(stub.path, Buffer.concat([Buffer.from("ffd8ff", "hex"), Buffer.from("fake-jpeg; rm -rf /")]), ".jpg");
     assert.equal(result.truncated, false);
-    assert.equal(result.text, "OCR TEXT ext=.jpg out=stdout png=false bytes=19 args=4");
+    assert.equal(result.text, "OCR TEXT ext=.jpg out=stdout png=false bytes=22 args=4");
   } finally {
     await stub.cleanup();
   }
@@ -166,12 +166,12 @@ test("runOcr stops a program that runs too long, caps its output, and explains a
   const flood = await ocrStub('process.stdout.write("x".repeat(100000));');
   const failing = await ocrStub('process.stderr.write("Error: cannot read image\\n"); process.exit(1);');
   try {
-    await assert.rejects(runOcr(slow.path, Buffer.from("x"), ".png", { timeoutMs: 300 }), (error) => error instanceof OcrError && /took longer than/.test(error.message));
-    const capped = await runOcr(flood.path, Buffer.from("x"), ".png", { maxOutputBytes: 1000 });
+    await assert.rejects(runOcr(slow.path, tinyPng, ".png", { timeoutMs: 300 }), (error) => error instanceof OcrError && /took longer than/.test(error.message));
+    const capped = await runOcr(flood.path, tinyPng, ".png", { maxOutputBytes: 1000 });
     assert.equal(capped.truncated, true);
     assert.ok(capped.text.length <= 1000);
-    await assert.rejects(runOcr(failing.path, Buffer.from("x"), ".png"), /The OCR command failed: Error: cannot read image/);
-    await assert.rejects(runOcr(join(tmpdir(), "no-such-ocr-binary"), Buffer.from("x"), ".png"), /was not found/);
+    await assert.rejects(runOcr(failing.path, tinyPng, ".png"), /The OCR command failed: Error: cannot read image/);
+    await assert.rejects(runOcr(join(tmpdir(), "no-such-ocr-binary"), tinyPng, ".png"), /was not found/);
   } finally {
     await Promise.all([slow.cleanup(), flood.cleanup(), failing.cleanup()]);
   }
@@ -234,9 +234,9 @@ test("with PROTONMAIL_OCR_COMMAND an image and an image-only PDF are read by the
   const stub = await ocrStub(ECHO_STUB);
   try {
     const svc = service({ ocrCommand: stub.path });
-    withAttachment(svc, Buffer.from("jpeg bytes"), { filename: "photo.jpg", contentType: "image/jpeg" });
+    withAttachment(svc, Buffer.concat([Buffer.from("ffd8ff", "hex"), Buffer.from("jpeg bytes")]), { filename: "photo.jpg", contentType: "image/jpeg" });
     const image = await svc.getAttachmentText("INBOX::1", "att-1");
-    assert.match(image.text, /^OCR TEXT ext=\.jpg out=stdout png=false bytes=10/);
+    assert.match(image.text, /^OCR TEXT ext=\.jpg out=stdout png=false bytes=13/);
     assert.deepEqual(image.ocr, { truncated: false });
 
     withAttachment(svc, buildImagePdf(2), { filename: "scan.pdf", contentType: "application/pdf" });
@@ -253,4 +253,40 @@ test("an OCR failure on a scan-only PDF is one clear error", posixOnly, async ()
   const svc = service({ ocrCommand: join(tmpdir(), "no-such-ocr-binary") });
   withAttachment(svc, buildImagePdf(1), { filename: "scan.pdf", contentType: "application/pdf" });
   await assert.rejects(svc.getAttachmentText("INBOX::1", "att-1"), /the PDF has no text layer and OCR failed\. The OCR command .* was not found\./);
+});
+
+test("OCR rejects a path declared as image/png and writes only the validated PNG view", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ocr-input-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stub = join(dir, "record.cjs");
+  const capture = join(dir, "capture");
+  await writeFile(stub, `const fs = require("node:fs");
+    fs.appendFileSync(process.argv[2], fs.readFileSync(process.argv[3]));
+    console.log("read");`);
+  const command = `"${process.execPath}" "${stub}" "${capture}"`;
+  const svc = service({ ocrCommand: command });
+  const extract = (bytes) => {
+    withAttachment(svc, bytes, { filename: "scan.png", contentType: "image/png" });
+    return svc.getAttachmentText("INBOX::1", "att-1");
+  };
+  const path = Buffer.from(join(dir, "local.png") + "\n");
+  const outcome = await extract(path).catch(error => error);
+  await assert.rejects(readFile(capture), { code: "ENOENT" });
+  assert.match(outcome.message, /Cannot extract text from attachment att-1: .*unreadable/i);
+  for (const invalid of [path, tinyPng.subarray(0, 7), Buffer.from("RIFF1234WAVE"), Buffer.from("GIF89")]) {
+    await assert.rejects(runOcr(command, invalid, ".png"), OcrError);
+  }
+  const oversized = Buffer.alloc(OCR_MAX_IMAGE_BYTES + 1);
+  tinyPng.copy(oversized);
+  await assert.rejects(extract(oversized), /larger than 20 MB/);
+  const bytes = Buffer.concat([path, tinyPng, path]).subarray(path.length, path.length + tinyPng.length);
+  assert.equal((await extract(bytes)).text, "read");
+  assert.deepEqual(await readFile(capture), tinyPng);
+});
+
+test("OCR snapshots the input before asynchronous file creation", async () => {
+  const bytes = Buffer.from(tinyPng);
+  const result = runOcr(`"${process.execPath}" -e "console.log(require('fs').readFileSync(process.argv[1]).toString('base64'))"`, bytes, ".png");
+  bytes.fill(0);
+  assert.equal((await result).text, tinyPng.toString("base64"));
 });

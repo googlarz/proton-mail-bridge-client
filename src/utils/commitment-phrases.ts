@@ -32,7 +32,7 @@ const WEEKDAYS: Array<[RegExp, number]> = [
 ];
 
 // A date only counts when it exists: 31.02 and 2026-13-45 are not dates.
-function validDate(year: number, month: number, day: number): string | undefined {
+export function validDate(year: number, month: number, day: number): string | undefined {
   const candidate = new Date(Date.UTC(year, month - 1, day));
   return candidate.getUTCFullYear() === year && candidate.getUTCMonth() === month - 1 && candidate.getUTCDate() === day ? iso(candidate) : undefined;
 }
@@ -57,6 +57,8 @@ const MONTHS: Array<[string, number]> = [
   ["december|dec|grudnia|grudzień|grudzien|dezember|dez", 12],
 ];
 const MONTH_ALTERNATION = MONTHS.map(([names]) => names).join("|");
+// Keep the ordinal dot in "16. Oktober" with its month.
+const SENTENCE_BREAK = new RegExp(`(?!(?<=\\d\\.)\\s+(?:${MONTH_ALTERNATION})(?!\\p{L}))(?:(?<=[.!?])\\s+|\\n+)`, "iu");
 const DAY_MONTH = new RegExp(`(?<!\\d)(\\d{1,2})(?:st|nd|rd|th)?\\.?\\s+(?:of\\s+)?(${MONTH_ALTERNATION})\\.?(?:,?\\s+(\\d{4}))?(?!\\p{L})`, "iu");
 const MONTH_DAY = new RegExp(`(?<!\\p{L})(${MONTH_ALTERNATION})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?!\\d)(?:,?\\s+(\\d{4}))?`, "iu");
 
@@ -75,9 +77,9 @@ function namedMonthDate(sentence: string, day: Date): string | undefined {
   const month = monthNumber(match ? found[2] : found[1]);
   if (!month || dayOfMonth < 1 || dayOfMonth > 31) return undefined;
   const explicitYear = found[3] ? Number(found[3]) : undefined;
-  const candidate = new Date(Date.UTC(explicitYear ?? day.getUTCFullYear(), month - 1, dayOfMonth));
-  if (explicitYear === undefined && candidate < day) candidate.setUTCFullYear(candidate.getUTCFullYear() + 1);
-  return iso(candidate);
+  const year = explicitYear ?? day.getUTCFullYear();
+  const candidate = validDate(year, month, dayOfMonth);
+  return candidate && explicitYear === undefined && candidate < iso(day) ? validDate(year + 1, month, dayOfMonth) : candidate;
 }
 
 /** The date a sentence names, counted from the local day of `now`. Weekday names mean the next such day after it. */
@@ -124,7 +126,7 @@ export function extractCommitments(text: string, now: Date, max = 5): Commitment
   const own = text.split(/\n(?:>|On .+ wrote:|W dniu .+ napisał|Am .+ schrieb)/)[0] ?? text;
   // A mail is hard-wrapped: a line that does not end a sentence continues on the next one.
   const joined = own.replace(/([^.!?:\n])\n(?![\n>])/g, "$1 ");
-  for (const raw of joined.split(/(?<=[.!?])\s+|\n+/)) {
+  for (const raw of joined.split(SENTENCE_BREAK)) {
     const sentence = raw.replace(/\s+/g, " ").trim();
     if (sentence.length < 12 || sentence.length > 300 || sentence.startsWith(">")) continue;
     if (!PROMISE.some((pattern) => pattern.test(sentence))) continue;

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   DEFAULT_MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_BYTES_CEILING, MAX_ATTACHMENT_FILES, assertAttachmentBudget, assertAttachmentsWithinLimit,
   collectAttachmentFiles, contentTypeForFile, hasAttachmentPaths, loadAttachmentFiles, parseAttachmentPaths,
@@ -351,4 +351,73 @@ test("buildConfigFromEnv carries both settings into the runtime", async () => {
   assert.equal(defaults.runtime.allowAttachDir, undefined);
   assert.equal(defaults.runtime.maxAttachmentBytes, DEFAULT_MAX_ATTACHMENT_BYTES);
   await assert.rejects(async () => withEnv({ ...base, PROTONMAIL_MAX_ATTACHMENT_BYTES: "lots" }, () => buildConfigFromEnv()), /PROTONMAIL_MAX_ATTACHMENT_BYTES/);
+});
+
+test("a file growing during the read is rejected instead of returning a prefix", async (t) => {
+  await withDirs(async ({ allowed, config }) => {
+    const path = join(allowed, "growing");
+    await writeFile(path, "abc");
+    const handle = await open(path);
+    const prototype = Object.getPrototypeOf(handle);
+    await handle.close();
+    const read = prototype.read;
+    t.mock.method(prototype, "read", async function (...args) {
+      await writeFile(path, "def", { flag: "a" });
+      return read.apply(this, args);
+    });
+    await assert.rejects(load(config(), ["growing"]), /changed while/);
+  });
+});
+
+test("leading spaces select the requested file", async () => {
+  await withDirs(async ({ allowed, config }) => {
+    await writeFile(join(allowed, " note"), "abc");
+    await writeFile(join(allowed, "note"), "xyz");
+    const [file] = await load(config(), [" note"]);
+    assert.equal(file.content, "YWJj");
+    assert.throws(() => parseAttachmentPaths(["   "]), /file path/);
+  });
+});
+
+test("malformed base64 alphabet, length and padding are refused", async () => {
+  for (const content of ["!!!!", "A", "A===", "YW=J", "YQ=", "YWJj=", "YQ==AAAA"]) {
+    await assert.rejects(collectAttachments({ attachments: [{ filename: "report.pdf", content }] }, {}), /base64/);
+  }
+});
+
+test("wrapped base64 is normalized before checking the exact byte limit", async () => {
+  const config = { runtime: { maxAttachmentBytes: 6 } };
+  const attachments = [{ filename: "a", content: "YWJj\r\nZGVm" }];
+  const [file] = await collectAttachments({ attachments }, config);
+  assert.equal(file.content, "YWJjZGVm");
+  assertAttachmentsWithinLimit(config, attachments);
+  assert.throws(() => assertAttachmentsWithinLimit({ runtime: { maxAttachmentBytes: 5 } }, attachments), /limit for one message/);
+});
+
+test("different casing replaces the same file within budget but preserves distinct files", async () => {
+  await withDirs(async ({ allowed, config }) => {
+    await writeFile(join(allowed, "a.txt"), "abc");
+    const first = await collectAttachments({ attachmentPaths: ["a.txt"] }, config());
+    await writeFile(join(allowed, "A.txt"), "xyz");
+    const [lower] = await load(config(), ["a.txt"]);
+    const same = lower.content === "eHl6";
+    const updated = await collectAttachments({ attachmentPaths: ["A.txt"] }, config({ maxAttachmentBytes: same ? 3 : 6 }), first);
+    assert.equal(updated.length, same ? 1 : 2);
+    assert.equal(updated.at(-1).content, "eHl6");
+    if (same) {
+      // Older drafts kept the caller's spelling even when the real path differed.
+      const legacy = { ...first[0], sourcePath: join(dirname(first[0].sourcePath), "A.txt") };
+      const replaced = await collectAttachments({ attachmentPaths: ["a.txt"] }, config({ maxAttachmentBytes: 3 }), [legacy]);
+      assert.equal(replaced.length, 1);
+    }
+  });
+});
+
+test("an absolute Windows attachment path can differ in drive and directory case", { skip: process.platform !== "win32" }, async () => {
+  await withDirs(async ({ allowed, config }) => {
+    await writeFile(join(allowed, "invoice.pdf"), "abc");
+    const directory = allowed.replace(/^[a-z]/i, (drive) => drive === drive.toUpperCase() ? drive.toLowerCase() : drive.toUpperCase()).replace(/allowed$/, "ALLOWED");
+    const [file] = await load(config(), [join(directory, "invoice.pdf")]);
+    assert.equal(file.content, "YWJj");
+  });
 });

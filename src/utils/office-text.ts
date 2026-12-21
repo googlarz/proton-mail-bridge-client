@@ -99,13 +99,14 @@ export async function extractOfficeTextAsync(
   content: Buffer,
   kind: OfficeKind,
   // memoryMb is the reader's heap cap; only tests pass it, to reach the out-of-memory path with a small file.
-  options: { maxChars?: number; timeoutMs?: number; memoryMb?: number } = {},
+  options: { maxChars?: number; timeoutMs?: number; noQueue?: boolean; memoryMb?: number } = {},
 ): Promise<OfficeTextResult> {
   assertInputSize(content);
   const timeoutMs = options.timeoutMs ?? OFFICE_EXTRACTION_TIMEOUT_MS;
   return slots.run(
     () => runInWorker(content, kind, options.maxChars, timeoutMs, options.memoryMb ?? OFFICE_MEMORY_MB),
     () => new OfficeTextError("busy", "Too many documents are being read at the moment; try again in a few seconds."),
+    options.noQueue,
   );
 }
 

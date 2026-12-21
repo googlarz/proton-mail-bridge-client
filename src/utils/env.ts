@@ -28,3 +28,11 @@ export function optionalPathEnv(name: string): string | undefined {
   if (segments.length === 0 || segments.some((segment) => segment === "." || segment === "..")) return raw;
   return join(homedir(), ...segments);
 }
+
+// A failed deployment substitution must not silently turn a safety setting off.
+export function safetyEnv(name: string, field = name.replace(/^PROTONMAIL_/, "").toLowerCase()): string | undefined {
+  const raw = process.env[name]?.trim();
+  if (!raw || (isUnfilledPlaceholder(raw) && raw === `\${user_config.${field}}`)) return undefined;
+  if (raw.includes("${")) throw new Error(`${name} contains an unresolved placeholder. Set a value or unset it.`);
+  return raw;
+}

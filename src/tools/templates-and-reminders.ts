@@ -96,7 +96,7 @@ export async function handleTemplateAndReminderTool(name: string, args: Record<s
         throw new McpError(ErrorCode.InvalidParams, "This server can neither send mail nor write drafts under the current runtime policy, so an automatic reply could do nothing.");
       }
       // Read-only: only switching it off may change the stored reply.
-      if (enabled !== false) ensureMailboxWriteAllowed(config.runtime);
+      if (!existing || enabled !== false || Object.keys(args).some((key) => !["account", "enabled", "confirmed"].includes(key))) ensureMailboxWriteAllowed(config.runtime);
       // Switched on by this call, or already on and being changed.
       if (enabled ?? existing?.enabled === true) {
         // Whether it could send: the server may, and the default reply or a rule is set to send.
@@ -242,7 +242,7 @@ export async function handleTemplateAndReminderTool(name: string, args: Record<s
       const { bundle: snoozeBundle, rest: snoozeEmailIdRest } = resolveAccountForSnoozeId(
         requireString(args, "emailId"),
       );
-      const snoozed = await withAudit(auditService, name, args, async () =>
+      const snoozed = await withAudit(snoozeBundle.auditService, name, args, async () =>
         snoozeBundle.snoozeService.snooze(snoozeEmailIdRest, new Date(wakeAtTime).toISOString()),
       );
       return createTextResult({
@@ -260,7 +260,7 @@ export async function handleTemplateAndReminderTool(name: string, args: Record<s
       const { bundle: cancelSnoozeBundle, rest: cancelSnoozeIdRest } = resolveAccountForSnoozeId(
         requireString(args, "id"),
       );
-      const result = await withAudit(auditService, name, args, async () =>
+      const result = await withAudit(cancelSnoozeBundle.auditService, name, args, async () =>
         cancelSnoozeBundle.snoozeService.cancel(cancelSnoozeIdRest),
       );
       return createTextResult({

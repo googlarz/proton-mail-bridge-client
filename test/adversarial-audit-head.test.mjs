@@ -50,7 +50,8 @@ for (const [name, mutate] of Object.entries(variants)) {
       await within(rec(s, 100), 8000, "record2");
       assert.equal((await lines(dir)).length, before + 2, "entries appended");
       const v2 = await within(new AuditService(config(dir)).verify(), 8000, "verify fresh process");
-      console.log(name, "fresh-process verify after two records ->", JSON.stringify({ ok: v2.ok, reason: v2.reason }));
+      assert.equal(v2.ok, false);
+      assert.equal(v2.reason, v.reason);
     });
   });
 }
@@ -118,6 +119,11 @@ test("concurrent processes recording while head is unreadable: no lost entries, 
     const seqs = all.map((e) => e.seq);
     assert.equal(new Set(seqs).size, seqs.length, "forked chain: duplicate seq");
     const v = await new AuditService(config(dir)).verify();
-    assert.equal(v.ok, true, "the last writer's head replaced the unreadable one");
+    assert.equal(v.ok, false);
+    assert.equal(v.reason, "head-unreadable");
+    await chmod(join(dir, "audit.head"), 0o600);
+    const restored = await s.verify();
+    assert.equal(restored.ok, true);
+    assert.equal(restored.checked, 76);
   });
 });

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, rm, readdir, unlink } from "node:fs/promises";
 import { readRegularFile } from "../utils/regular-file.js";
@@ -10,6 +11,7 @@ import type {
   ProtonMailConfig,
 } from "../types/index.js";
 import { ensureAccountIdentityMatches } from "../utils/account-identity.js";
+import { mergeAttachmentFiles } from "../utils/attachment-files.js";
 import { withFileLock } from "../utils/file-lock.js";
 import { extractDomain } from "../utils/helpers.js";
 import { writeFileAtomic } from "../utils/atomic-write.js";
@@ -193,6 +195,7 @@ export class DraftStoreService {
       from?: string;
       inReplyTo?: string;
       references?: string[];
+      attachmentAdditions?: DraftRecord["attachments"];
       attachments?: DraftRecord["attachments"];
       notes?: string;
     },
@@ -233,7 +236,10 @@ export class DraftStoreService {
         from: patch.from ?? existing.from,
         inReplyTo: patch.inReplyTo ?? existing.inReplyTo,
         references: patch.references ? [...patch.references] : existing.references,
-        attachments: patch.attachments ? [...patch.attachments] : existing.attachments,
+        // Merge against the locked version so two file additions cannot overwrite each other.
+        attachments: patch.attachmentAdditions
+          ? mergeAttachmentFiles(this.config, existing.attachments, patch.attachmentAdditions)
+          : patch.attachments ? [...patch.attachments] : existing.attachments,
         notes: patch.notes ?? existing.notes,
         // A local edit makes the remote copy stale: drop "synced" in the same write so
         // a later identical update_draft can't be mistaken for "already in sync".
@@ -282,7 +288,7 @@ export class DraftStoreService {
   // send_draft, an already-completed send, or a scheduled send that already
   // fired via DeliveryQueueService.checkDue() — sees a non-"draft" status
   // and is rejected before ever reaching SMTP.
-  async claimForSending(id: string): Promise<DraftRecord> {
+  async claimForSending(id: string, expectedDraft?: DraftRecord): Promise<DraftRecord> {
     return this.withLock(async () => {
       const store = await this.loadUnlocked();
       const existing = ownRecord(store.drafts, id);
@@ -293,6 +299,9 @@ export class DraftStoreService {
         throw new Error(`Draft ${id} is not sendable (status: ${existing.status})`);
       }
 
+      if (expectedDraft && !isDeepStrictEqual(existing, expectedDraft)) {
+        throw new Error(`Draft ${id} changed before sending. Review it again.`);
+      }
       const updatedAt = new Date().toISOString();
       const nextDraft: DraftRecord = {
         ...existing,

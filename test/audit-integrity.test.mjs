@@ -1,3 +1,4 @@
+import { handleDiagnosticTool } from "../dist/tools/diagnostics.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { appendFile, copyFile, mkdtemp, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
@@ -191,5 +192,58 @@ test("audit.head is owner-only", { skip: process.platform === "win32" }, async (
   await withDataDir(async (dataDir, _logPath, headPath) => {
     await recordMany(new AuditService(createConfig(dataDir)), 1);
     assert.equal((await stat(headPath)).mode & 0o777, 0o600);
+  });
+});
+
+for (const damage of ["invalid head", "same-length replacement chain", "longer replacement chain"]) {
+  test(`audit warning survives appends and restart after ${damage}`, async () => {
+    await withDataDir(async (dir, log, head) => {
+      const service = new AuditService(createConfig(dir));
+      await recordMany(service, 3);
+      if (damage === "invalid head") {
+        await writeFile(head, "damaged");
+      } else {
+        await withDataDir(async (other, replacement) => {
+          await recordMany(new AuditService(createConfig(other)), damage.startsWith("longer") ? 4 : 3, "send_email");
+          await copyFile(replacement, log);
+        });
+      }
+      const diagnostic = async (name) => {
+        const bundle = { account: { slug: "main" }, auditService: new AuditService(createConfig(dir)) };
+        const result = await handleDiagnosticTool(name, {}, { accountManager: { all: () => [bundle] } });
+        return JSON.parse(result.content[0].text);
+      };
+      const before = await diagnostic("verify_audit_log");
+      assert.equal(before.ok, false);
+      assert.equal(before.reason, "edited");
+      await recordMany(new AuditService(createConfig(dir)), 2, "trash_email");
+      const entries = await diagnostic("get_audit_logs");
+      assert.equal(entries.length, damage.startsWith("longer") ? 6 : 5);
+      assert.equal(entries.filter(entry => entry.tool === "trash_email").length, 2);
+      const after = await diagnostic("verify_audit_log");
+      assert.equal(after.ok, false);
+      assert.equal(after.reason, before.reason);
+      // Explicitly accept the independently reviewed, internally consistent chain.
+      await unlink(head);
+      await recordMany(new AuditService(createConfig(dir)), 1);
+      assert.equal((await diagnostic("verify_audit_log")).ok, true);
+    });
+  });
+}
+
+test("audit warning survives rotation of the only archive containing the edit", async () => {
+  await withDataDir(async (dir, log) => {
+    const service = new AuditService(createConfig(dir));
+    await recordMany(service, 3);
+    const [first, second, third] = await readLines(log);
+    await writeLines(log + ".2", [first.replace("move_email", "send_email")]);
+    await writeLines(log + ".1", [second]);
+    await writeFile(log, third + "\n".repeat(5 * 1024 * 1024));
+    assert.equal((await service.verify()).reason, "edited");
+    await recordMany(service, 2);
+    const result = await new AuditService(createConfig(dir)).verify();
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "edited");
+    assert.equal(result.brokenSeq, 1);
   });
 });

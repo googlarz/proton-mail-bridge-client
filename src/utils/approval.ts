@@ -6,6 +6,7 @@
 // piece of mail text in it is stripped of control and bidi characters and cut short. What is stored (a draft, a plan) is
 // bound to the answer: the handler refuses to act if it is no longer what the person was shown.
 
+import { safetyEnv } from "./env.js";
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
@@ -23,9 +24,9 @@ export type ApprovalMode = "off" | "elicit" | "require";
 export const DEFAULT_APPROVAL_TIMEOUT_SECONDS = 120;
 
 export function parseApprovalEnv(name: string): ApprovalMode {
-  const raw = process.env[name]?.trim().toLowerCase();
+  const raw = safetyEnv(name)?.toLowerCase();
   // An unfilled "${user_config.approval}" from a host that did not substitute it is "not set", not a typo to fail on.
-  if (!raw || raw.startsWith("${")) return "off";
+  if (!raw) return "off";
   if (raw === "off" || raw === "elicit" || raw === "require") return raw;
   throw new Error(`${name} must be one of: off, elicit, require (got "${raw}").`);
 }
@@ -151,7 +152,7 @@ export interface ApprovalLookups {
   /** The rule set_rule would store, and where it comes from (a proposal, a stored rule, or the call itself). */
   rule(args: Record<string, unknown>): Promise<{ effective: EffectiveRule; from?: { kind: "proposal" | "existing rule"; id: string } } | undefined>;
   /** What a real apply_rules would touch, counted per rule by a dry run of the planning step. */
-  applyPlan(args: Record<string, unknown>): Promise<{ rules: Array<{ name: string; actions: unknown; matches: number }>; total: number; limit: number } | undefined>;
+  applyPlan(args: Record<string, unknown>): Promise<{ rules: Array<{ name: string; actions: unknown; matches: number }>; total: number; limit: number; digest: string } | undefined>;
   /** Messages in the folder that match the call's filter, from the local index; no count when the index has nothing for the folder. */
   matches(name: string, args: Record<string, unknown>): Promise<{ count?: number; subjects: string[] } | undefined>;
   /** The files attachmentPaths names, checked by the same guards as the call itself but not read: real path, name and size, or why they are refused. */
@@ -245,6 +246,7 @@ function actionsText(actions: unknown): string {
   if (!isRecord(actions)) return "nothing";
   const parts: string[] = [];
   if (strings(actions.forwardTo).length) parts.push(`forward to ${listed(strings(actions.forwardTo), 3)}`);
+  if (actions.forwardNote !== undefined) parts.push(`note ${quoted(actions.forwardNote, 120)}`);
   if (actions.label !== undefined) parts.push(`label ${quoted(actions.label, 40)}`);
   if (actions.markRead === true) parts.push("mark read");
   if (actions.moveTo !== undefined) parts.push(`move to ${quoted(actions.moveTo, 60)}`);
@@ -486,7 +488,8 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
     case "apply_rules": {
       add("Rule", typeof args.ruleId === "string" ? quoted(args.ruleId, 80) : "all enabled rules");
       const plan = await within(() => lookups.applyPlan(args));
-      if (!plan) { add("Effect", "applies them to the mailbox now (the matches could not be counted)"); break; }
+      if (!plan?.digest) { refused = "the rule execution plan could not be calculated."; break; }
+      bound = { kind: "plan", digest: plan.digest };
       add("Messages matched", String(plan.total));
       if (plan.total > plan.limit) add("This run covers", `the first ${plan.limit}`);
       for (const [index, rule] of plan.rules.slice(0, 5).entries()) add(`Rule ${index + 1}`, `${quoted(rule.name, 40)} matches ${rule.matches} messages: ${actionsText(rule.actions)}`);

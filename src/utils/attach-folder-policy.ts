@@ -7,6 +7,7 @@ import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { msixClaudeConfigs } from "./claude-config.js";
 import { isPathInside } from "./helpers.js";
 
 export interface AttachFolderPolicyContext {
@@ -21,6 +22,7 @@ export interface AttachFolderPolicyContext {
   /** The Claude Desktop config files in use (the one being written, or CLAUDE_DESKTOP_CONFIG_PATH): no folder may contain one. */
   claudeConfigFiles?: string[];
   appData?: string;
+  localAppData?: string;
   xdgConfigHome?: string;
 }
 
@@ -61,11 +63,14 @@ function whereItLeads(path: string): string[] {
   return [...new Set(found)];
 }
 
-export function claudeDesktopConfigDirs(context: Pick<AttachFolderPolicyContext, "home" | "platform" | "appData" | "xdgConfigHome">): string[] {
+export function claudeDesktopConfigDirs(context: Pick<AttachFolderPolicyContext, "home" | "platform" | "appData" | "localAppData" | "xdgConfigHome">): string[] {
   const home = context.home ?? homedir();
   const platform = context.platform ?? process.platform;
   if (platform === "darwin") return [join(home, "Library", "Application Support", "Claude")];
-  if (platform === "win32") return [join(context.appData ?? process.env.APPDATA ?? join(home, "AppData", "Roaming"), "Claude")];
+  if (platform === "win32") return [
+    join(context.appData ?? process.env.APPDATA ?? join(home, "AppData", "Roaming"), "Claude"),
+    ...msixClaudeConfigs(context.localAppData ?? process.env.LOCALAPPDATA ?? join(home, "AppData", "Local")).map(dirname),
+  ];
   return [join(context.xdgConfigHome ?? process.env.XDG_CONFIG_HOME ?? join(home, ".config"), "Claude")];
 }
 

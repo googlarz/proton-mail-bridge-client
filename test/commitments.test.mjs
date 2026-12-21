@@ -130,3 +130,16 @@ test("candidates are found in sent mail, recorded, and judged overdue or probabl
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test("commitments retain German ordinal dates and reject calendar rollover", async () => {
+  assert.equal(parseDue("I will send by February 31, 2027.", WEDNESDAY), undefined);
+  assert.equal(extractCommitments("Ich schicke es bis 16. Oktober 2027.", WEDNESDAY)[0].due, "2027-10-16");
+  const dataDir = await mkdtemp(join(tmpdir(), "strict-due-"));
+  try {
+    const ledger = new CommitmentService({ dataDir });
+    await assert.rejects(ledger.add({ direction: "mine", text: "Send", due: "2027-99-99" }), /date/);
+    await ledger.add({ direction: "mine", text: "Send", due: "2028-02-29" });
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});

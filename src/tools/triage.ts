@@ -5,6 +5,7 @@ import type { AppliedItem, PlanAction, PlanItem } from "../services/triage-plan-
 import { assertApprovedContentUnchanged, planApprovalDigest } from "../utils/approval.js";
 import { labelMatchesFolder, normalizeLimit, optionalNumber, parseEmailId } from "../utils/helpers.js";
 import { ensureEmailActionAllowed, ensureMailboxWriteAllowed } from "../utils/runtime-policy.js";
+import { ensureMoveTargetAllowed } from "./actions.js";
 import { withAudit } from "./audit.js";
 import { requireString } from "./args.js";
 import { maybeRefreshLocalIndex } from "./index-refresh.js";
@@ -31,6 +32,12 @@ function allowedNow(bundle: AccountBundle, action: PlanAction): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+function checkLabelChange(result: Awaited<ReturnType<AccountBundle["imapService"]["updateMessageLabels"]>>, change: "added" | "removed", label: string): void {
+  if (result.failedLabels?.length || result.notFound.length || !result[change].some((path) => labelMatchesFolder(path, label))) {
+    throw new Error(`Label ${label} was not ${change}`);
   }
 }
 
@@ -168,14 +175,28 @@ export async function handleTriageTool(name: string, args: Record<string, unknow
               const result = await bundle.imapService.archiveEmail(item.emailId, uidValidity);
               out.push(result.targetEmailId ? { n: item.n, ok: true, undo: { kind: "move", emailId: result.targetEmailId, backTo: original } } : { n: item.n, ok: true, notUndoable: "no new id was returned" });
             } else if (item.action === "move") {
+              // A plan cannot trash messages even when the standalone trash tool is enabled.
+              const runtime = bundle.config.runtime;
+              await ensureMoveTargetAllowed({ ...runtime, allowedActions: runtime.allowedActions.filter((action) => action !== "trash") }, bundle.imapService, item.target);
               const result = await bundle.imapService.moveEmail(item.emailId, item.target as string, uidValidity);
               out.push(result.targetEmailId ? { n: item.n, ok: true, undo: { kind: "move", emailId: result.targetEmailId, backTo: original } } : { n: item.n, ok: true, notUndoable: "no new id was returned" });
             } else if (item.action === "mark_read") {
-              await bundle.imapService.markEmailRead(item.emailId, true, uidValidity);
-              out.push({ n: item.n, ok: true, ...(item.wasRead === false ? { undo: { kind: "unread" as const, emailId: item.emailId } } : {}) });
+              const current = await bundle.imapService.getEmailById(item.emailId);
+              if (!current.isRead) {
+                const result = await bundle.imapService.markEmailRead(item.emailId, true, uidValidity);
+                if (result.notApplied.length) throw new Error("Message was not marked read");
+              }
+              out.push({ n: item.n, ok: true, ...(!current.isRead ? { undo: { kind: "unread" as const, emailId: item.emailId } } : {}) });
             } else {
-              await bundle.imapService.updateMessageLabels(item.emailId, [item.target as string], [], uidValidity);
-              out.push({ n: item.n, ok: true, ...(item.hadLabel === false ? { undo: { kind: "unlabel" as const, emailId: item.emailId, label: item.target as string } } : {}) });
+              const label = item.target as string;
+              const current = await bundle.imapService.getEmailById(item.emailId, label);
+              if (current.labels.some((path) => labelMatchesFolder(path, label))) {
+                out.push({ n: item.n, ok: true });
+                continue;
+              }
+              const result = await bundle.imapService.updateMessageLabels(item.emailId, [label], [], uidValidity);
+              checkLabelChange(result, "added", label);
+              out.push({ n: item.n, ok: true, undo: { kind: "unlabel", emailId: item.emailId, label } });
             }
           } catch (error) {
             out.push({ n: item.n, ok: false, error: error instanceof Error ? error.message : String(error) });
@@ -219,15 +240,18 @@ export async function handleTriageTool(name: string, args: Record<string, unknow
           try {
             if (item.undo.kind === "move") {
               ensureEmailActionAllowed(bundle.config.runtime, "move");
+              await ensureMoveTargetAllowed(bundle.config.runtime, bundle.imapService, item.undo.backTo);
               await bundle.imapService.moveEmail(item.undo.emailId, item.undo.backTo);
             } else if (item.undo.kind === "unread") {
               ensureEmailActionAllowed(bundle.config.runtime, "mark_read");
-              await bundle.imapService.markEmailRead(item.undo.emailId, false);
+              const result = await bundle.imapService.markEmailRead(item.undo.emailId, false);
+              if (result.notApplied.length) throw new Error("Message was not marked unread");
             } else {
               ensureMailboxWriteAllowed(bundle.config.runtime);
-              await bundle.imapService.updateMessageLabels(item.undo.emailId, [], [item.undo.label]);
+              const result = await bundle.imapService.updateMessageLabels(item.undo.emailId, [], [item.undo.label]);
+              checkLabelChange(result, "removed", item.undo.label);
             }
-            next.push({ ...item, undone: true });
+            next.push({ ...item, undone: true, error: undefined });
           } catch (error) {
             next.push({ ...item, error: `undo failed: ${error instanceof Error ? error.message : String(error)}` });
           }

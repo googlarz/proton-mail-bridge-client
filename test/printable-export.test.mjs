@@ -412,8 +412,9 @@ test("a printed conversation is capped by count, printed size and reads, keeps t
   const candidates = ["a", "b", "c", "d"].map((name) => ({ copies: [{ emailId: name, folder: "INBOX", virtual: false }] }));
   for (const limits of [{ messages: 3, bytes: 1e6, reads: 200 }, { messages: 50, bytes: 310, reads: 200 }, { messages: 50, bytes: 1e6, reads: 2 }]) {
     const { messages, notices } = await assemblePrintableThread("a", await load("a"), candidates, load, { limits });
-    assert.deepEqual(messages.map((message) => message.parsed.text.trim()[0]), ["a", "c", "d"], JSON.stringify(limits));
-    assert.match(notices.join(" "), new RegExp(`Cut short: 1 more .* ${limits.messages} messages, \\d+ MB of printed text and images, and ${limits.reads} copies read`));
+    const expected = limits.reads === 2 ? ["a", "d"] : ["a", "c", "d"];
+    assert.deepEqual(messages.map((message) => message.parsed.text.trim()[0]), expected, JSON.stringify(limits));
+    assert.match(notices.join(" "), new RegExp(`Cut short: ${candidates.length - expected.length} more .* ${limits.messages} messages, \\d+ MB of printed text and images, and ${limits.reads} copies read`));
   }
 });
 
@@ -595,4 +596,28 @@ test("PROTONMAIL_PDF_BROWSER empty or left as the bundle's placeholder means uns
       else process.env[key] = previous[index];
     });
   }
+});
+
+test("thread home lookups share the read limit and the requested body must fit", async () => {
+  const requested = { parsed: { messageId: "<a@x>", text: "start" }, folders: ["All Mail"], virtual: true };
+  const limits = { messages: 10, bytes: 10, reads: 2 };
+  let reads = 0;
+  const read = async () => ({ parsed: { text: String(++reads) }, folders: ["INBOX"] });
+  async function* locate() {
+    for (let i = 0; i < 5; i++) yield { folder: "INBOX", emailId: String(i), virtual: false };
+  }
+  await assemblePrintableThread("a", requested, [], read, { limits, locate });
+  assert.equal(reads, 1);
+  await assert.rejects(assemblePrintableThread("a", requested, [], read, { limits: { ...limits, bytes: 4 } }), /limit/);
+});
+
+test("only identical virtual copies are excluded alongside a Trash copy", async () => {
+  const load = async (id) => ({ parsed: { messageId: "<shared@x>", text: id === "same" ? "bin" : id }, folders: [id] });
+  const copies = [
+    { emailId: "bin", folder: "Trash", virtual: false, excluded: "Trash" },
+    { emailId: "same", folder: "All Mail", virtual: true },
+    { emailId: "distinct", folder: "Labels/Work", virtual: true },
+  ];
+  const result = await assemblePrintableThread("a", { parsed: { text: "start" }, folders: ["INBOX"] }, [{ copies }], load);
+  assert.deepEqual(result.messages.map((entry) => entry.parsed.text), ["distinct", "start"]);
 });

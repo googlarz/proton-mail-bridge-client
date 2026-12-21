@@ -119,7 +119,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
         // The returned id is prefixed with that account's slug (same scheme as
         // emailId/draftId) so cancel_send/list_scheduled_sends can find it again.
         const sendAt = new Date(Date.now() + undoWindowSeconds * 1000).toISOString();
-        const queued = await withAudit(auditService, name, args, async () =>
+        const queued = await withAudit(effectiveSendBundle.auditService, name, args, async () =>
           effectiveSendBundle.deliveryQueueService.enqueue(emailPayload, sendAt, "undo_send"),
         );
         return createTextResult({
@@ -130,7 +130,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
         });
       }
 
-      const result = await withAudit(auditService, name, args, async () =>
+      const result = await withAudit(effectiveSendBundle.auditService, name, args, async () =>
         sendSmtp.sendEmail(emailPayload),
       );
 
@@ -163,7 +163,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       const { bundle: cancelSendBundle, rest: cancelSendIdRest } = resolveAccountForQueueId(
         requireString(args, "id"),
       );
-      const result = await withAudit(auditService, name, args, async () =>
+      const result = await withAudit(cancelSendBundle.auditService, name, args, async () =>
         cancelSendBundle.deliveryQueueService.cancel(cancelSendIdRest),
       );
       return createTextResult({ ...result, id: withAccountPrefix(responseSlug(cancelSendBundle), result.id) });
@@ -232,7 +232,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       // same outbound restriction as every other send path.
       ensureOutboundRecipientsAllowed(config.runtime, config.smtp.username, [info.mailto]);
 
-      const result = await withAudit(auditService, name, args, () =>
+      const result = await withAudit(bundle.auditService, name, args, () =>
         bundle.smtpService.sendEmail({
           to: [info.mailto as string],
           subject: info.mailtoSubject ?? "unsubscribe",
@@ -268,7 +268,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       const testSendBundle = fromTest ? accountManager.byAddress(fromTest) : undefined;
       const testSmtp = testSendBundle ? testSendBundle.smtpService : smtpService;
 
-      const result = await withAudit(auditService, name, args, async () =>
+      const result = await withAudit((testSendBundle ?? primaryBundle).auditService, name, args, async () =>
         testSmtp.sendTestEmail(to, optionalString(args, "customMessage"), testSendBundle ? undefined : fromTest),
       );
       return createTextResult({
@@ -356,6 +356,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
           attachments,
           // Already applied above, before quote-wrapping.
           appendSignature: false,
+          appendOutgoingNote: normalizeBoolean(args.appendSignature, true),
       };
       if (dryRunReply) {
         return createTextResult(dryRunSendResult(replyPayload), false, [emailSource({ ...detail, id: prefixedIdFor(readBundleReply, detail.id) })]);
@@ -365,7 +366,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       if (undoWindowreply > 0) {
         return queueUndoSend(sendBundleForReply, replyPayload, undoWindowreply, name, args, { repliedTo: prefixedIdFor(readBundleReply, detail.id), to, cc });
       }
-      const result = await withAudit(auditService, name, args, async () =>
+      const result = await withAudit(sendBundleForReply.auditService, name, args, async () =>
         sendBundleForReply.smtpService.sendEmail(replyPayload),
       );
 
@@ -458,6 +459,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
           attachments: attachmentsRa,
           // Already applied above, before quote-wrapping.
           appendSignature: false,
+          appendOutgoingNote: normalizeBoolean(args.appendSignature, true),
       };
       if (dryRunRa) {
         return createTextResult(dryRunSendResult(replyAllPayload));
@@ -467,7 +469,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       if (undoWindowreplyAll > 0) {
         return queueUndoSend(sendBundleForRa, replyAllPayload, undoWindowreplyAll, name, args, { repliedTo: prefixedIdFor(readBundleRa, detailRa.id), to: toRa, cc: ccRa });
       }
-      const resultRa = await withAudit(auditService, name, args, async () =>
+      const resultRa = await withAudit(sendBundleForRa.auditService, name, args, async () =>
         sendBundleForRa.smtpService.sendEmail(replyAllPayload),
       );
 
@@ -574,7 +576,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       if (inviteUndo > 0) {
         return queueUndoSend(inviteSendBundle, invitePayload, inviteUndo, name, args, { to: inviteTo, ...inviteSummary });
       }
-      const inviteResult = await withAudit(auditService, name, args, async () =>
+      const inviteResult = await withAudit(inviteSendBundle.auditService, name, args, async () =>
         inviteSendBundle.smtpService.sendEmail(invitePayload),
       );
       return createTextResult({
@@ -643,6 +645,16 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       // content manually. attachmentParts was accepted in the schema and
       // documented but never read at all. Found live: forwarding a fixture
       // with one attachment produced a forward with zero attachments.
+      if (attachmentParts && !includeAttachments) {
+        throw new McpError(ErrorCode.InvalidParams, "attachmentParts cannot be used with includeAttachments:false.");
+      }
+      if (attachmentParts) {
+        for (const part of attachmentParts) {
+          if (!detail.attachments.some((attachment) => attachment.id && attachment.part === part)) {
+            throw new McpError(ErrorCode.InvalidParams, `Attachment part ${part} not found.`);
+          }
+        }
+      }
       const originalAttachments = includeAttachments
         ? await Promise.all(
             detail.attachments
@@ -679,6 +691,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
           attachments: fwdAttachments,
           // Already applied above, before quote-wrapping.
           appendSignature: false,
+          appendOutgoingNote: normalizeBoolean(args.appendSignature, true),
       };
       if (dryRunFwd) {
         return createTextResult(dryRunSendResult(forwardPayload));
@@ -688,7 +701,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       if (undoWindowforward > 0) {
         return queueUndoSend(sendBundleForFwd, forwardPayload, undoWindowforward, name, args, { forwardedMessage: prefixedIdFor(readBundleFwd, detail.id), to, cc });
       }
-      const result = await withAudit(auditService, name, args, async () =>
+      const result = await withAudit(sendBundleForFwd.auditService, name, args, async () =>
         sendBundleForFwd.smtpService.sendEmail(forwardPayload),
       );
 

@@ -28,7 +28,9 @@ export interface AuditVerification {
   detail?: string;
 }
 
-type ChainHead = { seq: number; hash: string };
+type AuditWarning = { reason: AuditBreakReason; brokenSeq: number };
+type ChainHead = { seq: number; hash: string; warning?: AuditWarning };
+type RecordedHead = ChainHead | "invalid" | "unreadable" | undefined;
 
 // Key order is not stable across writers, so the hash covers keys sorted at every level. The value goes through a
 // JSON round trip first so it hashes exactly what is read back from disk (undefined dropped, Dates as strings).
@@ -84,9 +86,9 @@ export class AuditService {
   private permissionsChecked = false;
   private identityChecked = false;
   private headWarned = false;
-  // The head this process last wrote, valid while audit.log is still the same file at the same size: then no
+  // The head this process last wrote, valid while audit.log is still the same file at the same size and change time: then no
   // other process appended in between and the file need not be re-read.
-  private cachedHead?: { ino: number; size: number; head: ChainHead };
+  private cachedHead?: { ino: number; size: number; ctimeMs: number; head: ChainHead };
 
   constructor(private readonly config: ProtonMailConfig) {
     this.auditPath = join(this.config.dataDir, "audit.log");
@@ -138,12 +140,27 @@ export class AuditService {
     // forking the chain; the in-process chain only saves this process from polling its own lock file.
     await this.withRotateLock(() =>
       withFileLock(this.auditPath, async () => {
-        await this.rotateIfNeeded();
+        const recorded = await this.readRecordedHead();
+        const rotating = await this.needsRotation();
         const fileHead = await this.readHead();
         // If audit.log lost its newest entries (or all of them), carry on from the head audit.head recorded, so
         // the gap stays visible to verify instead of a fresh chain hiding it.
-        const recorded = await this.readRecordedHead();
-        const head = recorded && recorded !== "invalid" && recorded !== "unreadable" && (!fileHead || recorded.seq > fileHead.seq) ? recorded : fileHead;
+        const anchor = typeof recorded === "object" ? recorded : undefined;
+        const head = anchor && (!fileHead || anchor.seq > fileHead.seq) ? anchor : fileHead;
+        let warning = anchor?.warning;
+        // An append replaces the old checkpoint, and rotation can discard the only
+        // broken entry. Verify before either can erase evidence. A matching head
+        // needs no scan on the normal append path. A crash-lagged head may be valid.
+        const checkpointDiffers = anchor && (anchor.seq !== fileHead?.seq || anchor.hash !== fileHead.hash);
+        if (!warning && typeof recorded !== "string" && (rotating || checkpointDiffers)) {
+          const check = await this.verifyLocked(recorded);
+          if (!check.ok && check.reason && check.brokenSeq !== undefined) {
+            warning = { reason: check.reason, brokenSeq: check.brokenSeq };
+            // Commit the warning before evicting an archive, even if we crash during rotation.
+            if (rotating && head) await writeFileAtomic(this.headPath, `${JSON.stringify({ ...head, warning })}\n`);
+          }
+        }
+        if (rotating) await this.rotate();
         const needsNewline = !(await this.endsWithNewline());
         const chained: AuditEntry = head
           ? { ...persistedEntry, seq: head.seq + 1, prevHash: head.hash }
@@ -155,8 +172,10 @@ export class AuditService {
         // A crash can leave a half-written last line; the new entry must not be glued onto it and lost.
         await appendFile(this.auditPath, `${needsNewline ? "\n" : ""}${JSON.stringify(chained)}\n`, { encoding: "utf8", mode: 0o600 });
         const info = await stat(this.auditPath);
-        const newHead = { seq: chained.seq as number, hash: chained.hash };
-        this.cachedHead = { ino: info.ino, size: info.size, head: newHead };
+        const newHead = { seq: chained.seq as number, hash: chained.hash, warning };
+        this.cachedHead = { ino: info.ino, size: info.size, ctimeMs: info.ctimeMs, head: newHead };
+        // Leave damaged or unreadable checkpoints intact for operator review.
+        if (typeof recorded === "string") return;
         // Written after the append: a crash between the two leaves audit.head one entry behind, which verify accepts.
         // Like the log itself this only raises the bar: someone who can write both files can forge both. The real
         // defense is a head hash (verify_audit_log returns it) saved somewhere they cannot reach.
@@ -187,10 +206,11 @@ export class AuditService {
   async verify(): Promise<AuditVerification> {
     await this.ensureIdentity();
     // Under the lock so a half-written line or a rotation in progress is never mistaken for tampering.
-    const [files, recorded] = await withFileLock(this.auditPath, async () => [
-      [await this.readLines(this.archivePath2), await this.readLines(this.archivePath), await this.readLines(this.auditPath)],
-      await this.readRecordedHead(),
-    ] as const);
+    return withFileLock(this.auditPath, async () => this.verifyLocked(await this.readRecordedHead()));
+  }
+
+  private async verifyLocked(recorded: RecordedHead): Promise<AuditVerification> {
+    const files = [await this.readLines(this.archivePath2), await this.readLines(this.archivePath), await this.readLines(this.auditPath)];
     const hasArchive2 = files[0].length > 0;
     const lines = files.flat();
 
@@ -203,6 +223,11 @@ export class AuditService {
     const broken = (seq: number, reason: AuditBreakReason, detail: string): AuditVerification => ({
       ok: false, checked, legacyEntries, headSeq: null, headHash: null, brokenSeq: seq, reason, detail,
     });
+
+    if (recorded && typeof recorded === "object" && recorded.warning) {
+      const { brokenSeq, reason } = recorded.warning;
+      return broken(brokenSeq, reason, `audit.head records a previous integrity failure at seq ${brokenSeq}; review the log before re-baselining`);
+    }
 
     for (let index = 0; index < lines.length; index++) {
       const line = lines[index];
@@ -284,7 +309,7 @@ export class AuditService {
   }
 
   // The head audit.head holds, undefined when there is none yet (nothing is claimed then), "invalid" when its content is damaged, "unreadable" when the file cannot be read at all.
-  private async readRecordedHead(): Promise<ChainHead | "invalid" | "unreadable" | undefined> {
+  private async readRecordedHead(): Promise<RecordedHead> {
     let raw: string;
     try {
       raw = await readRegularFile(this.headPath, { maxBytes: MAX_HEAD_BYTES });
@@ -295,7 +320,12 @@ export class AuditService {
     }
     try {
       const parsed = JSON.parse(raw) as Partial<ChainHead> | null;
-      return parsed && Number.isInteger(parsed.seq) && (parsed.seq as number) > 0 && typeof parsed.hash === "string" ? { seq: parsed.seq as number, hash: parsed.hash } : "invalid";
+      if (!parsed || !Number.isInteger(parsed.seq) || (parsed.seq as number) <= 0 || typeof parsed.hash !== "string") return "invalid";
+      const head = { seq: parsed.seq as number, hash: parsed.hash };
+      if (parsed.warning === undefined) return head;
+      const { reason, brokenSeq } = parsed.warning;
+      if (!["edited", "deleted", "reordered", "head-unreadable"].includes(reason) || !Number.isInteger(brokenSeq)) return "invalid";
+      return { ...head, warning: { reason, brokenSeq } };
     } catch {
       return "invalid";
     }
@@ -308,7 +338,7 @@ export class AuditService {
       throw error;
     });
     if (!info || info.size === 0) return true;
-    if (this.cachedHead && this.cachedHead.ino === info.ino && this.cachedHead.size === info.size) return true;
+    if (this.cachedHead && this.cachedHead.ino === info.ino && this.cachedHead.size === info.size && this.cachedHead.ctimeMs === info.ctimeMs) return true;
     const handle = await open(this.auditPath, "r");
     try {
       const last = Buffer.alloc(1);
@@ -325,7 +355,7 @@ export class AuditService {
       if (isEnoent(error)) return undefined;
       throw error;
     });
-    if (info && this.cachedHead && this.cachedHead.ino === info.ino && this.cachedHead.size === info.size) {
+    if (info && this.cachedHead && this.cachedHead.ino === info.ino && this.cachedHead.size === info.size && this.cachedHead.ctimeMs === info.ctimeMs) {
       return this.cachedHead.head;
     }
     for (const path of [this.auditPath, this.archivePath, this.archivePath2]) {
@@ -340,12 +370,17 @@ export class AuditService {
     return undefined;
   }
 
-  private async rotateIfNeeded(): Promise<void> {
+  private async needsRotation(): Promise<boolean> {
     try {
-      const info = await stat(this.auditPath);
-      if (info.size < MAX_AUDIT_BYTES) {
-        return;
-      }
+      return (await stat(this.auditPath)).size >= MAX_AUDIT_BYTES;
+    } catch (error) {
+      if (isEnoent(error)) return false;
+      throw error;
+    }
+  }
+
+  private async rotate(): Promise<void> {
+    try {
       // Keep two rotated generations (.1, .2) instead of one — a single
       // archive meant a burst of ordinary tool calls forcing two rotations
       // would permanently evict a targeted historical entry after just one

@@ -11,6 +11,7 @@ declare module "mailparser" {
   }
 
   export interface Attachment {
+    partId?: string | null;
     filename?: string;
     contentType?: string;
     size?: number;

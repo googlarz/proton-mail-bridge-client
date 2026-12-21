@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { buildConfigFromEnv, createServer, withAudit } from "./index.js";
+import { buildConfigFromEnv, createServer, main as startServer, withAudit } from "./index.js";
 import { isMainModule } from "./is-main.js";
 import { isLikelyAuthenticationError, isLikelyCertificateError, isLikelyConnectionError, isLikelyTlsMismatchError, SimpleIMAPService } from "./services/simple-imap-service.js";
 import type { AccountConfig, EmailSummary, ProtonMailConfig, SearchEmailsInput } from "./types/index.js";
@@ -26,7 +26,7 @@ import { bridgeVersionNote } from "./utils/bridge-version.js";
 import { parseWhen } from "./utils/dates.js";
 import { buildSchedule, defaultSchedulerSystem, findStableAlias, parseTimeOfDay, SCHEDULER_SYSTEMS, type SchedulerSystem } from "./utils/schedule-templates.js";
 import { getClaudeDesktopInstallStatus } from "./scripts/check-claude-desktop.js";
-import { installClaudeDesktopConfig } from "./scripts/install-claude-desktop.js";
+import { installClaudeDesktopConfig, printableInstallResult } from "./scripts/install-claude-desktop.js";
 import { runClaudeDesktopSetupWizard } from "./scripts/setup-claude-desktop.js";
 import { type SetupAttachmentsOptions, type SetupAttachmentsResult, setupAttachmentsFolder } from "./scripts/attachments-folder.js";
 
@@ -59,7 +59,7 @@ export interface ParsedCliArgs {
 // every message instead of the one intended. Listing them here makes such a flag always
 // boolean regardless of what follows it, so the next token is correctly left as a positional.
 const BOOLEAN_FLAGS = new Set([
-  "all", "checkConnections", "confirmed", "dry-run", "full", "help", "html", "json", "live",
+  "all", "check", "check-updates", "checkConnections", "mark-seen", "notify", "v", "confirmed", "dry-run", "full", "help", "html", "json", "live",
   "no-attachment-text", "no-check", "permanent", "read", "reply-all", "sent", "starred", "sync", "thread", "unread",
   "unread-only", "unstar", "unstarred", "version", "wait",
 ]);
@@ -72,9 +72,8 @@ const REPEATABLE_FLAGS = new Set(["attach"]);
 export class CliUsageError extends Error {}
 
 // Option syntax: `--flag value`, `--flag=value` (split at the FIRST `=`, so the value may
-// contain more), and `--` ends option parsing (everything after it is positional). A bare
-// `--flag` followed by another `--token` is a boolean flag; a value that itself starts with
-// `--` therefore has to use the `=` form or come after `--`. An empty string is a value.
+// contain more), and `--` ends option parsing (everything after it is positional). A value starting
+// with `--` needs the `=` form.
 export function parseCliArgs(argv: string[]): ParsedCliArgs {
   const positionals: string[] = [];
   const flags: CliFlags = {};
@@ -107,16 +106,24 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       value = token.slice(equals + 1);
     } else {
       const next = argv[index + 1];
-      if (BOOLEAN_FLAGS.has(key) || next === undefined || next.startsWith("--")) {
+      if (BOOLEAN_FLAGS.has(key)) {
+        if (["confirmed", "permanent", "dry-run"].includes(key) && /^(true|false|yes|no|y|n|0|1)$/i.test(next?.trim() ?? "")) {
+          throw new CliUsageError(`Use --${key}=true or --${key}=false, without a space.`);
+        }
         value = true;
+      } else if (next === undefined || next.startsWith("--") || next === "-h" || next === "-v") {
+        throw new CliUsageError(`--${key} needs a value.`);
       } else {
         value = next;
         index += 1;
       }
     }
 
+    if (BOOLEAN_FLAGS.has(key) && typeof value === "string" && !/^(1|true|yes|y|0|false|no|n)$/i.test(value.trim())) {
+      throw new CliUsageError(`--${key} must be true or false.`);
+    }
     if (REPEATABLE_FLAGS.has(key)) {
-      if (typeof value !== "string" || value === "") throw new CliUsageError(`--${key} needs a value (--${key} <path>; repeat it for more).`);
+      if (typeof value !== "string" || !value.trim()) throw new CliUsageError(`--${key} needs a value (--${key} <path>; repeat it for more).`);
       (lists[key] ??= []).push(value);
       continue;
     }
@@ -497,6 +504,31 @@ function assertKnownFlags(parsed: ParsedCliArgs): void {
   );
 }
 
+const SINGLE_ARGUMENT = new Set([
+  "help", "completion", "create-folder", "delete-folder", "empty-folder", "attachments", "read", "archive", "trash",
+  "restore", "mark-read", "star", "delete", "bulk-move", "reply", "forward", "test-email", "thread", "thread-brief",
+  "meeting-context", "folder-stats", "draft-read", "draft-update", "draft-reply", "draft-forward", "draft-sync",
+  "draft-send", "draft-delete", "draft-thread-reply", "grant-revoke", "tool",
+]);
+
+function validateArguments({ command, positionals, flags }: ParsedCliArgs): void {
+  if (!["search", "threads", "document-threads", "batch"].includes(command)) {
+    const max = SINGLE_ARGUMENT.has(command) ? 1 : ["move", "rename-folder", "thread-action"].includes(command) ? 2
+      : TOOL_ONLY_COMMANDS.find((entry) => entry.command === command)?.positionals.length ?? 0;
+    if (positionals.length > max) throw new CliUsageError(`Unexpected argument for ${command}. Run "${command} --help" for usage.`);
+  }
+  const bulk = command === "bulk-delete" || command === "bulk-move";
+  if (bulk) {
+    requireBulkFilter(command, BULK_FILTER_FLAGS.map((key) => getStringFlag(flags, key)));
+  }
+  for (const [key, value] of Object.entries(flags)) {
+    if (typeof value !== "string" || value.trim()) continue;
+    if (["body", "notes", "cc", "bcc"].includes(key) || (key === "subject" && !bulk && command !== "search")) continue;
+    throw new CliUsageError(`--${key} needs a non-empty value.`);
+  }
+  if (flags.args && flags["args-file"]) throw new CliUsageError("Choose either --args or --args-file.");
+}
+
 function isTruthyFlag(value: string | boolean | undefined): boolean {
   if (value === true) {
     return true;
@@ -718,25 +750,18 @@ async function withMcpClient<T>(run: (client: Client) => Promise<T>): Promise<T>
 
 async function parseToolArgs(parsed: ParsedCliArgs): Promise<Record<string, unknown> | undefined> {
   const inline = getStringFlag(parsed.flags, "args");
-  if (inline) {
-    const parsedInline = JSON.parse(inline) as unknown;
-    if (!parsedInline || typeof parsedInline !== "object" || Array.isArray(parsedInline)) {
-      throw new Error("--args must be a JSON object.");
-    }
-    return parsedInline as Record<string, unknown>;
-  }
-
   const file = getStringFlag(parsed.flags, "args-file");
-  if (file) {
-    const raw = await readFile(file, "utf8");
-    const parsedFile = JSON.parse(raw) as unknown;
-    if (!parsedFile || typeof parsedFile !== "object" || Array.isArray(parsedFile)) {
-      throw new Error("--args-file must contain a JSON object.");
+  if (!inline && !file) return undefined;
+  const raw = file ? await readFile(file, "utf8") : inline;
+  if (raw) {
+    try {
+      const value: unknown = JSON.parse(raw);
+      if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+    } catch {
+      // The parser diagnostic can include parts of the message.
     }
-    return parsedFile as Record<string, unknown>;
   }
-
-  return undefined;
+  throw new CliUsageError(`${file ? "--args-file" : "--args"} must contain a JSON object.`);
 }
 
 function summarizeDigest(value: Record<string, unknown>): string {
@@ -1449,7 +1474,8 @@ async function runSend(parsed: ParsedCliArgs): Promise<void> {
     // --wait: keep this process (and its spawned server) alive until the
     // queued send actually resolves, closing exactly the gap in the note
     // above — polls list_scheduled_sends since there's no per-id get.
-    const id = structured.id as string;
+    const id = structured.id;
+    if (typeof id !== "string" || !id.trim()) throw new Error("Cannot verify queued send without an id.");
     if (!wantJson) {
       process.stderr.write(`Waiting for queued send ${id} to fire (sendAt ${structured.sendAt})...\n`);
     }
@@ -1465,8 +1491,8 @@ async function runSend(parsed: ParsedCliArgs): Promise<void> {
       // "sending" is a transient claimed-but-not-finished state (see the
       // atomic pending->sending claim in DeliveryQueueService.checkDue) —
       // keep polling through it, only stop at a genuinely terminal status.
-      const terminal = !item || ["sent", "failed", "canceled"].includes(String(item.status));
-      if (terminal) {
+      if (item?.status !== "pending" && item?.status !== "sending") {
+        if (item?.status !== "sent") process.exitCode = 1;
         process.stdout.write(wantJson ? json(item ?? { id, status: "unknown" }) : `${item?.status ?? "unknown"}: ${id}\n`);
         return;
       }
@@ -1607,7 +1633,7 @@ async function runBulkDelete(parsed: ParsedCliArgs): Promise<void> {
   const subject = getStringFlag(parsed.flags, "subject");
   const since = getStringFlag(parsed.flags, "since");
   const before = getStringFlag(parsed.flags, "before");
-  requireBulkFilter("bulk-delete", [from, subject, since, before]);
+  const maxBatchSize = parseIntegerFlag(parsed.flags, "max", 1, "a positive integer");
   const wantJson = isTruthyFlag(parsed.flags.json);
   await withMcpClient(async (client) => {
     const result = await client.callTool({
@@ -1622,7 +1648,7 @@ async function runBulkDelete(parsed: ParsedCliArgs): Promise<void> {
         },
         dryRun: isTruthyFlag(parsed.flags["dry-run"]) || undefined,
         permanent: isTruthyFlag(parsed.flags.permanent) || undefined,
-        maxBatchSize: getStringFlag(parsed.flags, "max") ? getNumberFlag(parsed.flags, "max", 0) : undefined,
+        maxBatchSize,
         confirmed: isTruthyFlag(parsed.flags.confirmed) || undefined,
       },
     });
@@ -1637,7 +1663,7 @@ async function runBulkMove(parsed: ParsedCliArgs): Promise<void> {
   const subject = getStringFlag(parsed.flags, "subject");
   const since = getStringFlag(parsed.flags, "since");
   const before = getStringFlag(parsed.flags, "before");
-  requireBulkFilter("bulk-move", [from, subject, since, before]);
+  const maxBatchSize = parseIntegerFlag(parsed.flags, "max", 1, "a positive integer");
   const wantJson = isTruthyFlag(parsed.flags.json);
   await withMcpClient(async (client) => {
     const result = await client.callTool({
@@ -1652,7 +1678,7 @@ async function runBulkMove(parsed: ParsedCliArgs): Promise<void> {
           ...(before ? { before } : {}),
         },
         dryRun: isTruthyFlag(parsed.flags["dry-run"]) || undefined,
-        maxBatchSize: getStringFlag(parsed.flags, "max") ? getNumberFlag(parsed.flags, "max", 0) : undefined,
+        maxBatchSize,
       },
     });
     printToolCallResult(result as Record<string, unknown>, wantJson);
@@ -2582,7 +2608,7 @@ async function runClaude(parsed: ParsedCliArgs): Promise<void> {
     case "install":
     case "update": {
       const result = await installClaudeDesktopConfig();
-      process.stdout.write(json(result));
+      process.stdout.write(json(printableInstallResult(result)));
       return;
     }
     case "check":
@@ -2609,6 +2635,7 @@ function printCommandHelp(command: string | undefined): void {
 }
 
 export async function main(): Promise<void> {
+  if (process.argv.length === 3 && process.argv[2] === "mcp") return startServer();
   const parsed = parseCliArgs(process.argv.slice(2));
 
   // --version is parsed as a flag by the arg parser, not a positional command
@@ -2624,6 +2651,7 @@ export async function main(): Promise<void> {
   }
 
   assertKnownFlags(parsed);
+  validateArguments(parsed);
 
   switch (parsed.command) {
     case "help":

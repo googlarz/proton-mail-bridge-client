@@ -457,8 +457,7 @@ proton-mail-bridge-client clear-index
 `verify-audit-log` reads the audit log only. The server keeps the newest entry's hash in `audit.head`
 next to `audit.log`, so cut-off or emptied logs fail verification; someone who can write both files
 can still forge both (they sit in the same directory). Keep the head hash it prints somewhere other than this machine to
-catch that. If `audit.head` is damaged, the next recorded entry rewrites it from the log, so a failure seen now can
-disappear after the next append. An unreadable `audit.head` gives `ok: false` with reason `head-unreadable`.
+catch that. Appends preserve integrity warnings. Review the evidence before re-baselining. An unreadable `audit.head` gives `ok: false` with reason `head-unreadable`.
 See the README, "Audit log".
 
 ### Mailbox events

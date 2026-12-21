@@ -50,7 +50,7 @@ test("the default path for an export also lands in the configured download direc
   });
 });
 
-test("without a download directory the private data directory is still the default", async () => {
+test("direct library calls retain the private default when MCP disk saves are disabled", async () => {
   await withDirs(async ({ dataDir }) => {
     const service = new SimpleIMAPService(config(dataDir, undefined));
     await service.writeAttachmentToPath("INBOX::1::2", attachment);

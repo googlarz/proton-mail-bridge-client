@@ -1,7 +1,13 @@
-import { rm } from "node:fs/promises";
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildConfigFromEnv, createServer } from "../index.js";
-import type { EmailAddress, EmailDetail, ThreadDetail } from "../types/index.js";
+import { withAudit } from "../tools/audit.js";
+import { ensureEmailActionAllowed, ensureOutboundRecipientsAllowed } from "../utils/runtime-policy.js";
+import { isInsideServerState } from "../utils/server-state-paths.js";
+import { isValidEmail } from "../utils/helpers.js";
+import type { EmailAddress, EmailDetail, ProtonMailConfig, SendEmailInput, ThreadDetail } from "../types/index.js";
 
 function uniqueAddresses(addresses: string[]): string[] {
   const seen = new Set<string>();
@@ -136,9 +142,17 @@ function pickReplyTargetFromThread(
 
 async function main(): Promise<void> {
   const config = buildConfigFromEnv();
-  const { smtpService, imapService, draftStore, localIndexService } = createServer(config, {
-    startBackgroundSync: false,
-  });
+  const scratch = await mkdtemp(join(tmpdir(), "bridge-smoke-"));
+  try {
+    if (isInsideServerState(scratch, config)) throw new Error("Choose a temporary directory outside server state for the smoke test.");
+    config.runtime.allowFileDownloadDir = scratch;
+    await runSmoke(config, scratch);
+  } finally {
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5 });
+  }
+}
+
+async function runSmoke(config: ProtonMailConfig, scratch: string): Promise<void> {
   const selfTo = process.env.PROTONMAIL_SMOKE_SELF_TO || config.smtp.username;
   const forwardTo = process.env.PROTONMAIL_SMOKE_FORWARD_TO || selfTo;
   // Runtime policy (PROTONMAIL_READ_ONLY / PROTONMAIL_ALLOW_SEND) always wins over the
@@ -150,6 +164,32 @@ async function main(): Promise<void> {
     config.runtime.allowSend &&
     config.runtime.allowRemoteDraftSync;
   const mutationEmailId = process.env.PROTONMAIL_SMOKE_MUTATION_EMAIL_ID;
+  if (allowMutations) {
+    const mailbox = process.env.PROTONMAIL_SMOKE_TEST_MAILBOX?.trim().toLowerCase();
+    if (!mailbox || mailbox !== config.smtp.username.toLowerCase() || mailbox !== config.imap.username.toLowerCase()) {
+      throw new Error("Set PROTONMAIL_SMOKE_TEST_MAILBOX to the dedicated test mailbox used for both IMAP and SMTP.");
+    }
+    if (config.runtime.approval !== "off" || config.runtime.confirmDestructive) {
+      throw new Error("Mutation smoke cannot request human approval or confirmation.");
+    }
+    if (![selfTo, forwardTo].every(isValidEmail)) throw new Error("Each smoke recipient must be a single email address.");
+    ensureOutboundRecipientsAllowed(config.runtime, mailbox, [selfTo, forwardTo]);
+    for (const action of ["star", "unstar"] as const) ensureEmailActionAllowed(config.runtime, action);
+    if (mutationEmailId) {
+      for (const action of ["archive", "trash", "restore"] as const) ensureEmailActionAllowed(config.runtime, action);
+    }
+  }
+
+  const { smtpService, imapService, draftStore, localIndexService, auditService } = createServer(config, {
+    startBackgroundSync: false,
+  });
+  const send = (input: SendEmailInput) => {
+    const recipients = [...input.to, ...(input.cc ?? []), ...(input.bcc ?? [])];
+    ensureOutboundRecipientsAllowed(config.runtime, config.smtp.username, recipients);
+    return withAudit(auditService, "smoke_send", { recipients }, () => smtpService.sendEmail(input));
+  };
+  const localDrafts = new Set<string>();
+  const remoteDraftIds = new Set<string>();
   const unique = new Date().toISOString().replace(/[:.]/g, "-");
 
   try {
@@ -261,6 +301,7 @@ async function main(): Promise<void> {
       notes: "Created by bridge smoke test",
     });
 
+    localDrafts.add(replyDraft.id);
     const updatedReplyDraft = await draftStore.updateDraft(replyDraft.id, {
       notes: "Updated by bridge smoke test",
     });
@@ -285,6 +326,7 @@ async function main(): Promise<void> {
         raw: replyRaw,
         messageId: updatedReplyDraft.draftMessageId,
       });
+      if (replyRemoteDraft.emailId) remoteDraftIds.add(replyRemoteDraft.emailId);
       syncedReplyDraft = await draftStore.markRemoteSynced(updatedReplyDraft.id, replyRemoteDraft);
     }
 
@@ -296,6 +338,7 @@ async function main(): Promise<void> {
       isHtml: false,
       notes: "Sendable compose draft for smoke coverage",
     });
+    localDrafts.add(composeDraft.id);
     const composeRaw = await smtpService.buildRawMessage({
       to: composeDraft.to,
       cc: composeDraft.cc,
@@ -315,16 +358,17 @@ async function main(): Promise<void> {
     let composeSend: Awaited<ReturnType<typeof smtpService.sendEmail>> | undefined;
     let sentComposeDraft = composeDraft;
     let forwardSend: Awaited<ReturnType<typeof smtpService.sendEmail>> | undefined;
-    let replyThreadEmailIds: string[] = [];
+    let starredThenUnstarred = 0;
 
     if (allowMutations) {
       composeRemoteDraft = await imapService.upsertRemoteDraft({
         raw: composeRaw,
         messageId: composeDraft.draftMessageId,
       });
+      if (composeRemoteDraft.emailId) remoteDraftIds.add(composeRemoteDraft.emailId);
       syncedComposeDraft = await draftStore.markRemoteSynced(composeDraft.id, composeRemoteDraft);
 
-      composeSend = await smtpService.sendEmail({
+      composeSend = await send({
         to: syncedComposeDraft.to,
         cc: syncedComposeDraft.cc,
         bcc: syncedComposeDraft.bcc,
@@ -344,26 +388,32 @@ async function main(): Promise<void> {
       });
       if (sentComposeDraft.remoteDraft?.emailId) {
         await imapService.deleteRemoteDraft(sentComposeDraft.remoteDraft.emailId);
+        remoteDraftIds.delete(sentComposeDraft.remoteDraft.emailId);
         sentComposeDraft = await draftStore.clearRemoteSync(sentComposeDraft.id);
       }
 
-      forwardSend = await smtpService.sendEmail({
+      forwardSend = await send({
         to: [forwardTo],
         subject: prefixedSubject(replyTarget.subject, "Fwd:"),
         body: buildForwardText(replyTarget, "Forward smoke check."),
         isHtml: false,
       });
 
-      replyThreadEmailIds = [...new Set(replyThread.messages.map((message) => message.primaryEmailId))];
-      for (const emailId of replyThreadEmailIds) {
-        await imapService.starEmail(emailId, true);
-      }
-      for (const emailId of replyThreadEmailIds) {
-        await imapService.starEmail(emailId, false);
+      for (const emailId of new Set(replyThread.messages.map((message) => message.primaryEmailId))) {
+        if ((await imapService.getEmailById(emailId)).isStarred) continue;
+        try {
+          await imapService.starEmail(emailId, true);
+          if (!(await imapService.getEmailById(emailId)).isStarred) throw new Error("Smoke star did not apply.");
+          starredThenUnstarred += 1;
+        } finally {
+          await imapService.starEmail(emailId, false);
+          assert.equal((await imapService.getEmailById(emailId)).isStarred, false, "Smoke star was not restored.");
+        }
       }
 
       if (syncedReplyDraft.remoteDraft?.emailId) {
         await imapService.deleteRemoteDraft(syncedReplyDraft.remoteDraft.emailId);
+        remoteDraftIds.delete(syncedReplyDraft.remoteDraft.emailId);
         await draftStore.clearRemoteSync(syncedReplyDraft.id);
       }
     }
@@ -377,21 +427,21 @@ async function main(): Promise<void> {
       | undefined;
 
     if (attachmentSample.emails.length > 0) {
-      const attachmentOutputPath = join(config.dataDir, "smoke-attachments");
       const savedAttachments = await imapService.saveAttachments({
         emailId: attachmentSample.emails[0].id,
-        outputPath: attachmentOutputPath,
+        outputPath: scratch,
         includeInline: true,
       });
       attachmentBatch = {
         emailId: savedAttachments.emailId,
         savedCount: savedAttachments.saved.length,
       };
-      await rm(attachmentOutputPath, { recursive: true, force: true });
     }
 
     const deletedReplyDraft = await draftStore.deleteDraft(syncedReplyDraft.id);
+    localDrafts.delete(syncedReplyDraft.id);
     const deletedComposeDraft = await draftStore.deleteDraft(sentComposeDraft.id);
+    localDrafts.delete(sentComposeDraft.id);
     const remoteDrafts = await imapService.listRemoteDrafts(10, 0);
 
     let archiveResult:
@@ -408,25 +458,31 @@ async function main(): Promise<void> {
       | undefined;
 
     if (allowMutations && mutationEmailId) {
+      const original = await imapService.getEmailById(mutationEmailId);
+      const restore = async (move: Awaited<ReturnType<typeof imapService.moveEmail>>) => {
+        if (!move.targetEmailId) throw new Error("Move did not return a targetEmailId");
+        let restored;
+        try {
+          const moved = await imapService.getEmailById(move.targetEmailId);
+          assert.equal(moved.folder, move.targetFolder, "Smoke move reached the wrong folder.");
+        } finally {
+          restored = await imapService.restoreEmail(move.targetEmailId, original.folder);
+          assert.ok(restored.targetEmailId, "Restore did not return a targetEmailId");
+          let detail = await imapService.getEmailById(restored.targetEmailId);
+          if (detail.isStarred !== original.isStarred) {
+            await imapService.starEmail(restored.targetEmailId, original.isStarred);
+            detail = await imapService.getEmailById(restored.targetEmailId);
+          }
+          assert.equal(detail.folder, original.folder, "Smoke move did not restore the original folder.");
+          assert.equal(detail.isStarred, original.isStarred, "Smoke move did not restore the original star.");
+        }
+        return { ...restored, targetEmailId: restored.targetEmailId };
+      };
       archiveResult = await imapService.archiveEmail(mutationEmailId);
-      if (!archiveResult.targetEmailId) {
-        throw new Error("Archive step did not return a targetEmailId");
-      }
-
-      restoreAfterArchive = await imapService.restoreEmail(archiveResult.targetEmailId, "INBOX");
-      if (!restoreAfterArchive.targetEmailId) {
-        throw new Error("Restore-after-archive step did not return a targetEmailId");
-      }
-
-      trashResult = await imapService.trashEmail(restoreAfterArchive.targetEmailId);
-      if (!trashResult.targetEmailId) {
-        throw new Error("Trash step did not return a targetEmailId");
-      }
-
-      restoreAfterTrash = await imapService.restoreEmail(trashResult.targetEmailId, "INBOX");
-      if (!restoreAfterTrash.targetEmailId) {
-        throw new Error("Restore-after-trash step did not return a targetEmailId");
-      }
+      const restored = await restore(archiveResult);
+      restoreAfterArchive = restored;
+      trashResult = await imapService.trashEmail(restored.targetEmailId);
+      restoreAfterTrash = await restore(trashResult);
     }
 
     console.log(
@@ -496,7 +552,7 @@ async function main(): Promise<void> {
             : { skipped: true, reason: "mutations disabled" },
           threadActions: {
             threadId: replyThread.id,
-            starredThenUnstarred: replyThreadEmailIds.length,
+            starredThenUnstarred,
           },
           remoteDrafts: {
             listed: remoteDrafts.emails.length,
@@ -526,6 +582,10 @@ async function main(): Promise<void> {
       ),
     );
   } finally {
+    await Promise.allSettled([
+      ...[...remoteDraftIds].map((id) => imapService.deleteRemoteDraft(id)),
+      ...[...localDrafts].map((id) => draftStore.deleteDraft(id)),
+    ]);
     await Promise.allSettled([imapService.disconnect(), smtpService.close()]);
   }
 }

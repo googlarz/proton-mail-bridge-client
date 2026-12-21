@@ -183,7 +183,7 @@ export function createToolContext(config: ProtonMailConfig, accountManager: Acco
     extra: Record<string, unknown> = {},
   ) {
     const sendAt = new Date(Date.now() + undoWindowSeconds * 1000).toISOString();
-    const queued = await withAudit(auditService, toolName, toolArgs, async () =>
+    const queued = await withAudit(bundle.auditService, toolName, toolArgs, async () =>
       bundle.deliveryQueueService.enqueue(payload, sendAt, "undo_send"),
     );
     return createTextResult({

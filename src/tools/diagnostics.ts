@@ -22,12 +22,18 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
   switch (name) {
     case "get_connection_status": {
       const includeRawConnectionErrors = parseBooleanEnv("PROTONMAIL_DEBUG", false);
-      const [smtpStatus, imapStatus] = await Promise.allSettled([
-        smtpService.verifyConnection(),
-        imapService.ping(),
-      ]);
-
+      const checks = await Promise.all(accountManager.all().map(async (bundle) => {
+        const [smtp, imap] = await Promise.allSettled([bundle.smtpService.verifyConnection(), bundle.imapService.ping()]);
+        return { bundle, smtp, imap };
+      }));
+      const { smtp: smtpStatus, imap: imapStatus } = checks.find(({ bundle }) => bundle === primaryBundle)!;
       return createTextResult({
+        accounts: checks.map(({ bundle, smtp, imap }) => ({
+          slug: bundle.account.slug,
+          address: bundle.account.address,
+          isPrimary: bundle === primaryBundle,
+          connection: { smtp: { ok: smtp.status === "fulfilled" }, imap: { ok: imap.status === "fulfilled" } },
+        })),
         checkedAt: new Date().toISOString(),
         // A running server has no other way to tell an MCP client which
         // install it's actually talking to — a stale/orphaned install
@@ -85,6 +91,7 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
             isPrimary: bundle.account.slug === primaryBundle.account.slug,
             index: { storedMessageCount: accountIndexStatus.storedMessageCount, updatedAt: accountIndexStatus.updatedAt, isStale: accountIndexStatus.isStale },
             backgroundSync: bundle.backgroundSyncService.getStatus(),
+            deliveryQueue: bundle.deliveryQueueService.getStatus(),
             health: healthProblems(bundle.backgroundSyncService.getStatus(), accountIndexStatus),
           };
         }),
@@ -93,6 +100,7 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
         checkedAt: new Date().toISOString(),
         runtime: sanitizeRuntimeConfig(config.runtime),
         backgroundSync: backgroundSyncService.getStatus(),
+        deliveryQueue: primaryBundle.deliveryQueueService.getStatus(),
         health: healthProblems(backgroundSyncService.getStatus(), indexStatus),
         imapIdle: imapService.getIdleStatus(),
         index: indexStatus,
@@ -429,13 +437,26 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
     {
       const limit = normalizeLimit(args.limit, 100);
       const offset = normalizeLimit(args.offset, 0, 0, 10_000);
-      return createTextResult(
-        paginateRecentRecords(await auditService.list(limit + offset), limit, offset),
-      );
+      const pages = await Promise.all(accountManager.all().map(async (bundle) =>
+        (await bundle.auditService.list(limit + offset)).map((entry) => ({ ...entry, account: bundle.account.slug })),
+      ));
+      const timestamp = (entry: { timestamp?: unknown }) => typeof entry.timestamp === "string" ? entry.timestamp : "";
+      const entries = pages.flat().sort((a, b) => timestamp(a).localeCompare(timestamp(b)));
+      const end = Math.max(0, entries.length - offset);
+      return createTextResult(entries.slice(Math.max(0, end - limit), end));
     }
 
-    case "verify_audit_log":
-      return createTextResult(await auditService.verify());
+    case "verify_audit_log": {
+      const accounts = await Promise.all(accountManager.all().map(async (bundle) => {
+        const account = bundle.account.slug;
+        try {
+          return { account, ...await bundle.auditService.verify() };
+        } catch (error) {
+          return { account, ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      }));
+      return createTextResult(accounts.length === 1 ? accounts[0] : { ok: accounts.every((entry) => entry.ok), accounts });
+    }
 
     case "sync_emails":
     {

@@ -9,7 +9,7 @@ import { openZip } from "../dist/utils/zip-reader.js";
 import { runOcr } from "../dist/utils/ocr.js";
 import { withRiskScan, MailTaint } from "../dist/utils/mail-security.js";
 import { createTextResult } from "../dist/tools/results.js";
-import { buildDocx, buildZip } from "./helpers/office-fixtures.mjs";
+import { tinyPng, buildDocx, buildZip } from "./helpers/office-fixtures.mjs";
 import { assertScalesWithInput } from "./helpers/scaling.mjs";
 
 // Adversarial checks by an independent tester. Tests marked DEFECT fail while the defect exists.
@@ -170,17 +170,17 @@ function script(body) {
 
 test("OCR: a path with spaces and quotes is one argv entry, never shell-parsed", posix, async () => {
   const file = script('echo "got:$#:$2"');
-  const out = await runOcr(file, Buffer.from("x"), ".png");
+  const out = await runOcr(file, tinyPng, ".png");
   assert.equal(out.text, "got:2:stdout");
 });
 
 test("OCR: a PROTONMAIL_OCR_COMMAND with arguments still names a program that must exist", async () => {
-  await assert.rejects(runOcr("no-such-ocr-program --psm 6", Buffer.from("x"), ".png"), /not found/);
+  await assert.rejects(runOcr("no-such-ocr-program --psm 6", tinyPng, ".png"), /not found/);
 });
 
 test("OCR: shell metacharacters in the command are not interpreted", async () => {
   const marker = join(mkdtempSync(join(tmpdir(), "adv-ocr-")), "pwned");
-  await assert.rejects(runOcr(`true; touch ${marker}`, Buffer.from("x"), ".png"), /not found/);
+  await assert.rejects(runOcr(`true; touch ${marker}`, tinyPng, ".png"), /not found/);
   assert.ok(!readdirSync(join(marker, "..")).includes("pwned"));
 });
 
@@ -188,7 +188,7 @@ test("OCR: output cap stops a program that prints forever", posix, async () => {
   const file = script("yes AAAAAAAAAAAAAAAA");
   const { ms, value } = await (async () => {
     const start = Date.now();
-    const value = await runOcr(file, Buffer.from("x"), ".png", { maxOutputBytes: 10_000, timeoutMs: 10_000 });
+    const value = await runOcr(file, tinyPng, ".png", { maxOutputBytes: 10_000, timeoutMs: 10_000 });
     return { ms: Date.now() - start, value };
   })();
   assert.equal(value.truncated, true);
@@ -198,14 +198,14 @@ test("OCR: output cap stops a program that prints forever", posix, async () => {
 test("OCR: timeout stops a plain sleeper", posix, async () => {
   const file = script("exec sleep 30");
   const start = Date.now();
-  await assert.rejects(runOcr(file, Buffer.from("x"), ".png", { timeoutMs: 500 }), /longer than/);
+  await assert.rejects(runOcr(file, tinyPng, ".png", { timeoutMs: 500 }), /longer than/);
   assert.ok(Date.now() - start < 3000);
 });
 
 test("DEFECT: timeout is not enforced against a program that ignores SIGTERM", posix, async () => {
   const file = script("trap '' TERM\nsleep 6");
   const start = Date.now();
-  await runOcr(file, Buffer.from("x"), ".png", { timeoutMs: 500 }).catch(() => undefined);
+  await runOcr(file, tinyPng, ".png", { timeoutMs: 500 }).catch(() => undefined);
   const elapsed = Date.now() - start;
   assert.ok(elapsed < 3000, `a 500 ms timeout took ${elapsed} ms`);
 });
@@ -213,7 +213,7 @@ test("DEFECT: timeout is not enforced against a program that ignores SIGTERM", p
 test("OCR: timeout holds when a child process keeps stdout open (macOS; held up)", posix, async () => {
   const file = script("sleep 6 &\nwait");
   const start = Date.now();
-  await runOcr(file, Buffer.from("x"), ".png", { timeoutMs: 500 }).catch(() => undefined);
+  await runOcr(file, tinyPng, ".png", { timeoutMs: 500 }).catch(() => undefined);
   const elapsed = Date.now() - start;
   assert.ok(elapsed < 3000, `a 500 ms timeout took ${elapsed} ms`);
 });

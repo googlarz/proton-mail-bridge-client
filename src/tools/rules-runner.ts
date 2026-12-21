@@ -4,7 +4,7 @@ import { planChanges } from "../services/rules-service.js";
 import type { JournalItem } from "../services/undo-journal-service.js";
 import type { EmailSummary, SendEmailInput, UndoSummary } from "../types/index.js";
 import { labelMatchesFolder, parseEmailId } from "../utils/helpers.js";
-import { assessMail } from "../utils/mail-security.js";
+import { isTrashPath } from "../utils/mail-security.js";
 import { logger } from "../utils/logger.js";
 import { ensureEmailActionAllowed, ensureMailboxWriteAllowed, ensureOutboundRecipientsAllowed, ensureSendAllowed } from "../utils/runtime-policy.js";
 import { buildForwardText, prefixedSubject } from "./compose.js";
@@ -96,10 +96,7 @@ function allowed(bundle: AccountBundle, action: ReturnType<typeof requiredAction
 
 /** Forwards one message to `to`, with its attachments, the way forward_email does. */
 export async function forwardMessage(bundle: AccountBundle, emailId: string, to: string[], note?: string): Promise<void> {
-  const detail = await bundle.imapService.getEmailById(emailId);
-  const attachments = await Promise.all(
-    detail.attachments.filter((attachment) => attachment.id).map((attachment) => bundle.imapService.getAttachmentForForward(detail.id, attachment.id as string)),
-  );
+  const { detail, attachments } = await bundle.imapService.getMailForForward(emailId);
   const payload: SendEmailInput = {
     to,
     subject: prefixedSubject(detail.subject, "Fwd:"),
@@ -159,28 +156,24 @@ export async function executePlan(bundle: AccountBundle, plan: PlannedChange[], 
     // retries it). A claim that succeeded followed by a failed send stays handled: at most once.
     let claimFailed = false;
     try {
-      const uidValidity = parseEmailId(email.id).uidValidity;
+      const { folder, uidValidity, uid } = parseEmailId(email.id);
       for (const forward of change.forwardTo) {
         if (!allowed(bundle, "forward", forward.to)) {
           skipped.add("forward");
           continue;
         }
-        if (options.automatic && email.messageId) {
-          // Claimed before sending, under a lock: a second server process on this data directory (some clients start a
-          // stdio server twice) must not forward the same message again.
-          let claim: Awaited<ReturnType<typeof bundle.rulesService.claimForward>>;
-          try {
-            claim = await bundle.rulesService.claimForward(forward.ruleId, email.messageId);
-          } catch (error) {
-            claimFailed = true;
-            throw error;
-          }
-          if (claim === "duplicate") continue;
-          if (claim === "limit") {
-            skipped.add("forward (daily limit)");
-            continue;
-          }
-        } else if ((await bundle.rulesService.reserveForwards(1)) < 1) {
+        // Claimed before sending, under a lock: a second server process on this data directory (some clients start a
+        // stdio server twice) must not forward the same message again.
+        let claim: Awaited<ReturnType<typeof bundle.rulesService.claimForward>>;
+        try {
+          const identity = email.messageId || JSON.stringify([folder, uidValidity, uid]);
+          claim = await bundle.rulesService.claimForward(forward.ruleId, identity);
+        } catch (error) {
+          claimFailed = true;
+          throw error;
+        }
+        if (claim === "duplicate") continue;
+        if (claim === "limit") {
           skipped.add("forward (daily limit)");
           continue;
         }
@@ -263,7 +256,7 @@ export async function executePlan(bundle: AccountBundle, plan: PlannedChange[], 
   result.forwarded = forwards;
   result.skippedByPolicy = [...skipped];
   if (!options.dryRun) {
-    // reserveForwards already counted the forwards against the day; only the handled messages and the log remain.
+    // claimForward already counted the forwards against the day; only the handled messages and the log remain.
     await bundle.rulesService.record(log, handled, 0);
   }
   if (journal) {
@@ -277,13 +270,27 @@ export async function executePlan(bundle: AccountBundle, plan: PlannedChange[], 
   return result;
 }
 
+export async function normalizeTrashRules(bundle: AccountBundle, rules: MailRule[]): Promise<MailRule[]> {
+  const destinations = new Map<string, boolean>();
+  for (const { actions: { moveTo } } of rules) {
+    if (!moveTo || destinations.has(moveTo)) continue;
+    const trash = isTrashPath(moveTo) || await bundle.imapService.isTrashFolder(moveTo);
+    if (trash === undefined) throw new Error(`Cannot verify whether ${moveTo} is Trash.`);
+    destinations.set(moveTo, trash);
+  }
+  return rules.map((rule) => {
+    const { moveTo, ...actions } = rule.actions;
+    return moveTo && destinations.get(moveTo) ? { ...rule, actions: { ...actions, trash: true } } : rule;
+  });
+}
+
 /** What runs after a sync: the enabled rules that are safe to run by themselves, on the mail that just arrived. */
 export async function runRulesOnNewMail(bundle: AccountBundle, emails: EmailSummary[]): Promise<RunResult | undefined> {
-  const rules: MailRule[] = await bundle.rulesService.enabledRules();
+  const rules = await normalizeTrashRules(bundle, await bundle.rulesService.enabledRules());
   if (rules.length === 0) return undefined;
   const handled = await bundle.rulesService.handledMap();
   // Mail written to steer an AI is left for a person: no rule acts on it by itself.
-  const safe = emails.filter((email) => assessMail({ from: email.from, replyTo: email.replyTo, subject: email.subject, text: email.preview, automated: email.isAutomated }).level !== "high");
+  const safe = emails.filter((email) => email.securityLevel === "ok" || email.securityLevel === "caution");
   const plan = planChanges(rules, safe, Date.now(), { automatic: true, handled, ownAddresses: bundle.ownAddresses });
   if (plan.length === 0) return undefined;
   return executePlan(bundle, plan, { automatic: true, dryRun: false, limit: 200 });

@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { attachFolderHelp } from "../utils/attachment-files.js";
+import { assessMail } from "../utils/mail-security.js";
+import { assertAttachmentBudget, attachmentLimit, attachFolderHelp } from "../utils/attachment-files.js";
 import { optionalEnv } from "../utils/env.js";
 import { existsSync, mkdirSync, realpathSync, lstatSync } from "node:fs";
 import { mkdir, open, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { ImapFlow, type FetchMessageObject, type ListResponse, type SearchObject } from "imapflow";
 import { simpleParser, type ParsedMail } from "mailparser";
 import { findPdfBrowser, type PdfRenderDeps, renderPdf } from "../utils/html-pdf.js";
@@ -13,6 +14,7 @@ import type {
   AttachmentContentResult,
   BulkMatchCriteria,
   BulkOperationResult,
+  EmailAttachmentInput,
   EmailDetail,
   EmailSummary,
   FolderInfo,
@@ -61,9 +63,9 @@ import { addDays, isInRange, localDay, parseDateRange } from "../utils/dates.js"
 import { logger, type Logger } from "../utils/logger.js";
 import { ensureAccountIdentityMatches } from "../utils/account-identity.js";
 import { tlsOptionsFor } from "../utils/tls.js";
-import { DEFAULT_PDF_MAX_MB, DEFAULT_PDF_MAX_PAGES, extractPdfText, formatPdfPages, looksLikePdf, PdfTextError } from "../utils/pdf-text.js";
-import { extractOfficeTextAsync, officeKind, OfficeTextError, type OfficeKind } from "../utils/office-text.js";
-import { OCR_MAX_IMAGE_BYTES, OCR_MAX_PDF_PAGES, OcrError, ocrImageExtension, runOcr } from "../utils/ocr.js";
+import { PDF_JOB_GRACE_MS, DEFAULT_PDF_MAX_MB, DEFAULT_PDF_MAX_PAGES, extractPdfText, formatPdfPages, looksLikePdf, PdfTextError } from "../utils/pdf-text.js";
+import { extractOfficeTextAsync, OFFICE_EXTRACTION_TIMEOUT_MS, officeKind, OfficeTextError, type OfficeKind } from "../utils/office-text.js";
+import { OCR_MAX_PDF_PAGES, OcrError, ocrImageExtension, runOcr } from "../utils/ocr.js";
 import { describeImapError, isLikelyAuthenticationError, isLikelyCertificateError, isLikelyConnectionError, isLikelyTlsMismatchError } from "./imap-errors.js";
 import { writeFileNoFollow } from "../utils/safe-write.js";
 import { isInsideServerState } from "../utils/server-state-paths.js";
@@ -160,6 +162,9 @@ const INDEX_DOCUMENT_TEXT_MAX_CHARS = 8_000;
 const INDEX_MESSAGE_DOCUMENT_TEXT_MAX_CHARS = 32_000;
 const INDEX_PDF_MAX_PAGES = 20;
 const INDEX_PDF_TIMEOUT_MS = 10_000;
+const INDEX_MESSAGE_DOCUMENT_LIMIT = 8;
+const INDEX_MESSAGE_DOCUMENT_BYTES = 25 * 1024 * 1024;
+const INDEX_MESSAGE_DOCUMENT_MS = 30_000;
 
 function attachmentSummary(attachment: AttachmentContentResult["attachment"]): AttachmentContentResult["attachment"] {
   return {
@@ -347,6 +352,32 @@ export function validateThreadMessageId(value: string): string {
     throw new InvalidArgumentError("messageId must be a Message-ID such as <abc123@mail.example>.");
   }
   return trimmed.startsWith("<") ? trimmed : `<${trimmed}>`;
+}
+
+// Reserve time for writes. Only the read-only scan races the timer: a late
+// resolution must never continue into a mutation after the request returned.
+const THREAD_SCAN_BUDGET_MS = 20_000;
+const THREAD_SCAN_TIMEOUT = "Thread search timed out. Nothing was changed.";
+
+interface ThreadMatch {
+  folder: string;
+  uid: number;
+  emailId: string;
+  uidValidity?: string;
+}
+
+interface ThreadReport {
+  incomplete?: true;
+  searchErrors?: string[];
+  note?: string;
+}
+
+function checkThreadDeadline(deadline: number): void {
+  if (Date.now() >= deadline) throw new Error("Thread operation timed out before the write.");
+}
+
+function copyUidNote(unmapped: number): ThreadReport {
+  return unmapped ? { note: `${unmapped} move(s) acknowledged without a COPYUID mapping; destination UIDs are unknown.` } : {};
 }
 
 function describeThreadFailure(folder: string, uid: number, error: unknown): string {
@@ -603,21 +634,27 @@ export function planFolderSync(input: {
   };
 }
 
-function mapFolder(entry: ListResponse): FolderInfo {
+function reportedRole(entry: ListResponse): string | undefined {
+  if (entry.specialUseSource === "name" && (entry.specialUse === "\\Archive" || entry.specialUse === "\\Drafts")) return undefined;
+  return entry.specialUse || undefined;
+}
+
+function mapFolder(entry: ListResponse, reportedRoles: Set<string>): FolderInfo {
   const noselect = entry.flags
     ? Array.from(entry.flags).some((f) => f.toLowerCase() === "\\noselect")
     : false;
 
   // Prefer the specialUse attribute reported by the server; fall back to name heuristics.
-  let specialUse = entry.specialUse || undefined;
+  let specialUse = reportedRole(entry);
   if (!specialUse) {
     const { path, name } = entry;
     if (path === "Sent" || path.endsWith("/Sent") || name === "Sent") specialUse = "\\Sent";
     else if (path === "Trash" || path.endsWith("/Trash") || name === "Trash") specialUse = "\\Trash";
-    else if (path === "Drafts" || path.endsWith("/Drafts") || name === "Drafts") specialUse = "\\Drafts";
+    else if (path === "Drafts" || path === "INBOX.Drafts") specialUse = "\\Drafts";
     else if (path === "Spam" || path === "Junk" || name === "Spam" || name === "Junk") specialUse = "\\Junk";
-    else if (path === "Archive" || name === "Archive") specialUse = "\\Archive";
+    else if (path === "Archive" || path === "INBOX.Archive") specialUse = "\\Archive";
     else if (path === "INBOX" || name === "INBOX") specialUse = "\\Inbox";
+    if (specialUse && reportedRoles.has(specialUse)) specialUse = undefined;
   }
 
   return {
@@ -633,13 +670,6 @@ function mapFolder(entry: ListResponse): FolderInfo {
     unseen: entry.status?.unseen,
     uidNext: entry.status?.uidNext,
   };
-}
-
-function createParsedAttachmentId(
-  attachment: NonNullable<ParsedMail["attachments"]>[number],
-  index: number,
-): string {
-  return attachment.checksum || attachmentHeaderStrings(attachment).cid || `attachment-${index + 1}`;
 }
 
 // The header-derived fields of a parsed attachment, as strings (or undefined when absent). mailparser types them
@@ -1265,7 +1295,8 @@ export class SimpleIMAPService {
       });
     }
 
-    this.folderCache = folders.map(mapFolder);
+    const reportedRoles = new Set(folders.map((entry) => reportedRole(entry) ?? ""));
+    this.folderCache = folders.map((entry) => mapFolder(entry, reportedRoles));
     this.folderCacheAt = Date.now();
     this.folderStructureCache = this.folderCache;
     this.folderStructureAt = this.folderCacheAt;
@@ -1651,8 +1682,8 @@ export class SimpleIMAPService {
     });
   }
 
-  async getEmailById(emailId: string): Promise<EmailDetail> {
-    const { detail } = await this.getParsedMailDetail(emailId);
+  async getEmailById(emailId: string, checkLabel?: string): Promise<EmailDetail> {
+    const { detail } = await this.getParsedMailDetail(emailId, checkLabel);
     return detail;
   }
 
@@ -1922,7 +1953,7 @@ export class SimpleIMAPService {
       }
 
       let targetPath: string | undefined;
-      if (input.outputPath && attachment.filename) {
+      if (input.outputPath) {
         const sanitized = sanitizeFileName(attachment.filename, attachmentId);
         const base = join(resolve(this.resolveOutputPath(input.outputPath)), sanitized);
         // Deduplicate: if path already used, append numeric suffix (image.png → image (1).png)
@@ -1940,8 +1971,6 @@ export class SimpleIMAPService {
           targetPath = candidate;
         }
         usedPaths.add(targetPath.toLowerCase());
-      } else {
-        targetPath = input.outputPath ? this.resolveOutputPath(input.outputPath) : input.outputPath;
       }
 
       // One attachment that cannot be written must not lose the ones already saved or still to come.
@@ -1990,6 +2019,21 @@ export class SimpleIMAPService {
   // getAttachmentContent here would make forwarding an email with anything
   // bigger than maxInlineBytes throw "too large for inline delivery" instead
   // of just forwarding it.
+  async getMailForForward(emailId: string): Promise<{ detail: EmailDetail; attachments: EmailAttachmentInput[] }> {
+    const { detail, parsed } = await this.getParsedMailDetail(emailId);
+    // These are already parsed MIME parts. The file-count limit applies to paths opened from disk.
+    const parts = this.mapParsedAttachmentsWithContent(parsed);
+    assertAttachmentBudget(parts.map((part) => ({ name: part.filename ?? "attachment", bytes: part.content.length })), attachmentLimit(this.config));
+    const attachments = parts.map((part) => ({
+      filename: part.filename ?? "attachment",
+      content: part.content.toString("base64"),
+      contentType: part.contentType,
+      cid: part.cid,
+      contentDisposition: part.disposition,
+    }));
+    return { detail, attachments };
+  }
+
   async getAttachmentForForward(emailId: string, attachmentId: string): Promise<{
     filename: string;
     content: string;
@@ -2165,9 +2209,6 @@ export class SimpleIMAPService {
     command: string,
     attachmentId: string,
   ): Promise<{ text: string; ocr: { truncated: boolean } }> {
-    if (attachment.content.length > OCR_MAX_IMAGE_BYTES) {
-      throw new Error(`Cannot extract text from attachment ${attachmentId}: the image is larger than ${OCR_MAX_IMAGE_BYTES / (1024 * 1024)} MB, the limit for OCR. Use get_attachment_content or save_attachment instead.`);
-    }
     let result: { text: string; truncated: boolean };
     try {
       result = await runOcr(command, attachment.content, extension);
@@ -2189,9 +2230,12 @@ export class SimpleIMAPService {
     const maxPdfBytes = (this.config.runtime?.pdfMaxMb ?? DEFAULT_PDF_MAX_MB) * 1024 * 1024;
     const parts: string[] = [];
     let total = 0;
+    let attempts = 0;
+    let bytes = 0;
+    let skipped = 0;
+    const deadline = Date.now() + INDEX_MESSAGE_DOCUMENT_MS;
     for (const attachment of parsed.attachments ?? []) {
       const room = Math.min(INDEX_DOCUMENT_TEXT_MAX_CHARS, INDEX_MESSAGE_DOCUMENT_TEXT_MAX_CHARS - total);
-      if (room <= 0) break;
       const content = attachment.content;
       if (!content || content.length === 0) continue;
       const contentType = mimeHeaderString(attachment.contentType).toLowerCase() || undefined;
@@ -2199,16 +2243,27 @@ export class SimpleIMAPService {
       let text: string | undefined;
       try {
         const kind = officeKind(content, contentType, filename);
+        if (!kind && !looksLikePdf(content, contentType, filename)) continue;
+        // Count failed attempts too. Background indexing must not wait behind interactive parser jobs.
+        const remaining = deadline - Date.now() - (kind ? 0 : PDF_JOB_GRACE_MS);
+        if (room <= 0 || attempts >= INDEX_MESSAGE_DOCUMENT_LIMIT || bytes + content.length > INDEX_MESSAGE_DOCUMENT_BYTES
+          || remaining <= 0 || (!kind && content.length > maxPdfBytes)) {
+          skipped++;
+          continue;
+        }
+        attempts++;
+        bytes += content.length;
         if (kind) {
-          text = (await extractOfficeTextAsync(content, kind, { maxChars: room })).text;
-        } else if (looksLikePdf(content, contentType, filename) && content.length <= maxPdfBytes) {
-          const pdf = await extractPdfText(content, { maxPages: INDEX_PDF_MAX_PAGES, timeoutMs: INDEX_PDF_TIMEOUT_MS });
+          text = (await extractOfficeTextAsync(content, kind, { maxChars: room, timeoutMs: Math.min(remaining, OFFICE_EXTRACTION_TIMEOUT_MS), noQueue: true })).text;
+        } else {
+          const pdf = await extractPdfText(content, { maxPages: INDEX_PDF_MAX_PAGES, timeoutMs: Math.min(remaining, INDEX_PDF_TIMEOUT_MS), noQueue: true });
           text = pdf.text
             .split("\n")
             .filter((line) => !/^--- (?:Page \d+ of \d+|Truncated: .*) ---$/.test(line))
             .join("\n");
         }
-      } catch {
+      } catch (error) {
+        if ((error instanceof PdfTextError || error instanceof OfficeTextError) && error.reason === "busy") skipped++;
         continue;
       }
       const bounded = text ? previewText(text, room) : undefined;
@@ -2217,6 +2272,7 @@ export class SimpleIMAPService {
         total += bounded.length;
       }
     }
+    if (skipped) this.log.warn("Document indexing budget reached", "SimpleIMAPService", { attempts, bytes, skipped });
     return parts.length > 0 ? parts.join("\n\n") : undefined;
   }
 
@@ -2396,7 +2452,8 @@ export class SimpleIMAPService {
         // move, it just means the returned targetEmailId falls back to the
         // no-uidValidity (still fully valid, just not staleness-checkable)
         // format, same as it always did before this field existed.
-        if (targetUid !== undefined) {
+        targetFolderUidValidity = moved.uidValidity?.toString();
+        if (targetUid !== undefined && !targetFolderUidValidity) {
           // imapflow 2.1 types status() as `false | StatusObject`; treat false like a failed lookup.
           const targetStatus = (await client
             .status(targetFolder, { uidValidity: true })
@@ -2493,16 +2550,17 @@ export class SimpleIMAPService {
     labelsToAdd: string[],
     labelsToRemove: string[],
     uidValidity?: string,
-  ): Promise<{ emailId: string; added: string[]; removed: string[]; notFound: string[]; failedLabels?: string[] }> {
+  ): Promise<{ emailId: string; added: string[]; removed: string[]; notFound: string[]; failedLabels?: string[]; ambiguousLabels?: string[] }> {
     // Same reasoning as markEmailRead above: the id's own embedded
     // uidValidity is what actually protects this call, the parameter only
     // tightens it further.
     const { folder, uid, uidValidity: idUidValidity } = parseEmailId(emailId);
-    const expectedUidValidity = uidValidity ?? idUidValidity;
+    let expectedUidValidity = uidValidity ?? idUidValidity;
     const added: string[] = [];
     const removed: string[] = [];
     const notFound: string[] = [];
     const failedLabels: string[] = [];
+    const ambiguousLabels: string[] = [];
 
     // Retrieve the Message-ID header once (needed for label removal lookup).
     // Also doubles as an existence check: messageCopy's own `result ===
@@ -2520,6 +2578,7 @@ export class SimpleIMAPService {
     await this.withTimeout(
       this.withMailbox(folder, true, async (client) => {
         this.assertMailboxUidValidity(client, expectedUidValidity);
+        expectedUidValidity ??= (client.mailbox || undefined)?.uidValidity?.toString();
         const msg = await client.fetchOne(String(uid), { uid: true, envelope: true }, { uid: true });
         if (msg) {
           sourceExists = true;
@@ -2539,6 +2598,7 @@ export class SimpleIMAPService {
       try {
         await this.withTimeout(
           this.withMailbox(folder, false, async (client) => {
+            this.assertMailboxUidValidity(client, expectedUidValidity);
             const result = await client.messageCopy(String(uid), labelFolder, { uid: true });
             if (result === false) {
               throw new Error(`Server did not copy message to ${labelFolder}`);
@@ -2548,7 +2608,8 @@ export class SimpleIMAPService {
           `Timed out after ${BULK_ITEM_TIMEOUT_MS}ms copying ${emailId} to ${labelFolder}`,
         );
         added.push(labelFolder);
-      } catch {
+      } catch (error) {
+        if (error instanceof Error && error.message === UID_VALIDITY_MISMATCH_ERROR) throw error;
         notFound.push(labelFolder);
         failedLabels.push(labelFolder);
       }
@@ -2562,26 +2623,28 @@ export class SimpleIMAPService {
           const deleted = await this.withTimeout(
             this.withMailbox(labelFolder, false, async (client) => {
               const uids = await client.search({ header: { "Message-ID": messageId! } }, { uid: true });
-              const labelUid = Array.isArray(uids) ? uids[0] : undefined;
-              if (!labelUid) {
-                return false;
-              }
-              await client.messageDelete(String(labelUid), { uid: true });
+              if (!Array.isArray(uids)) throw new Error("Label search failed");
+              if (uids.length > 1) return "ambiguous";
+              if (!uids.length) return false;
+              if (await client.messageDelete(String(uids[0]), { uid: true }) === false) throw new Error("Label removal failed");
               return true;
             }),
             BULK_ITEM_TIMEOUT_MS,
             `Timed out after ${BULK_ITEM_TIMEOUT_MS}ms removing ${emailId} from ${labelFolder}`,
           );
-          if (deleted) {
+          if (deleted === "ambiguous") {
+            ambiguousLabels.push(labelFolder);
+            failedLabels.push(labelFolder);
+          } else if (deleted) {
             removed.push(labelFolder);
           } else {
             notFound.push(labelFolder);
           }
         } else {
-          notFound.push(labelFolder);
+          failedLabels.push(labelFolder);
         }
       } catch {
-        notFound.push(labelFolder);
+        failedLabels.push(labelFolder);
       }
     }
 
@@ -2591,7 +2654,11 @@ export class SimpleIMAPService {
       // invalidation.
       this.folderCache = undefined;
     }
-    return { emailId, added, removed, notFound, failedLabels: failedLabels.length > 0 ? failedLabels : undefined };
+    return {
+      emailId, added, removed, notFound,
+      failedLabels: failedLabels.length > 0 ? failedLabels : undefined,
+      ambiguousLabels: ambiguousLabels.length > 0 ? ambiguousLabels : undefined,
+    };
   }
 
   async updateMessageFlags(
@@ -2794,7 +2861,7 @@ export class SimpleIMAPService {
         // The UIDs above were listed under one lock and are deleted under another. If the folder was
         // recreated in between, those numbers now belong to other messages.
         this.assertMailboxUidValidity(client, folderUidValidity);
-        await client.messageDelete(uidSet, { uid: true });
+        if (await client.messageDelete(uidSet, { uid: true }) === false) throw new Error(`Server did not delete messages in ${folder}`);
       }),
       BULK_ITEM_TIMEOUT_MS,
       `Timed out after ${BULK_ITEM_TIMEOUT_MS}ms emptying folder ${folder}`,
@@ -2970,7 +3037,8 @@ export class SimpleIMAPService {
             hasUidPlus = client.capabilities.has("UIDPLUS");
             // The new ids embed the target folder's own UIDVALIDITY (see moveEmail). Best-effort: without it the
             // id is still valid, just not checkable for staleness.
-            if (uidMap?.size) {
+            targetUidValidity = moved.uidValidity?.toString();
+            if (uidMap?.size && !targetUidValidity) {
               try {
                 targetUidValidity = (await client.status(input.targetFolder, { uidValidity: true }) || undefined)?.uidValidity?.toString();
               } catch {
@@ -3356,7 +3424,8 @@ export class SimpleIMAPService {
             uid,
             emailId,
             ok: false,
-            error: `Failed to apply: ${result.failedLabels.join(", ")}`,
+            error: `Failed to apply: ${result.failedLabels.join(", ")}` +
+              (result.ambiguousLabels?.length ? ` (ambiguous Message-ID in ${result.ambiguousLabels.join(", ")})` : ""),
           });
           failed++;
         } else {
@@ -3438,27 +3507,16 @@ export class SimpleIMAPService {
   private async resolveThreadUids(
     messageId: string,
     acrossFolders = true,
-    folders?: string[],
-  ): Promise<Array<{ folder: string; uid: number; emailId: string; uidValidity?: string }>> {
+    deadline = Infinity,
+    searchErrors: string[] = [],
+  ): Promise<ThreadMatch[]> {
     messageId = validateThreadMessageId(messageId);
-    const results: Array<{ folder: string; uid: number; emailId: string; uidValidity?: string }> = [];
+    const results: ThreadMatch[] = [];
 
-    // acrossFolders was previously accepted and documented ("Also search
-    // Sent and All Mail.", default false) but silently discarded — every
-    // call unconditionally scanned every selectable folder (up to 20),
-    // regardless of what the caller asked for. On a real account with more
-    // than a handful of folders/labels this reliably exceeds a client's
-    // request timeout (confirmed live: 14 folders -> 28 sequential
-    // Message-ID/References searches -> guaranteed 60s+ timeout on every
-    // move_thread/delete_thread/flag_thread call). Honor it: the narrow
-    // default only searches INBOX and Sent (where a thread's own messages
-    // realistically live), expanding to every selectable folder only when
-    // the caller opts in.
+    // Finish the read phase before acting on matches from reachable folders.
     let foldersToSearch: string[];
-    if (folders && folders.length > 0) {
-      foldersToSearch = folders;
-    } else if (acrossFolders) {
-      foldersToSearch = await this.resolveSelectableFolderPaths(20);
+    if (acrossFolders) {
+      foldersToSearch = await this.resolveSelectableFolderPaths();
     } else {
       const allFolders = await this.getFolders();
       foldersToSearch = allFolders
@@ -3467,19 +3525,17 @@ export class SimpleIMAPService {
     }
 
     for (const folder of foldersToSearch) {
+      if (Date.now() >= deadline) throw new Error(THREAD_SCAN_TIMEOUT);
       try {
         let folderUidValidity: string | undefined;
-        const [byMsgId, byRefs] = await Promise.all([
-          this.withMailbox(folder, true, async (client) => {
-            folderUidValidity = (client.mailbox || undefined)?.uidValidity?.toString();
-            const found = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
-            return Array.isArray(found) ? found : [];
-          }).catch(() => [] as number[]),
-          this.withMailbox(folder, true, async (client) => {
-            const found = await client.search({ header: { "References": messageId } }, { uid: true });
-            return Array.isArray(found) ? found : [];
-          }).catch(() => [] as number[]),
-        ]);
+        const [byMsgId, byRefs] = await this.withMailbox(folder, true, async (client) => {
+          folderUidValidity = (client.mailbox || undefined)?.uidValidity?.toString();
+          const own = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
+          if (Date.now() >= deadline) throw new Error(THREAD_SCAN_TIMEOUT);
+          const refs = await client.search({ header: { "References": messageId } }, { uid: true });
+          if (!own || !refs) throw new Error("Search failed");
+          return [own, refs];
+        });
         const seen = new Set<number>();
         for (const uid of [...byMsgId, ...byRefs]) {
           if (!seen.has(uid)) {
@@ -3494,10 +3550,39 @@ export class SimpleIMAPService {
             results.push({ folder, uid, emailId: createEmailId(folder, uid, folderUidValidity), uidValidity: folderUidValidity });
           }
         }
-      } catch { /* skip inaccessible folders */ }
+      } catch (error) {
+        searchErrors.push(`Incomplete thread search in ${folder}: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
 
     return results;
+  }
+
+  private async scanThread(messageId: string, acrossFolders: boolean) {
+    const start = Date.now();
+    const deadline = start + THREAD_SCAN_BUDGET_MS;
+    const writeDeadline = start + BULK_ITEM_TIMEOUT_MS;
+    const searchErrors: string[] = [];
+    const report: ThreadReport = {};
+    let matches: ThreadMatch[] = [];
+    try {
+      const found = await this.withTimeout(
+        this.resolveThreadUids(messageId, acrossFolders, deadline, searchErrors),
+        THREAD_SCAN_BUDGET_MS,
+        THREAD_SCAN_TIMEOUT,
+      );
+      // A busy event loop can let the final search finish before the timer callback runs.
+      if (Date.now() >= deadline) throw new Error(THREAD_SCAN_TIMEOUT);
+      matches = found;
+    } catch (error) {
+      if (error instanceof InvalidArgumentError) throw error;
+      searchErrors.unshift(error instanceof Error ? error.message : String(error));
+    }
+    if (searchErrors.length) {
+      report.incomplete = true;
+      report.searchErrors = searchErrors.slice(0, 10);
+    }
+    return { matches, report, writeDeadline };
   }
 
   async moveThread(input: {
@@ -3506,20 +3591,22 @@ export class SimpleIMAPService {
     acrossFolders?: boolean;
     dryRun?: boolean;
     maxBatchSize?: number;
-  }): Promise<{ messageId: string; destination: string; moved: number; notMoved: number; dryRun: boolean; errors?: string[] }> {
-    const matches = await this.resolveThreadUids(input.messageId, input.acrossFolders ?? false);
+  }): Promise<ThreadReport & { messageId: string; destination: string; moved: number; notMoved: number; dryRun: boolean; errors?: string[] }> {
+    const { matches, report, writeDeadline } = await this.scanThread(input.messageId, input.acrossFolders ?? false);
 
     if (input.dryRun) {
-      return { messageId: input.messageId, destination: input.destination, moved: matches.length, notMoved: 0, dryRun: true };
+      return { ...report, messageId: input.messageId, destination: input.destination, moved: matches.length, notMoved: 0, dryRun: true };
     }
     assertThreadBatchSize(matches.length, input.maxBatchSize);
 
+    let unmapped = 0;
     let moved = 0;
     let notMoved = 0;
     const errors: string[] = [];
 
     for (const { folder, uid, emailId, uidValidity } of matches) {
       try {
+        checkThreadDeadline(writeDeadline);
         await this.withTimeout(
           this.withMailbox(folder, false, async (client) => {
             // Re-verify the generation this match was resolved under
@@ -3528,9 +3615,11 @@ export class SimpleIMAPService {
             // see resolveThreadUids's comment), inside the same lock the
             // actual move runs under. Same class of bug fixed in
             // bulkDelete/bulkMove for the batch case.
+            checkThreadDeadline(writeDeadline);
             this.assertMailboxUidValidity(client, uidValidity);
             const result = await client.messageMove(String(uid), input.destination, { uid: true });
             if (result === false) throw new Error(`Server did not move uid ${uid}`);
+            if (!result.uidMap?.has(uid)) unmapped++;
           }),
           BULK_ITEM_TIMEOUT_MS,
           `Timed out after ${BULK_ITEM_TIMEOUT_MS}ms moving uid ${uid} for thread ${input.messageId} The outcome is unknown: the server may have completed the move, so check the folders before retrying.`,
@@ -3550,7 +3639,7 @@ export class SimpleIMAPService {
       this.folderCache = undefined;
     }
     this.lastSyncAt = new Date().toISOString();
-    return { messageId: input.messageId, destination: input.destination, moved, notMoved, dryRun: false, ...(errors.length > 0 ? { errors: errors.slice(0, 10) } : {}) };
+    return { ...report, messageId: input.messageId, destination: input.destination, moved, notMoved, dryRun: false, ...copyUidNote(unmapped), ...(errors.length > 0 ? { errors: errors.slice(0, 10) } : {}) };
   }
 
   async deleteThread(input: {
@@ -3559,13 +3648,17 @@ export class SimpleIMAPService {
     acrossFolders?: boolean;
     dryRun?: boolean;
     maxBatchSize?: number;
-  }): Promise<{ messageId: string; deleted: number; notDeleted: number; dryRun: boolean; errors?: string[] }> {
-    const matches = await this.resolveThreadUids(input.messageId, input.acrossFolders ?? false);
+  }): Promise<ThreadReport & { messageId: string; deleted: number; notDeleted: number; dryRun: boolean; errors?: string[] }> {
+    const { matches, report, writeDeadline } = await this.scanThread(input.messageId, input.acrossFolders ?? false);
 
     if (input.dryRun) {
-      return { messageId: input.messageId, deleted: matches.length, notDeleted: 0, dryRun: true };
+      return { ...report, messageId: input.messageId, deleted: matches.length, notDeleted: 0, dryRun: true };
     }
     assertThreadBatchSize(matches.length, input.maxBatchSize);
+
+    if (matches.length === 0 && report.incomplete) {
+      return { ...report, messageId: input.messageId, deleted: 0, notDeleted: 0, dryRun: false };
+    }
 
     // No .catch() here — a Trash-resolution failure must propagate as a
     // hard error rather than silently falling into the permanent-delete
@@ -3577,21 +3670,27 @@ export class SimpleIMAPService {
       ? undefined
       : await this.resolveSpecialFolder("\\Trash", ["Trash", "INBOX.Trash"]);
 
+    let unmapped = 0;
     let deleted = 0;
     const deleteErrors: string[] = [];
 
     for (const { folder, uid, emailId, uidValidity } of matches) {
       try {
+        checkThreadDeadline(writeDeadline);
         // Re-verify the generation this match was resolved under — see
         // moveThread's identical check for the full rationale.
         const action = input.permanent || !trashFolder
           ? this.withMailbox(folder, false, async (client) => {
+              checkThreadDeadline(writeDeadline);
               this.assertMailboxUidValidity(client, uidValidity);
-              await client.messageDelete(String(uid), { uid: true });
+              if (await client.messageDelete(String(uid), { uid: true }) === false) throw new Error(`Server did not delete uid ${uid}`);
             })
           : this.withMailbox(folder, false, async (client) => {
+              checkThreadDeadline(writeDeadline);
               this.assertMailboxUidValidity(client, uidValidity);
-              await client.messageMove(String(uid), trashFolder, { uid: true });
+              const result = await client.messageMove(String(uid), trashFolder, { uid: true });
+              if (result === false) throw new Error(`Server did not move uid ${uid}`);
+              if (!result.uidMap?.has(uid)) unmapped++;
             });
         await this.withTimeout(
           action,
@@ -3612,7 +3711,7 @@ export class SimpleIMAPService {
       this.folderCache = undefined;
     }
     this.lastSyncAt = new Date().toISOString();
-    return { messageId: input.messageId, deleted, notDeleted: deleteErrors.length, dryRun: false, ...(deleteErrors.length > 0 ? { errors: deleteErrors.slice(0, 10) } : {}) };
+    return { ...report, messageId: input.messageId, deleted, notDeleted: deleteErrors.length, dryRun: false, ...copyUidNote(unmapped), ...(deleteErrors.length > 0 ? { errors: deleteErrors.slice(0, 10) } : {}) };
   }
 
   async flagThread(input: {
@@ -3622,11 +3721,11 @@ export class SimpleIMAPService {
     acrossFolders?: boolean;
     dryRun?: boolean;
     maxBatchSize?: number;
-  }): Promise<{ messageId: string; affected: number; notAffected: number; notApplied: string[]; dryRun: boolean; errors?: string[] }> {
-    const matches = await this.resolveThreadUids(input.messageId, input.acrossFolders ?? false);
+  }): Promise<ThreadReport & { messageId: string; affected: number; notAffected: number; notApplied: string[]; dryRun: boolean; errors?: string[] }> {
+    const { matches, report, writeDeadline } = await this.scanThread(input.messageId, input.acrossFolders ?? false);
 
     if (input.dryRun) {
-      return { messageId: input.messageId, affected: matches.length, notAffected: 0, notApplied: [], dryRun: true };
+      return { ...report, messageId: input.messageId, affected: matches.length, notAffected: 0, notApplied: [], dryRun: true };
     }
     assertThreadBatchSize(matches.length, input.maxBatchSize);
 
@@ -3638,15 +3737,18 @@ export class SimpleIMAPService {
 
     for (const { folder, uid, uidValidity } of matches) {
       try {
+        checkThreadDeadline(writeDeadline);
         await this.withTimeout(
           this.withMailbox(folder, false, async (client) => {
             // Re-verify the generation this match was resolved under — see
             // moveThread's identical check for the full rationale.
+            checkThreadDeadline(writeDeadline);
             this.assertMailboxUidValidity(client, uidValidity);
             if (flagsToAdd.length > 0) {
               await client.messageFlagsAdd(String(uid), flagsToAdd, { uid: true });
             }
             if (flagsToRemove.length > 0) {
+              checkThreadDeadline(writeDeadline);
               await client.messageFlagsRemove(String(uid), flagsToRemove, { uid: true });
             }
             const notAppliedAdds = flagsToAdd.length > 0
@@ -3672,7 +3774,7 @@ export class SimpleIMAPService {
       // invalidation on the single-email path.
       this.folderCache = undefined;
     }
-    return { messageId: input.messageId, affected, notAffected: flagErrors.length, notApplied: [...new Set(allNotApplied)], dryRun: false, ...(flagErrors.length > 0 ? { errors: flagErrors.slice(0, 10) } : {}) };
+    return { ...report, messageId: input.messageId, affected, notAffected: flagErrors.length, notApplied: [...new Set(allNotApplied)], dryRun: false, ...(flagErrors.length > 0 ? { errors: flagErrors.slice(0, 10) } : {}) };
   }
 
   async syncEmails(input: SyncEmailsInput = {}): Promise<{
@@ -3928,6 +4030,10 @@ export class SimpleIMAPService {
     return present.length > 0 ? { present, unseen, flagged } : undefined;
   }
 
+  async resolveArchiveFolder(): Promise<string> {
+    return this.resolveSpecialFolder("\\Archive", ["Archive", "All Mail"]);
+  }
+
   async archiveEmail(emailId: string, uidValidity?: string): Promise<{
     emailId: string;
     sourceEmailId: string;
@@ -3937,7 +4043,7 @@ export class SimpleIMAPService {
     targetUid?: number;
     targetEmailId?: string;
   }> {
-    const targetFolder = await this.resolveSpecialFolder("\\Archive", ["Archive", "All Mail"]);
+    const targetFolder = await this.resolveArchiveFolder();
     return this.moveEmail(emailId, targetFolder, uidValidity);
   }
 
@@ -4037,7 +4143,7 @@ export class SimpleIMAPService {
     // successful append, it just means the returned emailId falls back to
     // the no-uidValidity format, same as it always did before this field
     // existed.
-    const uidValidity = uid ? await this.getMailboxUidValidity(folder).catch(() => undefined) : undefined;
+    const uidValidity = appended.uidValidity?.toString() ?? (uid ? await this.getMailboxUidValidity(folder).catch(() => undefined) : undefined);
 
     this.folderCache = undefined;
     this.lastSyncAt = new Date().toISOString();
@@ -4430,7 +4536,7 @@ export class SimpleIMAPService {
     const htmlText = stripHtmlToText(typeof parsed.html === "string" ? parsed.html : undefined);
     const references = parseMessageIds(this.readHeaderValue(parsed, "references"));
 
-    return {
+    const enriched = {
       ...summary,
       subject: parsed.subject || summary.subject,
       from: parsed.from ? mapParsedAddresses(parsed.from) : summary.from,
@@ -4447,6 +4553,8 @@ export class SimpleIMAPService {
       hasAttachments: summary.hasAttachments || parsedAttachments.length > 0,
       attachmentText: includeAttachmentText ? this.extractAttachmentSearchText(parsed) : undefined,
     };
+    const securityLevel = assessMail({ ...enriched, text: parsed.text, html: parsed.html, headers: this.mapHeaders(parsed), automated: summary.isAutomated }).level;
+    return { ...enriched, securityLevel };
   }
 
   // The text the full-text index keeps beyond the preview (PROTONMAIL_INDEX_BODY_CHARS): the same text, cleaned the
@@ -4464,7 +4572,7 @@ export class SimpleIMAPService {
     return simpleParser(source);
   }
 
-  private async getParsedMailDetail(emailId: string): Promise<{
+  private async getParsedMailDetail(emailId: string, checkLabel?: string): Promise<{
     detail: EmailDetail;
     parsed: ParsedMail;
   }> {
@@ -4515,7 +4623,7 @@ export class SimpleIMAPService {
     // to select other folders on that same client — calling it from inside
     // the outer withMailbox's callback deadlocked (found immediately, live,
     // the very first time this ran: `read` never returned).
-    const resolvedLabels = await this.resolveMessageLabels(enriched.messageId, folder);
+    const resolvedLabels = await this.resolveMessageLabels(enriched.messageId, folder, checkLabel);
     const detail: EmailDetail = {
       ...enriched,
       labels: resolvedLabels.length > 0 ? resolvedLabels : enriched.labels,
@@ -4538,7 +4646,18 @@ export class SimpleIMAPService {
     return { detail, parsed };
   }
 
-  private async resolveMessageLabels(messageId: string | undefined, ownFolder: string): Promise<string[]> {
+  private async resolveMessageLabels(messageId: string | undefined, ownFolder: string, checkLabel?: string): Promise<string[]> {
+    // Undo must know whether this label was present, even beyond the best-effort listing budget.
+    if (checkLabel) {
+      const path = checkLabel.startsWith("Labels/") ? checkLabel : `Labels/${checkLabel}`;
+      if (path === ownFolder) return [path];
+      if (!messageId) throw new Error("Cannot verify label membership without a Message-ID");
+      return this.withTimeout(this.withMailbox(path, true, async (client) => {
+        const found = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
+        if (!found) throw new Error(`Cannot verify label ${path}`);
+        return found.length ? [path] : [];
+      }), LABEL_RESOLVE_PER_FOLDER_TIMEOUT_MS, `Timed out checking label ${path}`);
+    }
     if (!messageId) {
       return [];
     }
@@ -4547,8 +4666,7 @@ export class SimpleIMAPService {
     const labelFolders = folders
       .map((entry) => entry.path)
       .filter((path) => path.startsWith("Labels/") && path !== ownFolder)
-      // Same bound as resolveSelectableFolderPaths — caps worst-case IMAP
-      // round-trips for accounts with many labels.
+      // Bound the IMAP round-trips for accounts with many labels.
       .slice(0, 20);
 
     // No bound here used to mean this ran up to 20 sequential SELECT+SEARCH
@@ -4651,12 +4769,14 @@ export class SimpleIMAPService {
   }
 
   private mapParsedAttachments(parsed?: ParsedMail): EmailDetail["attachments"] {
-    return (parsed?.attachments ?? []).map((attachment, index) => {
+    const attachments = parsed?.attachments ?? [];
+    return attachments.map((attachment, index) => {
       const headers = attachmentHeaderStrings(attachment);
       const classification = classifyAttachment(headers);
 
       return {
-        id: createParsedAttachmentId(attachment, index),
+        id: attachments.length === 1 ? attachment.checksum || headers.cid || "attachment-1" : attachment.partId || `attachment-${index + 1}`,
+        part: attachment.partId ?? undefined,
         filename: headers.filename,
         contentType: headers.contentType,
         size: attachment.size,
@@ -4674,10 +4794,12 @@ export class SimpleIMAPService {
   private mapParsedAttachmentsWithContent(
     parsed: ParsedMail,
   ): Array<EmailDetail["attachments"][number] & { content: Buffer; checksum?: string; charset?: string }> {
-    return (parsed.attachments ?? []).map((attachment, index) => {
+    const attachments = parsed.attachments ?? [];
+    return attachments.map((attachment, index) => {
       const headers = attachmentHeaderStrings(attachment);
       return {
-        id: createParsedAttachmentId(attachment, index),
+        id: attachments.length === 1 ? attachment.checksum || headers.cid || "attachment-1" : attachment.partId || `attachment-${index + 1}`,
+        part: attachment.partId ?? undefined,
         filename: headers.filename,
         contentType: headers.contentType,
         size: attachment.size,
@@ -5189,6 +5311,21 @@ export class SimpleIMAPService {
     return this.guardAttachmentOutputPath(resolved);
   }
 
+  private exportStem(emailId: string): string {
+    const account = createHash("sha256").update(this.config.smtp.username).digest("hex").slice(0, 12);
+    return `${account}_${emailId.replace(/[/:]/g, "_")}`;
+  }
+
+  private async writeExport(resolvedPath: string, outputPath: string | undefined, content: Buffer): Promise<string> {
+    await mkdir(dirname(resolvedPath), { recursive: true, mode: 0o700 });
+    // Compared by name: the guard may return a canonical path (/private/var vs /var), so the full paths can differ even for an explicit file.
+    if (!outputPath || basename(resolvedPath) !== basename(resolve(this.resolveOutputPath(outputPath)))) {
+      return this.writeAttachmentUnique(dirname(resolvedPath), basename(resolvedPath), content);
+    }
+    await writeFileNoFollow(resolvedPath, content);
+    return resolvedPath;
+  }
+
   // Saves a message's raw RFC822 source to disk as a .eml file — the migration/
   // backup counterpart to importEmail. Reuses the same PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR
   // guard as attachment saving, since this writes arbitrary caller-controlled paths.
@@ -5198,20 +5335,13 @@ export class SimpleIMAPService {
     // round-trip on a request that was always going to fail validation.
     const resolvedPath = await this.resolveAttachmentOutputPath(
       emailId,
-      { filename: `${emailId.replace(/[/:]/g, "_")}.eml` },
+      { filename: `${this.exportStem(emailId)}.eml` },
       outputPath,
     );
 
     const { source } = await this.fetchRawMessage(emailId);
 
-    // 0o700/0o600: same reasoning as writeAttachmentToPath above — this is
-    // the user's own private email content, regardless of where they chose
-    // to save it. Never through a symbolic link: a dangling one at the target
-    // passes the path check above and would take the write outside.
-    await mkdir(dirname(resolvedPath), { recursive: true, mode: 0o700 });
-    await writeFileNoFollow(resolvedPath, source);
-
-    return { emailId, outputPath: resolvedPath };
+    return { emailId, outputPath: await this.writeExport(resolvedPath, outputPath, source) };
   }
 
   private async fetchRawMessage(emailId: string): Promise<{ source: Buffer; internalDate?: Date | string }> {
@@ -5272,7 +5402,7 @@ export class SimpleIMAPService {
     // As in exportEmail, everything that can be refused is refused before the IMAP fetch.
     const resolvedPath = await this.resolveAttachmentOutputPath(
       emailId,
-      { filename: `${emailId.replace(/[/:]/g, "_")}${thread ? "_thread" : ""}.${format}` },
+      { filename: `${this.exportStem(emailId)}${thread ? "_thread" : ""}.${format}` },
       outputPath,
     );
     const browser = format === "pdf" ? findPdfBrowser(this.config.runtime?.pdfBrowser) : undefined;
@@ -5294,10 +5424,7 @@ export class SimpleIMAPService {
 
     const html = renderPrintableHtml(messages, notices);
     const content = browser ? await renderPdf(html, browser, this.pdfRenderDeps) : Buffer.from(html, "utf8");
-    await mkdir(dirname(resolvedPath), { recursive: true, mode: 0o700 });
-    await writeFileNoFollow(resolvedPath, content);
-
-    return { emailId, outputPath: resolvedPath, format, messageCount: messages.length, ...(notices.length ? { notes: notices } : {}) };
+    return { emailId, outputPath: await this.writeExport(resolvedPath, outputPath, content), format, messageCount: messages.length, ...(notices.length ? { notes: notices } : {}) };
   }
 
   // Imports a raw RFC822 message (e.g. a .eml exported from another provider)
@@ -5371,7 +5498,7 @@ export class SimpleIMAPService {
     // STATUS (works on a non-selected mailbox) is used instead of trusting
     // client.mailbox here. A failure just falls back to the no-uidValidity
     // format, same as before this field existed.
-    const uidValidity = uid ? await this.getMailboxUidValidity(folder).catch(() => undefined) : undefined;
+    const uidValidity = appended.uidValidity?.toString() ?? (uid ? await this.getMailboxUidValidity(folder).catch(() => undefined) : undefined);
 
     this.folderCache = undefined;
     this.lastSyncAt = new Date().toISOString();

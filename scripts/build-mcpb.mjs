@@ -8,6 +8,7 @@
 // bundle that actually works there. better-sqlite3 ships prebuilds for all
 // supported platforms inside the package, so one staging dir can also be stamped
 // for sibling targets: pass `--targets darwin-arm64,darwin-x64` (default: this host).
+import { npmCommand } from "./npm-command.mjs";
 import { execFileSync } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,11 +19,8 @@ import { MCPB_VERSION, bundleFileName, resolveTargets, stampManifest } from "./m
 const root = fileURLToPath(new URL("..", import.meta.url));
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const targets = resolveTargets(process.argv.slice(2), { platform: process.platform, arch: process.arch });
-// On Windows, npm/npx resolve to .cmd shims — execFileSync needs shell:true
-// there to find them at all (fails with ENOENT otherwise).
-const isWindows = process.platform === "win32";
 function run(command, args, options) {
-  execFileSync(command, args, { ...options, shell: isWindows });
+  execFileSync(...npmCommand(command, args), options);
 }
 
 console.log(`Building .mcpb bundle for ${targets.map((t) => t.target).join(", ")} (v${pkg.version})...`);

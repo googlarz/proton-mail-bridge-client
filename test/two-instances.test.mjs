@@ -20,7 +20,7 @@ function configFor(dir, port) {
   return {
     smtp, imap, dataDir: dir, debug: false, cacheEnabled: true, analyticsEnabled: true, autoSync: true, syncInterval: 5,
     accounts: [{ address: ADDRESS, slug: slugifyAccountAddress(ADDRESS), imap, smtp, dataDir: dir }],
-    runtime: { readOnly: false, allowSend: true, allowRemoteDraftSync: true, allowedActions: ["archive", "mark_read"], startupSync: false, autoSyncFolder: "INBOX",
+    runtime: { readOnly: false, allowSend: true, allowRemoteDraftSync: true, allowedActions: ["archive", "mark_read"], startupSync: false, autoSyncFolder: "INBOX,Sent",
       autoSyncFull: false, autoSyncLimitPerFolder: 50, idleWatchEnabled: false, idleMaxSeconds: 30, confirmDestructive: true,
       allowEmptyFolder: false, restrictOutboundToSelf: false, maxInlineBytes: 40960, opDelayMs: 0 },
   };
@@ -30,7 +30,7 @@ test("two server instances on one data directory answer a message once and forwa
   const dir = await mkdtemp(join(tmpdir(), "two-instances-"));
   const bridge = await startFakeBridge({
     mode: "starttls", certificate,
-    folders: { INBOX: { uidValidity: 1, messages: [createMessage(1, { subject: "Lunch?", from: "alice@example.com", date: new Date(Date.now() + 60_000) })] } },
+    folders: { Sent: { uidValidity: 1, specialUse: "\\Sent", messages: [] }, INBOX: { uidValidity: 1, messages: [createMessage(1, { subject: "Lunch?", from: "alice@example.com", date: new Date(Date.now() + 60_000) })] } },
   });
   const config = configFor(dir, bridge.port);
   const first = new AccountManager(config).primary();

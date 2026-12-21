@@ -19,7 +19,7 @@ function mail(overrides = {}) {
     id: "INBOX::1", folder: "INBOX", uid: 1, seq: 1, messageId: "<m1@x>", subject: "Question", references: [],
     from: [{ address: "alice@example.com", name: "Alice Kowalska" }], to: [{ address: "owner@example.com" }], cc: [], bcc: [], replyTo: [],
     date: "2026-12-24T11:00:00Z", internalDate: "2026-12-24T11:00:00Z", isRead: false, isStarred: false, flags: [],
-    hasAttachments: false, attachments: [], labels: [], isAutomated: false, ...overrides,
+    hasAttachments: false, attachments: [], labels: [], isAutomated: false, securityLevel: "ok", ...overrides,
   };
 }
 

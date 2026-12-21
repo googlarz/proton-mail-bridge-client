@@ -13,7 +13,7 @@ import { parseEmails, ensureValidEmails, isValidEmail, normalizeBoolean, normali
 import { parseWhen } from "../utils/dates.js";
 import { ensureMailboxWriteAllowed, resolveRemoteDraftSync, ensureRemoteDraftSyncAllowed, ensureDestructiveConfirmed, ensureSendAllowed, ensureOutboundRecipientsAllowed } from "../utils/runtime-policy.js";
 import { collectAttachments } from "./outgoing-attachments.js";
-import { assertAttachmentsWithinLimit, parseAttachmentPaths } from "../utils/attachment-files.js";
+import { assertAttachmentsWithinLimit, collectAttachmentFiles, mergeAttachmentFiles, parseAttachmentPaths } from "../utils/attachment-files.js";
 import type { ToolContext } from "./context.js";
 import type { ToolResult } from "./results.js";
 import type { SendEmailInput } from "../types/index.js";
@@ -23,7 +23,7 @@ import { assertApprovedContentUnchanged, draftApprovalDigest } from "../utils/ap
 // Drafts: create (new, reply, forward, thread reply), list, read, edit, sync to the Drafts folder, send and schedule.
 
 export async function handleDraftTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
-  const { config, accountManager, primaryBundle, smtpService, auditService, draftStore, resolveAccountArg, selectedBundles, allAccountAddresses, resolveAccountForEmailId, resolveAccountForDraftId, responseSlug, presentDraft } = ctx;
+  const { config, accountManager, primaryBundle, smtpService, draftStore, resolveAccountArg, selectedBundles, allAccountAddresses, resolveAccountForEmailId, resolveAccountForDraftId, responseSlug, presentDraft } = ctx;
   switch (name) {
     case "create_draft": {
       // Local draft write — was only gated on the remote-sync side, so
@@ -55,7 +55,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       // response so get_draft/update_draft/send_draft/... can find it again.
       const createDraftBundle = from ? accountManager.byAddress(from) ?? primaryBundle : primaryBundle;
 
-      const result = await withAudit(auditService, name, args, async () => {
+      const result = await withAudit(createDraftBundle.auditService, name, args, async () => {
         const draft = await createDraftBundle.draftStore.createDraft({
           mode: "compose",
           to,
@@ -163,7 +163,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
           ? accountManager.byAddress(optionalString(args, "from") as string) ?? createReplyReadBundle
           : createReplyReadBundle;
 
-      const result = await withAudit(auditService, name, args, async () => {
+      const result = await withAudit(createReplyDraftBundle.auditService, name, args, async () => {
         const draft = await createReplyDraftBundle.draftStore.createDraft({
           mode: "reply",
           to,
@@ -281,7 +281,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
           ? accountManager.byAddress(optionalString(args, "from") as string) ?? createForwardReadBundle
           : createForwardReadBundle;
 
-      const result = await withAudit(auditService, name, args, async () => {
+      const result = await withAudit(createForwardDraftBundle.auditService, name, args, async () => {
         const draft = await createForwardDraftBundle.draftStore.createDraft({
           mode: "forward",
           to,
@@ -469,10 +469,8 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       const priority = optionalString(args, "priority");
       // attachmentPaths add to the draft's current attachments (a given `attachments` list replaces them, as before).
       // A value of the wrong type is an error, never silently ignored (parseAttachmentPaths throws on it); an empty list adds nothing.
-      const attachmentsGiven = args.attachments !== undefined || parseAttachmentPaths(args.attachmentPaths).length > 0;
-      const attachments = attachmentsGiven
-        ? await collectAttachments(args, config, args.attachments === undefined ? (await updateDraftBundle.draftStore.getDraft(updateDraftIdRest)).attachments : undefined)
-        : undefined;
+      const paths = args.attachments === undefined ? parseAttachmentPaths(args.attachmentPaths) : [];
+      const attachments = args.attachments === undefined ? undefined : await collectAttachments(args, config);
 
       if (to) {
         ensureValidEmails(to, "to");
@@ -509,7 +507,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       } satisfies Parameters<typeof updateDraftBundle.draftStore.updateDraft>[1];
 
       let bodyEditsApplied: number | undefined;
-      const result = await withAudit(auditService, name, args, async () => {
+      const result = await withAudit(updateDraftBundle.auditService, name, args, async () => {
         const existingDraft = await updateDraftBundle.draftStore.getDraft(updateDraftIdRest);
         // For the no-op check only: what the body would become. The store re-applies
         // the edits to the stored body under its own lock, so a concurrent edit of
@@ -524,7 +522,12 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
             throw new McpError(ErrorCode.InvalidParams, error instanceof Error ? error.message : String(error));
           }
         }
-        const noop = isNoopDraftPatch(existingDraft, bodyEdits ? { ...draftPatch, bodyEdits: undefined, body: notedBody } : draftPatch);
+        const attachmentAdditions = paths.length ? await collectAttachmentFiles(config, paths, existingDraft.attachments) : undefined;
+        const noop = isNoopDraftPatch(existingDraft, {
+          ...draftPatch,
+          ...(bodyEdits ? { bodyEdits: undefined, body: notedBody } : {}),
+          ...(attachmentAdditions ? { attachments: mergeAttachmentFiles(config, existingDraft.attachments, attachmentAdditions) } : {}),
+        });
         // Only skip the resync when the remote copy is known to be current. A
         // draft whose last sync failed (or never ran) must still retry it, even
         // if this particular call changes nothing locally.
@@ -534,7 +537,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
             remoteSync: { ok: true, skipped: true, message: "No changes — draft left as is, remote copy already in sync." },
           });
         }
-        const draft = noop ? existingDraft : await updateDraftBundle.draftStore.updateDraft(updateDraftIdRest, draftPatch);
+        const draft = noop ? existingDraft : await updateDraftBundle.draftStore.updateDraft(updateDraftIdRest, { ...draftPatch, attachmentAdditions });
 
         const remoteSyncDecision = resolveRemoteDraftSync(
           config.runtime,
@@ -600,7 +603,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
         requireString(args, "draftId"),
       );
       const draft = await syncDraftBundle.draftStore.getDraft(syncDraftIdRest);
-      const synced = await withAudit(auditService, name, args, async () =>
+      const synced = await withAudit(syncDraftBundle.auditService, name, args, async () =>
         syncDraftToRemote(syncDraftBundle.draftStore, syncDraftBundle.smtpService, syncDraftBundle.imapService, draft),
       );
       const presentedSynced = presentDraft(syncDraftBundle, synced.draft);
@@ -629,10 +632,11 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       const { bundle: deleteDraftBundle, rest: deleteDraftIdRest } = resolveAccountForDraftId(
         requireString(args, "draftId"),
       );
-      const draft = await deleteDraftBundle.draftStore.getDraft(deleteDraftIdRest);
-      assertApprovedContentUnchanged(args, "draft", draftApprovalDigest(draft), name);
-      ensureDestructiveConfirmed(config.runtime, normalizeBoolean(args?.confirmed, false), "Permanently delete draft: " + draft.id);
-      const deleted = await withAudit(auditService, name, args, async () => {
+      const { id } = await deleteDraftBundle.draftStore.getDraft(deleteDraftIdRest);
+      ensureDestructiveConfirmed(config.runtime, normalizeBoolean(args?.confirmed, false), "Permanently delete draft: " + id);
+      const deleted = await withAudit(deleteDraftBundle.auditService, name, args, () => deleteDraftBundle.draftStore.withDraftSyncLock(id, async () => {
+        const draft = await deleteDraftBundle.draftStore.getDraft(id);
+        assertApprovedContentUnchanged(args, "draft", draftApprovalDigest(draft), name);
         const remoteCleanup = resolveRemoteDraftSync(config.runtime, true).enabled
           ? await clearRemoteDraft(deleteDraftBundle.draftStore, deleteDraftBundle.imapService, draft)
           : {
@@ -651,7 +655,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
           id: withAccountPrefix(responseSlug(deleteDraftBundle), deletedResult.id),
           remoteDelete: remoteCleanup.remoteDelete,
         };
-      });
+      }));
       return createTextResult(deleted);
     }
 
@@ -716,7 +720,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
           ? accountManager.byAddress(optionalString(args, "from") as string) ?? threadReplyBundle
           : threadReplyBundle;
 
-      const result = await withAudit(auditService, name, args, async () => {
+      const result = await withAudit(createThreadReplyDraftBundle.auditService, name, args, async () => {
         const draft = await createThreadReplyDraftBundle.draftStore.createDraft({
           mode: "reply",
           to,
@@ -881,7 +885,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       // them. claimForSending() re-reads status under the draft store's
       // lock and flips "draft" -> "sending" in that same critical
       // section — only the call that wins the claim proceeds to SMTP.
-      await sendDraftBundle.draftStore.claimForSending(draft.id);
+      await sendDraftBundle.draftStore.claimForSending(draft.id, draft);
 
       // Found live: withAudit wrapped the SMTP call, so an audit-log
       // write failure AFTER a successful send (e.g. disk full) was
@@ -906,7 +910,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
         // locked in "sending" until the user has checked the Sent folder, like a timed-out queued send.
         const unknownOutcome = sendOutcomeIsUnknown(error);
         if (!unknownOutcome) await sendDraftBundle.draftStore.revertSending(draft.id);
-        await auditService
+        await sendBundleForDraft.auditService
           .record({
             timestamp: new Date().toISOString(),
             tool: name,
@@ -933,7 +937,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       }
 
       try {
-        await auditService.record({
+        await sendBundleForDraft.auditService.record({
           timestamp: new Date().toISOString(),
           tool: name,
           status: "success",
@@ -949,12 +953,25 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
         );
       }
 
-      let sentDraft = await sendDraftBundle.draftStore.markSent(draft.id, {
-        messageId: result.messageId,
-        accepted: result.accepted,
-        rejected: result.rejected,
-        response: result.response,
-      });
+      let sentDraft;
+      try {
+        sentDraft = await sendDraftBundle.draftStore.markSent(draft.id, {
+          messageId: result.messageId,
+          accepted: result.accepted,
+          rejected: result.rejected,
+          response: result.response,
+        });
+      } catch (error) {
+        return createTextResult({
+          status: "accepted_finalization_failed",
+          draftId: withAccountPrefix(responseSlug(sendDraftBundle), draft.id),
+          messageId: result.messageId,
+          accepted: result.accepted,
+          rejected: result.rejected,
+          finalizationError: error instanceof Error ? error.message : String(error),
+          recovery: "SMTP accepted the message. Do not resend. Check Sent and repair local storage before removing the locked draft.",
+        });
+      }
       const remoteCleanup = resolveRemoteDraftSync(config.runtime, true).enabled
         ? await clearRemoteDraft(sendDraftBundle.draftStore, sendDraftBundle.imapService, sentDraft)
         : {
@@ -1081,7 +1098,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       assertAttachmentsWithinLimit(config, draft.attachments);
 
       await ctx.delegation.claim(args, name, sendBundleForScheduleDraft, [...draft.to, ...draft.cc, ...draft.bcc]);
-      const queued = await withAudit(auditService, name, args, async () =>
+      const queued = await withAudit(sendBundleForScheduleDraft.auditService, name, args, async () =>
         sendBundleForScheduleDraft.deliveryQueueService.enqueue(
           {
             to: draft.to,

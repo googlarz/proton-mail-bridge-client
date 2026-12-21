@@ -208,3 +208,35 @@ test("one change of model size still rebuilds normally", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("embedding warnings and validation errors do not disclose endpoint secrets", async () => {
+  const { parseEmbeddingsEnv } = await import("../dist/config-env.js");
+  const { logger } = await import("../dist/utils/logger.js");
+  const { checkEmbeddingsEndpoint } = await import("../dist/services/embedding-service.js");
+  const previous = process.env;
+  try {
+    process.env = { ...previous, PROTONMAIL_EMBEDDINGS_ALLOW_REMOTE: "true", PROTONMAIL_EMBEDDINGS_URL: "https://user:SECRET@embed.example/v1/embeddings?token=SECRET#SECRET" };
+    assert.match(parseEmbeddingsEnv().url, /SECRET/);
+    assert.doesNotMatch(JSON.stringify(logger.getLogs()), /SECRET/);
+    for (const raw of ["SECRET", "ftp://example.org/SECRET", "https://example.org/SECRET"]) {
+      assert.throws(() => checkEmbeddingsEndpoint(raw, true), (error) => !error.message.includes("SECRET"));
+    }
+  } finally {
+    process.env = previous;
+  }
+});
+
+test("embedding HTTP errors cancel the stream without echoing mail", async (t) => {
+  let chunks = 0;
+  let cancelled = false;
+  t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+    pull(controller) {
+      controller.enqueue(Buffer.from("private mail"));
+      if (++chunks === 100) controller.close();
+    },
+    cancel() { cancelled = true; },
+  }), { status: 500 }));
+  const service = makeService("http://localhost/api/embed", tmpdir());
+  await assert.rejects(service.embed(["private mail"]), (error) => /HTTP 500/.test(error.message) && !error.message.includes("private mail"));
+  assert.ok(cancelled && chunks < 100);
+});

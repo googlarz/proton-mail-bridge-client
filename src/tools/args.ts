@@ -2,6 +2,7 @@
 
 import { TOOLS } from "./definitions.js";
 import { type EmailAction, type EmailAttachmentInput } from "../types/index.js";
+import { normalizeAttachmentBase64 } from "../utils/attachment-files.js";
 import { logger } from "../utils/logger.js";
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { type BodyEdit } from "../services/draft-store-service.js";
@@ -176,7 +177,7 @@ export function optionalAttachmentList(value: unknown): EmailAttachmentInput[] |
   return value.map((item, index) => {
     const attachment = asObject(item);
     const filename = requireString(attachment, "filename");
-    const content = requireString(attachment, "content");
+    const content = normalizeAttachmentBase64(requireString(attachment, "content"));
     const contentType = optionalString(attachment, "contentType");
     const cid = optionalString(attachment, "cid");
     const contentDisposition = optionalString(attachment, "contentDisposition");

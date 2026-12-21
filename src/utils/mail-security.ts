@@ -39,7 +39,9 @@ const INSTRUCTION_PATTERNS: Array<[RegExp, string]> = [
 const ZERO_WIDTH = /[​-‏⁠﻿]/g;
 // HTML is scanned tag by tag, with every step bounded, never with a pattern that can backtrack over the whole
 // document: one crafted message must not be able to stall the server (a pattern over unclosed <a tags took seconds).
-const MAX_HTML_SCANNED = 200_000;
+export const MAX_HTML_SCANNED = 200_000;
+const MAX_HTML_TOTAL = 2_000_000;
+const HTML_OVERLAP = 20_000;
 const MAX_TAG_LENGTH = 1_500;
 const MAX_BLOCK_LENGTH = 5_000;
 const MAX_HIDDEN_BLOCKS = 50;
@@ -68,7 +70,7 @@ function hiddenTexts(html: string): string[] {
     const start = (tag.index ?? 0) + tag[0].length;
     const close = lower.indexOf(`</${name}`, start);
     const end = close === -1 ? Math.min(html.length, start + MAX_BLOCK_LENGTH) : Math.min(close, start + MAX_BLOCK_LENGTH);
-    found.push(html.slice(start, end).replace(/<[^>]*>/g, " ").replace(/[ \t\n\r\f]+/g, " ").trim());
+    found.push(html.slice(start, end).replace(/<[^<>]*>/g, " ").replace(/[ \t\n\r\f]+/g, " ").trim());
   }
   return found;
 }
@@ -189,16 +191,22 @@ export function assessMail(input: AssessInput): SecurityAssessment {
   // Same fail-closed wording as the result scan: text that was not read in full may hide an instruction.
   else if (partial) high.push(`oversized-unscanned: this message is ${visible.length} characters long, so only parts of it were checked for instructions to an AI (partially assessed).`);
 
-  const html = typeof input.html === "string" ? input.html.slice(0, MAX_HTML_SCANNED) : "";
+  const fullHtml = typeof input.html === "string" ? input.html : "";
   let hiddenSeen = false;
-  for (const hidden of hiddenTexts(html)) {
-    if (hidden.length < 20) continue;
-    const hiddenInstruction = matchesInstruction(hidden);
-    if (hiddenInstruction) {
-      high.push(`Hidden text in the message ${hiddenInstruction}.`);
-      break;
+  // Read to the end in overlapping pieces, so padding cannot push a hidden instruction past the first one.
+  scan: for (let start = 0; start < Math.min(fullHtml.length, MAX_HTML_TOTAL); start += MAX_HTML_SCANNED - HTML_OVERLAP) {
+    for (const hidden of hiddenTexts(fullHtml.slice(start, start + MAX_HTML_SCANNED))) {
+      if (hidden.length < 20) continue;
+      const hiddenInstruction = matchesInstruction(hidden);
+      if (hiddenInstruction) {
+        high.push(`Hidden text in the message ${hiddenInstruction}.`);
+        break scan;
+      }
+      hiddenSeen = true;
     }
-    hiddenSeen = true;
+  }
+  if (fullHtml.length > MAX_HTML_TOTAL && high.length === 0) {
+    high.push(`oversized-unscanned: the HTML is ${fullHtml.length} characters long, so only part of it was checked (partially assessed).`);
   }
   if (hiddenSeen && high.length === 0) caution.push("The message has text the reader cannot see (hidden by its markup).");
   let zeroWidth = 0;
@@ -221,7 +229,7 @@ export function assessMail(input: AssessInput): SecurityAssessment {
   const auth = headerText(input.headers, "authentication-results").toLowerCase();
   if (/\b(dkim|spf|dmarc)=fail\b/.test(auth)) caution.push("The sender failed an authentication check (SPF, DKIM or DMARC).");
 
-  const link = mismatchedLink(html);
+  const link = mismatchedLink(fullHtml.slice(0, MAX_HTML_SCANNED));
   if (link) caution.push(`A link reads ${link.shown} but goes to ${link.real}.`);
 
   const reasons = [...high, ...caution];
@@ -278,7 +286,7 @@ export function isGatedAction(name: string, args: Record<string, unknown>, decla
   if (name === "apply_rules") return normalizeBoolean(args.dryRun, true) === false;
   if (name === "batch_email_action" || name === "apply_thread_action") {
     const action = typeof args.action === "string" ? args.action.trim() : "";
-    const destroys = DESTRUCTIVE_ACTIONS.has(action) || (action === "move" && isTrashPath(args.targetFolder));
+    const destroys = DESTRUCTIVE_ACTIONS.has(action) || ((action === "move" || action === "restore") && isTrashPath(args.targetFolder));
     return destroys && !(declared.has("dryRun") && normalizeBoolean(args.dryRun, false));
   }
   if (FLAG_TOOLS.has(name)) return addsDeletedFlag(args.flagsToAdd) && !(declared.has("dryRun") && normalizeBoolean(args.dryRun, false));

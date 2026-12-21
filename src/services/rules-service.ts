@@ -8,6 +8,7 @@ import { isFileNotFound, setAsideCorruptStore } from "../utils/corrupt-store.js"
 import { withFileLock } from "../utils/file-lock.js";
 import { InvalidArgumentError, isValidEmail } from "../utils/helpers.js";
 import { logger, type Logger } from "../utils/logger.js";
+import { isTrashPath } from "../utils/mail-security.js";
 import { addToday, usedToday, type DayCount } from "../utils/dates.js";
 
 // Mailbox rules for one account, the way Proton's own filters work but also on mail that is already there, with a
@@ -62,6 +63,7 @@ export interface MailRule {
   createdAt: string;
   /** When the rule was last switched on; only mail that arrived after it is forwarded or handled automatically. */
   activatedAt?: string;
+  forwardingActivatedAt?: string;
   /** The proposal this rule came from. */
   source?: string;
 }
@@ -143,7 +145,7 @@ export function ruleMatches(when: RuleWhen, email: EmailSummary, now: number): b
 
 /** True when a rule can run by itself on new mail: it neither trashes nor deletes. */
 export function runsAutomatically(actions: RuleThen): boolean {
-  return !actions.trash && !actions.delete;
+  return !actions.trash && !actions.delete && !isTrashPath(actions.moveTo);
 }
 
 export interface PlannedChange {
@@ -182,7 +184,8 @@ export function planChanges(
       if (!ruleMatches(rule.when, email, now)) continue;
       // Forwarding is only ever for mail that arrived after the rule was switched on, and by default only mail from people.
       if (rule.actions.forwardTo?.length) {
-        const fresh = !rule.activatedAt || arrival(email) >= Date.parse(rule.activatedAt);
+        const since = rule.forwardingActivatedAt ?? rule.activatedAt;
+        const fresh = since && Date.parse(email.internalDate ?? "") >= Date.parse(since);
         if (fresh && (rule.when.automated === true || email.isAutomated === false)) {
           change.forwardTo.push({ to: rule.actions.forwardTo, note: rule.actions.forwardNote, ruleId: rule.id });
         }
@@ -192,7 +195,7 @@ export function planChanges(
       if (rule.actions.label && !change.label.includes(rule.actions.label)) change.label.push(rule.actions.label);
       if (!change.disposition) {
         if (rule.actions.delete) change.disposition = { kind: "delete", ruleId: rule.id };
-        else if (rule.actions.trash) change.disposition = { kind: "trash", ruleId: rule.id };
+        else if (rule.actions.trash || isTrashPath(rule.actions.moveTo)) change.disposition = { kind: "trash", ruleId: rule.id };
         else if (rule.actions.moveTo) change.disposition = { kind: "move", target: rule.actions.moveTo, ruleId: rule.id };
         else if (rule.actions.archive) change.disposition = { kind: "archive", ruleId: rule.id };
       }
@@ -398,6 +401,10 @@ export function validateThen(raw: unknown, when: RuleWhen): RuleThen {
   }
   const dispositions = [actions.archive, actions.moveTo, actions.trash, actions.delete].filter(Boolean).length;
   if (dispositions > 1) throw new InvalidArgumentError("Choose only one of archive, moveTo, trash and delete.");
+  if (isTrashPath(actions.moveTo)) {
+    delete actions.moveTo;
+    actions.trash = true;
+  }
   if (!actions.markRead && !actions.label && !actions.forwardTo && dispositions === 0) throw new InvalidArgumentError("A rule needs an action: markRead, label, archive, moveTo, trash, delete or forwardTo.");
   if (actions.forwardNote && !actions.forwardTo) throw new InvalidArgumentError("actions.forwardNote needs actions.forwardTo.");
   if (actions.forwardTo && !when.from && !when.subjectContains && when.hasAttachment === undefined) {
@@ -470,6 +477,11 @@ export class RulesService {
         source: patch.source ?? existing?.source,
       };
       if (enabled && !existing?.enabled) rule.activatedAt = new Date(now).toISOString();
+      if (enabled && actions.forwardTo) {
+        const unchanged = existing?.enabled && canonical({ when: existing.when, actions: { forwardTo: existing.actions.forwardTo } })
+          === canonical({ when, actions: { forwardTo: actions.forwardTo } });
+        rule.forwardingActivatedAt = unchanged ? existing.forwardingActivatedAt ?? existing.activatedAt : new Date(now).toISOString();
+      }
       state.rules = existing ? state.rules.map((candidate) => (candidate.id === rule.id ? rule : candidate)) : [...state.rules, rule];
       if (rule.source) state.proposals = state.proposals.filter((proposal) => proposal.id !== rule.source);
       await this.save(state);

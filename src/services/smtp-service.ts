@@ -478,7 +478,7 @@ export class SMTPService {
     const signed = applySignature(input.body, sanitizedHtml, input.appendSignature);
     // The note this address adds to what it sends while an automatic reply is active (a mail that opts out of the
     // signature opts out of this too).
-    const note = input.appendSignature === false ? undefined : this.outgoingNoteProvider?.();
+    const note = (input.appendOutgoingNote ?? input.appendSignature) === false ? undefined : this.outgoingNoteProvider?.();
     const finalBody = note ? `${signed.body}\n\n${note}` : signed.body;
     const finalHtml = note && signed.htmlBody ? `${signed.htmlBody}<br><br>${escapeHtml(note).replace(/\n/g, "<br>")}` : signed.htmlBody;
 

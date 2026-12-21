@@ -72,22 +72,47 @@ export function splitCommand(command: string): string[] {
   return words;
 }
 
+const RASTER_SIGNATURES = [
+  Buffer.from("89504e470d0a1a0a", "hex"), // PNG
+  Buffer.from("ffd8ff", "hex"), // JPEG
+  Buffer.from("GIF87a"),
+  Buffer.from("GIF89a"),
+  Buffer.from("BM"),
+  Buffer.from("49492a00", "hex"), // little-endian TIFF
+  Buffer.from("4d4d002a", "hex"), // big-endian TIFF
+];
+
+function hasRasterSignature(bytes: Buffer): boolean {
+  return RASTER_SIGNATURES.some(signature => bytes.subarray(0, signature.length).equals(signature))
+    || (bytes.toString("latin1", 0, 4) === "RIFF" && bytes.toString("latin1", 8, 12) === "WEBP");
+}
+
 export async function runOcr(
   command: string,
   image: Buffer | Uint8Array,
   extension: string,
   options: { timeoutMs?: number; maxOutputBytes?: number } = {},
 ): Promise<{ text: string; truncated: boolean }> {
+  if (image.byteLength > OCR_MAX_IMAGE_BYTES) {
+    throw new OcrError(`the image is larger than ${OCR_MAX_IMAGE_BYTES / (1024 * 1024)} MB, the limit for OCR.`);
+  }
+  // Tesseract can interpret non-images as lists of local filenames. Validate a private
+  // copy of just this view before any await, then write exactly that copy.
+  const bytes = Buffer.from(image);
+  if (!hasRasterSignature(bytes)) {
+    throw new OcrError("the image is unreadable or has an unsupported raster signature.");
+  }
   const timeoutMs = options.timeoutMs ?? OCR_TIMEOUT_MS;
   const maxBuffer = options.maxOutputBytes ?? OCR_MAX_OUTPUT_BYTES;
   const [program, ...programArgs] = splitCommand(command);
   const dir = await mkdtemp(join(tmpdir(), "pmb-ocr-"));
   try {
     const file = join(dir, `image${extension}`);
-    await writeFile(file, image, { mode: 0o600 });
+    await writeFile(file, bytes, { mode: 0o600, flag: "wx" });
     return await new Promise((resolve, reject) => {
+      // cwd is the empty temp dir: tesseract reads an undecodable TIFF as a list of file names relative to it.
       // SIGKILL: a program that ignores SIGTERM must not keep the call hanging.
-      execFile(program, [...programArgs, file, "stdout"], { timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer, encoding: "utf8", windowsHide: true }, (error, stdout, stderr) => {
+      execFile(program, [...programArgs, file, "stdout"], { cwd: dir, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer, encoding: "utf8", windowsHide: true }, (error, stdout, stderr) => {
         if (!error) return resolve({ text: stdout.trim(), truncated: false });
         const code = (error as { code?: unknown }).code;
         // Past the output cap the program is stopped; what it printed so far is kept.

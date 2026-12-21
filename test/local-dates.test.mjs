@@ -53,7 +53,7 @@ const mail = (uid, at, overrides = {}) => ({
   id: `INBOX::1::${uid}`, folder: "INBOX", uid, seq: uid, messageId: `<${uid}@x>`, subject: `m${uid}`, references: [],
   from: [{ address: "alice@example.com" }], to: [{ address: "owner@example.com" }], cc: [], bcc: [], replyTo: [],
   date: at, internalDate: at, flags: [], isRead: false, isStarred: false, hasAttachments: false, attachments: [], labels: [],
-  isAutomated: false, preview: "", size: 1, ...overrides,
+  isAutomated: false, securityLevel: "ok", preview: "", size: 1, ...overrides,
 });
 
 test("a value with an offset is that instant; one without is the wall clock of the zone, across clock changes", () => {

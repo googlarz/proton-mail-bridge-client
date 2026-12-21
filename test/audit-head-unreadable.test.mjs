@@ -54,14 +54,18 @@ test("a directory in place of audit.head is reported, and record() keeps auditin
   });
 });
 
-test("an unreadable audit.head that can be replaced is repaired by the next record", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async () => {
+test("an unreadable audit.head stays unreadable across records until explicitly restored", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async () => {
   await withDir(async (dir) => {
     const service = new AuditService(config(dir));
     await record(service, 0);
     await chmod(join(dir, "audit.head"), 0o000);
     await record(service, 1);
     const verdict = await service.verify();
-    assert.equal(verdict.ok, true, verdict.detail);
-    assert.equal(verdict.headSeq, 2);
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.reason, "head-unreadable");
+    await chmod(join(dir, "audit.head"), 0o600);
+    const restored = await service.verify();
+    assert.equal(restored.ok, true, restored.detail);
+    assert.equal(restored.headSeq, 2);
   });
 });

@@ -1,3 +1,4 @@
+import { validDate } from "../utils/commitment-phrases.js";
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { readRegularFile } from "../utils/regular-file.js";
@@ -47,7 +48,10 @@ export class CommitmentService {
     const text = input.text.replace(/\s+/g, " ").trim();
     if (!text) throw new InvalidArgumentError("A commitment needs text.");
     if (input.direction !== "mine" && input.direction !== "theirs") throw new InvalidArgumentError('direction must be "mine" or "theirs".');
-    if (input.due !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(input.due)) throw new InvalidArgumentError("due must be a date like 2026-11-05.");
+    if (input.due !== undefined) {
+      const [year, month, day] = input.due.split("-").map(Number);
+      if (validDate(year, month, day) !== input.due) throw new InvalidArgumentError("due must be a date like 2026-11-05.");
+    }
     return this.withLock(async () => {
       const state = await this.load();
       const duplicate = state.items.find((item) => item.status === "open" && item.messageId && item.messageId === input.messageId && item.text === text.slice(0, 300));

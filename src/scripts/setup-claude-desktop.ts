@@ -20,6 +20,14 @@ const DEFAULT_SMTP_PORT = 1025;
 const DEFAULT_DATA_DIR = join(homedir(), ".proton-mail-bridge-client");
 const DEFAULT_ALLOWED_ACTIONS = "mark_read,mark_unread,star,unstar,archive,trash,restore";
 
+export const NEW_INSTALL_ENV = {
+  PROTONMAIL_MODE: "drafts",
+  PROTONMAIL_READ_ONLY: "false",
+  PROTONMAIL_ALLOW_SEND: "true",
+  PROTONMAIL_ALLOW_REMOTE_DRAFT_SYNC: "true",
+  PROTONMAIL_ALLOWED_ACTIONS: DEFAULT_ALLOWED_ACTIONS,
+};
+
 export interface WizardAnswers {
   username: string;
   password: string;
@@ -80,10 +88,6 @@ export function buildWizardEnv(answers: WizardAnswers, sourceEnv: NodeJS.Process
     PROTONMAIL_SYNC_INTERVAL_MINUTES: "5",
     PROTONMAIL_IDLE_WATCH: "true",
     PROTONMAIL_IDLE_MAX_SECONDS: "30",
-    PROTONMAIL_READ_ONLY: "false",
-    PROTONMAIL_ALLOW_SEND: "true",
-    PROTONMAIL_ALLOW_REMOTE_DRAFT_SYNC: "true",
-    PROTONMAIL_ALLOWED_ACTIONS: DEFAULT_ALLOWED_ACTIONS,
   };
 }
 
@@ -143,11 +147,15 @@ export async function promptSecret(
 ): Promise<string> {
   while (true) {
     write(`${message}: `);
+    // Muting the echo alone leaves the password available via Up at the next question.
+    const clearHistory = (history: string[]) => { history.length = 0; };
+    rl.on("history", clearHistory);
     mutable.setMuted(true);
     let answer: string;
     try {
       answer = (await rl.question("")).trim();
     } finally {
+      rl.off("history", clearHistory);
       mutable.setMuted(false);
     }
     // The Enter key's newline was swallowed with the echo.
@@ -318,7 +326,7 @@ export async function runClaudeDesktopSetupWizard(options: SetupWizardOptions = 
       smtpPort,
       dataDir,
     });
-    const result = await installClaudeDesktopConfig({ includeEnv: false, env: wizardEnv, newInstallEnv: { PROTONMAIL_MODE: "drafts" } });
+    const result = await installClaudeDesktopConfig({ includeEnv: false, env: wizardEnv, newInstallEnv: NEW_INSTALL_ENV });
 
     output.write("\nClaude Desktop setup complete.\n");
     output.write(`- Config written to: ${result.configPath}\n`);

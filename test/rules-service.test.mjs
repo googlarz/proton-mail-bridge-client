@@ -168,3 +168,29 @@ test("a forward is claimed once per rule and message, even when two services ask
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test("forwarding starts afresh on introduction, recipient edits and widened conditions", async () => {
+  await withService(async (service) => {
+    const { id } = await service.set({ name: "alice", when: { from: ["alice@example.com"] }, actions: { markRead: true } }, NOW - 5 * DAY);
+    for (const [i, patch] of [
+      { actions: { forwardTo: ["bob@example.org"] } },
+      { actions: { forwardTo: ["pat@example.org"] } },
+      { when: { from: ["*@example.com"] } },
+    ].entries()) {
+      const now = NOW + i * DAY;
+      const rule = await service.set({ id, ...patch }, now);
+      const plan = planChanges([rule], [mail({ internalDate: new Date(now - 1).toISOString() }), mail({ internalDate: new Date(now + 1).toISOString() })], now);
+      assert.deepEqual(plan.map((change) => change.forwardTo.length), [0, 1]);
+    }
+  });
+});
+
+test("moveTo Trash is a manual trash operation even for legacy rules", async () => {
+  await withService(async (service) => {
+    const actions = { moveTo: "/INBOX.Trash/" };
+    const rule = await service.set({ name: "bin", when: { unread: true }, actions }, NOW);
+    assert.deepEqual(rule.actions, { trash: true });
+    assert.equal(runsAutomatically(actions), false);
+    assert.equal(planChanges([{ ...rule, actions }], [mail()], NOW)[0].disposition.kind, "trash");
+  });
+});

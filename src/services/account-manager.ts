@@ -186,9 +186,8 @@ function buildAccountBundle(
         });
         await audit("autoresponder_draft", reply);
       },
-      isKnownContact: async (address) => (await localIndexService.search({ from: account.address, to: address, limit: 1 })).emails.length > 0,
-      hasAnsweredSince: async (address, sinceIso) =>
-        (await localIndexService.search({ from: account.address, to: address, dateFrom: sinceIso, limit: 1 })).emails.length > 0,
+      isKnownContact: (address) => localIndexService.hasSentTo(ownAddresses, address),
+      hasAnsweredSince: (address, sinceIso) => localIndexService.hasSentTo(ownAddresses, address, sinceIso),
       contactTags: (address) => contactService.tagsFor(address),
       styleProfile: () => readStyleProfile(join(config.dataDir, "style-profile.json")),
     };

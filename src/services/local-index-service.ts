@@ -97,6 +97,7 @@ type MessageRow = {
   attachment_text: string | null;
   labels_json: string;
   is_automated: number | null;
+  security_level: EmailSummary["securityLevel"] | null;
   delivered_to: string | null;
 };
 
@@ -517,6 +518,27 @@ function locationScore(location: { email: EmailSummary; folder?: FolderInfo }): 
   return score;
 }
 
+export function summarizeThread(id: string, sortedMessages: MailboxMessage[]): ThreadSummary {
+  const latest = newestEmail(sortedMessages);
+  const normalizedLabels = new Set<string>();
+  for (const message of sortedMessages) {
+    for (const label of message.normalizedLabels) {
+      normalizedLabels.add(label);
+    }
+  }
+
+  return {
+    id,
+    subject: latest ? normalizeSubjectForThread(latest.subject) : "(no subject)",
+    messageCount: sortedMessages.length,
+    unreadCount: sortedMessages.filter((message) => !message.isRead).length,
+    latestDate: latest?.internalDate || latest?.date,
+    participants: uniqueParticipants(sortedMessages),
+    normalizedLabels: [...normalizedLabels].sort((left, right) => left.localeCompare(right)),
+    messageIds: sortedMessages.map((message) => message.primaryEmailId),
+  };
+}
+
 function uniqueParticipants(messages: EmailSummary[]): MailboxMessage["from"] {
   const seen = new Set<string>();
   const participants: MailboxMessage["from"] = [];
@@ -883,6 +905,39 @@ export class LocalIndexService {
       ).count,
     );
     return { storedMessageCount, dedupedMessageCount, byFolder };
+  }
+
+  async hasSentTo(ownAddresses: string[], address: string, since?: string): Promise<boolean> {
+    const db = await this.ensureDb();
+    const owners = ownAddresses.map((owner) => owner.trim().toLowerCase());
+    const recipient = address.trim().toLowerCase();
+    if (!recipient || !owners.length) return false;
+    // A folder listing alone (or an old snapshot outside the current sync set) cannot
+    // rule out a reply. The autoresponder defers on lookup failure. Keep the undated
+    // known-contact query independent of the current auto-sync configuration.
+    if (since !== undefined) {
+      const paths = (this.config.runtime?.autoSyncFolder ?? "INBOX,Sent").split(",").map(path => path.trim());
+      // With periodic sync disabled, a manual sync can index Sent independently.
+      const sent = db.prepare(`
+        SELECT path FROM folders WHERE special_use = '\\Sent' AND last_indexed_at IS NOT NULL
+      `).all() as Array<{ path: string }>;
+      const indexed = sent.some(({ path }) => this.config.autoSync === false || paths.includes(path));
+      if (!indexed) throw new Error("Cannot check for an existing reply without an indexed Sent folder in the auto-sync list.");
+    }
+    // The Sent folder and IMAP timestamp, not sender-controlled display names or the Date header.
+    return Boolean(db.prepare(`
+      SELECT 1 FROM messages m JOIN folders f ON m.folder = f.path
+      WHERE f.special_use = '\\Sent'
+        AND julianday(m.internal_date) BETWEEN julianday(?) AND julianday(?)
+        AND json_array_length(m.from_json) = 1
+        AND lower(trim(json_extract(m.from_json, '$[0].address'))) IN (SELECT value FROM json_each(?))
+        AND EXISTS (
+          SELECT 1 FROM json_each(m.to_json) WHERE lower(trim(json_extract(value, '$.address'))) = ?
+          UNION ALL SELECT 1 FROM json_each(m.cc_json) WHERE lower(trim(json_extract(value, '$.address'))) = ?
+          UNION ALL SELECT 1 FROM json_each(m.bcc_json) WHERE lower(trim(json_extract(value, '$.address'))) = ?
+        )
+      LIMIT 1
+    `).get(since ?? "1970-01-01", new Date().toISOString(), JSON.stringify(owners), recipient, recipient, recipient));
   }
 
   async search(filters: SearchEmailsInput): Promise<{
@@ -2041,12 +2096,12 @@ export class LocalIndexService {
         email_id, folder, uid, seq, message_id, in_reply_to, references_json, thread_id, subject,
         from_json, to_json, cc_json, bcc_json, reply_to_json, date, internal_date,
         is_read, is_starred, flags_json, size, preview, has_attachments, attachments_json, attachment_text, labels_json,
-        is_automated, delivered_to
+        is_automated, security_level, delivered_to
       ) VALUES (
         @email_id, @folder, @uid, @seq, @message_id, @in_reply_to, @references_json, @thread_id, @subject,
         @from_json, @to_json, @cc_json, @bcc_json, @reply_to_json, @date, @internal_date,
         @is_read, @is_starred, @flags_json, @size, @preview, @has_attachments, @attachments_json, @attachment_text, @labels_json,
-        @is_automated, @delivered_to
+        @is_automated, @security_level, @delivered_to
       )
       ON CONFLICT(email_id) DO UPDATE SET
         folder = excluded.folder,
@@ -2079,6 +2134,7 @@ export class LocalIndexService {
         labels_json = excluded.labels_json,
         -- Same reasoning: a flags-only refresh fetches no headers, so is_automated arrives
         -- NULL; the headers of a fixed UID never change, so keeping the stored verdict is safe.
+        security_level = COALESCE(excluded.security_level, messages.security_level),
         is_automated = COALESCE(excluded.is_automated, messages.is_automated),
         delivered_to = COALESCE(excluded.delivered_to, messages.delivered_to)
       RETURNING preview, attachment_text
@@ -2371,6 +2427,7 @@ export class LocalIndexService {
           attachments_json: JSON.stringify(email.attachments),
           attachment_text: email.attachmentText ?? legacyAttachmentText,
           labels_json: JSON.stringify(email.labels),
+          security_level: email.securityLevel ?? null,
           is_automated: email.isAutomated === undefined ? null : email.isAutomated ? 1 : 0,
           delivered_to: email.deliveredTo ?? null,
         }) as { preview: string | null; attachment_text: string | null };
@@ -2637,6 +2694,7 @@ export class LocalIndexService {
         attachment_text TEXT,
         labels_json TEXT NOT NULL,
         is_automated INTEGER,
+        security_level TEXT,
         delivered_to TEXT
       );
 
@@ -2704,6 +2762,7 @@ export class LocalIndexService {
     if (!columns.has("attachment_text")) {
       db.exec(`ALTER TABLE messages ADD COLUMN attachment_text TEXT`);
     }
+    if (!columns.has("security_level")) db.exec(`ALTER TABLE messages ADD COLUMN security_level TEXT`);
     // Nullable on purpose: existing rows read back as NULL (= isAutomated undefined) so the
     // actionable-thread scorer falls back to the sender regex for them instead of treating
     // every pre-migration message as human. A full re-sync backfills the real value.
@@ -3386,6 +3445,7 @@ export class LocalIndexService {
       attachments: safeJsonArray(row.attachments_json),
       attachmentText: row.attachment_text ?? undefined,
       labels: safeJsonArray(row.labels_json),
+      securityLevel: row.security_level ?? undefined,
       isAutomated: row.is_automated === null || row.is_automated === undefined ? undefined : Boolean(row.is_automated),
       deliveredTo: row.delivered_to ?? undefined,
     };
@@ -3508,24 +3568,7 @@ export class LocalIndexService {
           })
           .map((entry) => entry.message);
 
-        const latest = newestEmail(sortedMessages);
-        const normalizedLabels = new Set<string>();
-        for (const message of sortedMessages) {
-          for (const label of message.normalizedLabels) {
-            normalizedLabels.add(label);
-          }
-        }
-
-        const summary: ThreadSummary = {
-          id,
-          subject: latest ? normalizeSubjectForThread(latest.subject) : "(no subject)",
-          messageCount: sortedMessages.length,
-          unreadCount: sortedMessages.filter((message) => !message.isRead).length,
-          latestDate: latest?.internalDate || latest?.date,
-          participants: uniqueParticipants(sortedMessages),
-          normalizedLabels: [...normalizedLabels].sort((left, right) => left.localeCompare(right)),
-          messageIds: sortedMessages.map((message) => message.primaryEmailId),
-        };
+        const summary = summarizeThread(id, sortedMessages);
 
         if (!includeMessages) {
           return summary;

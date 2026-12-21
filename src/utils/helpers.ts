@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { sep as pathSeparator } from "node:path";
+import { sep as pathSeparator, win32 } from "node:path";
 import { cleanContactText } from "./contact-text.js";
 import type { MessageAddressObject, MessageStructureObject } from "imapflow";
 import TurndownService from "turndown";
@@ -1128,6 +1128,10 @@ export function sanitizeFileName(filename?: string, fallback = "attachment"): st
 // Whether `child` is `parent` or lies below it. Appending the separator to a parent that already ends in one
 // (a filesystem root: "/" or "C:\\") would give "//" and refuse every path.
 export function isPathInside(parent: string, child: string, separator: string = pathSeparator): boolean {
+  if (separator === "\\") {
+    const path = win32.relative(parent, child);
+    return path !== ".." && !path.startsWith("..\\") && !win32.isAbsolute(path);
+  }
   if (child === parent) return true;
   return child.startsWith(parent.endsWith(separator) ? parent : parent + separator);
 }

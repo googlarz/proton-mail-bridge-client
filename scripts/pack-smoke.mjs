@@ -10,6 +10,7 @@
 //
 // Needs `npm run build` to have run. No Proton Bridge and no credentials: the server starts with dummy
 // settings, read-only, with background work off, and only tools that touch local state are called.
+import { npmCommand } from "./npm-command.mjs";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,7 +20,6 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 const MIN_TOOLS = 80;
 const REQUIRED_TOOLS = ["send_email", "search_emails", "search_indexed_emails", "get_index_status", "run_doctor"];
 const tmp = mkdtempSync(join(tmpdir(), "pack-smoke-"));
@@ -36,8 +36,8 @@ function fail(message) {
 
 function run(command, args, cwd) {
   try {
-    // npm.cmd cannot be spawned without a shell on Windows; node itself can (and its path may contain spaces).
-    return execFileSync(command, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], shell: command.endsWith(".cmd") });
+    const [executable, argv] = command === "npm" ? npmCommand(command, args) : [command, args];
+    return execFileSync(executable, argv, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   } catch (error) {
     fail(`\`${command} ${args.join(" ")}\` exited ${error.status}\n${error.stdout ?? ""}${error.stderr ?? ""}`);
   }
@@ -52,13 +52,13 @@ async function main() {
   mkdirSync(packDir);
   mkdirSync(project);
 
-  run(npm, ["pack", "--pack-destination", packDir], root);
-  const tarball = readdirSync(packDir).find((name) => name.endsWith(".tgz"));
+  if (!process.argv[2]) run("npm", ["pack", "--pack-destination", packDir], root);
+  const tarball = process.argv[2] ?? readdirSync(packDir).find((name) => name.endsWith(".tgz"));
   if (!tarball) fail("npm pack produced no tarball");
 
-  run(npm, ["init", "-y"], project);
+  run("npm", ["init", "-y"], project);
   // Production dependencies only, scripts enabled: what `npm install proton-mail-bridge-client` does.
-  run(npm, ["install", "--omit=dev", "--no-audit", "--no-fund", join(packDir, tarball)], project);
+  run("npm", ["install", "--omit=dev", "--no-audit", "--no-fund", process.argv[2] ? resolve(tarball) : join(packDir, tarball)], project);
 
   const installed = join(project, "node_modules", pkg.name);
   const installedPkg = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
@@ -86,8 +86,8 @@ async function main() {
     stderr: "pipe",
     env: {
       PATH: process.env.PATH ?? "",
-      HOME: process.env.HOME ?? tmp,
-      USERPROFILE: process.env.USERPROFILE ?? tmp,
+      HOME: tmp,
+      USERPROFILE: tmp,
       SystemRoot: process.env.SystemRoot ?? "",
       PROTONMAIL_USERNAME: "smoke@example.com",
       PROTONMAIL_PASSWORD: "not-a-real-password",
@@ -121,9 +121,10 @@ async function main() {
 
     // The installed server started with no login at all (how a registry or a fresh client inspects it) still
     // lists its tools and refuses a call with a message, instead of exiting and leaving only "Connection closed".
+    const [entry] = JSON.parse(readFileSync(join(root, "server.json"), "utf8")).packages;
     const bareTransport = new StdioClientTransport({
       command: process.execPath,
-      args: [join(installed, installedPkg.bin["proton-mail-bridge-mcp"])],
+      args: [join(installed, installedPkg.bin[entry.identifier]), ...entry.packageArguments.map((arg) => arg.value)],
       cwd: project,
       stderr: "pipe",
       env: { PATH: process.env.PATH ?? "", HOME: join(tmp, "bare-home"), USERPROFILE: join(tmp, "bare-home"), SystemRoot: process.env.SystemRoot ?? "" },

@@ -160,6 +160,7 @@ export interface SendEmailInput {
   requestReadReceipt?: boolean;
   /** Append PROTONMAIL_SIGNATURE (if configured) to the body. Defaults to true. */
   appendSignature?: boolean;
+  appendOutgoingNote?: boolean;
   /** A calendar message sent as an alternative part of the mail (an answer to an invitation uses method REPLY). */
   icalEvent?: { method: string; content: string };
   /** Extra headers, for example Auto-Submitted on an automatic reply. */
@@ -216,6 +217,8 @@ export interface EmailSummary {
   // the headers were not captured for this message (indexed before capture existed, or
   // fetched via a path without header data), so callers must fall back rather than assume.
   isAutomated?: boolean;
+  /** Assessment of the full parsed message. Missing on old rows and metadata-only fetches. */
+  securityLevel?: import("../utils/mail-security.js").SecurityLevel;
   // Which of the account's own addresses/aliases this message was actually delivered to
   // (from the Delivered-To header), for accounts with more than one address on the same
   // Proton Bridge login — all of which land in the same IMAP mailbox with no other way

@@ -752,7 +752,7 @@ function createThreadFakeClient(state) {
     },
     async messageMove() {
       state.moveCalled = true;
-      return { path: "INBOX", destination: "Archive" };
+      return { path: "INBOX", destination: "Archive", uidMap: new Map([[42, 43]]) };
     },
   };
 }

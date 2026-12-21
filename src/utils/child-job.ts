@@ -184,9 +184,9 @@ export class JobSlots {
   ) {}
 
   /** Runs `work` when a slot is free; `busy` makes the error for a full queue. */
-  async run<T>(work: () => Promise<T>, busy: () => Error): Promise<T> {
+  async run<T>(work: () => Promise<T>, busy: () => Error, noQueue = false): Promise<T> {
     if (this.running >= this.max) {
-      if (this.waiting.length >= this.maxQueued) throw busy();
+      if (noQueue || this.waiting.length >= this.maxQueued) throw busy();
       // A finishing job hands its slot straight to the next one, so `running` stays at the limit.
       await new Promise<void>((resolve) => this.waiting.push(resolve));
     } else {

@@ -65,3 +65,18 @@ test("readline takes over the terminal whenever stdin is one, even when stdout i
   assert.equal(readlineTerminalMode({ isTTY: false }), false);
   assert.equal(readlineTerminalMode({}), false);
 });
+
+test("M1 Up at the next question cannot recall the password", async () => {
+  const { input, rl, mutable, sink } = session();
+  try {
+    const secret = promptSecret(rl, mutable, "Password", "", () => {});
+    input.write("hidden-value\r");
+    assert.equal(await secret, "hidden-value");
+    const next = rl.question("Defaults? ");
+    input.write("\x1b[A\r");
+    assert.equal(await next, "");
+    assert.doesNotMatch(sink.text(), /hidden-value/);
+  } finally {
+    rl.close();
+  }
+});

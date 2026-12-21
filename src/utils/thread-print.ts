@@ -104,6 +104,8 @@ export async function assemblePrintableThread(
   read: (emailId: string) => Promise<LoadedMessage>,
   { locate, limits = THREAD_PRINT_LIMITS }: { locate?: LocateCopies; limits?: typeof THREAD_PRINT_LIMITS } = {},
 ): Promise<{ messages: PrintableMessage[]; notices: string[] }> {
+  let bytes = weight(requested);
+  if (bytes > limits.bytes) throw new Error("The requested message exceeds the thread print size limit.");
   let own = candidates.findIndex((candidate) => candidate.copies.some((copy) => copy.emailId === requestedId));
   const requestedMessageId = normalizeMessageId(requested.parsed.messageId);
   if (own === -1 && requestedMessageId) own = candidates.findIndex((candidate) => candidate.messageId === requestedMessageId);
@@ -115,14 +117,15 @@ export async function assemblePrintableThread(
   const leftOut = new Map<ExcludedFolderKind, number>();
   let failed = 0;
   let overLimit = 0;
-  let reads = 0;
-  let bytes = weight(requested);
+  let reads = 1; // The requested copy was loaded by the caller.
   let full = false;
 
   // Where a copy seen only through a view really lives: the copy with the same content in a real folder.
   const homeOf = async (message: LoadedMessage, key: string): Promise<ThreadCopy | undefined> => {
-    if (!locate || !message.parsed.messageId) return undefined;
+    if (!locate || !message.parsed.messageId || reads >= limits.reads) return undefined;
     for await (const copy of locate(message.parsed.messageId)) {
+      if (reads >= limits.reads) break;
+      reads++;
       try {
         if (fingerprint(await read(copy.emailId)) === key) return copy;
       } catch {
@@ -147,11 +150,11 @@ export async function assemblePrintableThread(
     const others = candidates[position].copies.filter((copy) => copy.emailId !== requestedId);
     const excluded = new Set<ExcludedFolderKind>();
     // The requested message's Spam, Trash and Drafts copies are read too: one with the same content is where it is.
-    const unread = position === own ? [] : others.filter((copy) => copy.excluded);
-    for (const copy of unread) excluded.add(copy.excluded as ExcludedFolderKind);
-    // Beside a Spam, Trash or Drafts copy, an All Mail or label view may well be that very copy: not read.
+    if (position !== own) for (const copy of others) if (copy.excluded) excluded.add(copy.excluded);
+    // A Message-ID alone cannot tell whether the virtual view is the excluded copy.
+    const compareExcluded = position === own || others.some((copy) => copy.virtual);
     const wanted = others
-      .filter((copy) => position === own || (!copy.excluded && !(copy.virtual && unread.length > 0)))
+      .filter((copy) => compareExcluded || !copy.excluded)
       .sort((left, right) => Number(left.virtual) - Number(right.virtual));
     for (const copy of wanted) {
       full ||= reads >= limits.reads;
@@ -174,7 +177,8 @@ export async function assemblePrintableThread(
         same.home ||= !copy.virtual;
       } else if (copy.excluded) {
         excluded.add(copy.excluded);
-      } else if (dropped.has(key)) {
+        dropped.add(key);
+      } else if (copy.virtual && dropped.has(key)) {
         // Another view of a copy already found in an excluded folder.
       } else if (printed.length >= limits.messages || bytes + weight(message) > limits.bytes) {
         full = true;

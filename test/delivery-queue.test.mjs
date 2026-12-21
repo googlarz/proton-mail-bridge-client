@@ -577,3 +577,31 @@ test("a send that fails outright (not a timeout) still returns its draft to 'dra
     assert.equal((await store.getDraft(draft.id)).status, "draft");
   });
 });
+
+test("failed queue startup retries recovery before delivery and stop cancels retries", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withTempDir(async (dataDir) => {
+    const queue = new DeliveryQueueService(createConfig(dataDir), fakeSmtp());
+    let attempts = 0;
+    let checks = 0;
+    queue.recoverInterruptedSends = async () => {
+      if (++attempts !== 2) throw new Error("lock timeout");
+    };
+    queue.checkDue = async () => { checks++; };
+    await assert.rejects(queue.start(), /lock timeout/);
+    assert.equal(checks, 0);
+    const status = queue.getStatus?.();
+    t.mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.equal(attempts, 2);
+    assert.equal(checks, 1);
+    assert.equal(status, "retrying");
+    assert.equal(queue.getStatus(), "running");
+    queue.stop();
+    await assert.rejects(queue.start(), /lock timeout/);
+    queue.stop();
+    t.mock.timers.tick(60000);
+    assert.equal(attempts, 3);
+    assert.equal(checks, 1);
+  });
+});

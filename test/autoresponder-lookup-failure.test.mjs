@@ -16,14 +16,14 @@ function mail(overrides = {}) {
     id: "INBOX::1", folder: "INBOX", uid: 1, seq: 1, messageId: "<m1@x>", subject: "Question", references: [],
     from: [{ address: "alice@example.com", name: "Alice Kowalska" }], to: [{ address: "owner@example.com" }], cc: [], bcc: [], replyTo: [],
     date: "2026-12-24T11:00:00Z", internalDate: "2026-12-24T11:00:00Z", isRead: false, isStarred: false, flags: [],
-    hasAttachments: false, attachments: [], labels: [], isAutomated: false, ...overrides,
+    hasAttachments: false, attachments: [], labels: [], isAutomated: false, securityLevel: "ok", ...overrides,
   };
 }
 
 async function withService(fn) {
   const dir = await mkdtemp(join(tmpdir(), "autoresponder-lookup-"));
   const service = new AutoresponderService({ dataDir: dir });
-  try { await fn(service); } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+  try { await fn(service, dir); } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 }
 
 const collect = () => {
@@ -141,4 +141,28 @@ test("a subject taken from a message is never read as a replacement pattern", ()
     assert.equal(replySubject({ subject: "Re: {subject}" }, hostile), `Re: ${hostile}`);
     assert.equal(replySubject({ subject: "Re: {subject}" }, hostile, mail(), "en"), `Re: ${hostile}`);
   }
+});
+
+test("a listed but unindexed Sent folder defers the reply until Sent is synced", async () => {
+  await withService(async (service, dir) => {
+    const { LocalIndexService } = await import("../dist/services/local-index-service.js");
+    const config = { dataDir: dir, autoSync: true, smtp: { username: OWN[0] }, runtime: { autoSyncFolder: "INBOX,All Mail" } };
+    const index = new LocalIndexService(config);
+    try {
+      const folders = ["INBOX", "All Mail", "Sent"].map(path => ({ path, name: path, delimiter: "/", flags: [], specialUse: path === "Sent" ? "\\Sent" : undefined }));
+      const snapshot = paths => index.recordSnapshot({ folders, emails: [], syncedAt: new Date().toISOString(), folderStats: paths.map(folder => ({ folder, fetched: 0 })) });
+      await snapshot(["INBOX", "All Mail"]);
+      await service.set({ enabled: true, body: "Away." }, ENABLED_AT);
+      const { deps, sent } = collect();
+      deps.hasAnsweredSince = (address, since) => index.hasSentTo(OWN, address, since);
+      const processMail = () => service.process([mail()], OWN, deps, NOW);
+      assert.deepEqual((await processMail()).skipped, [{ id: "INBOX::1", reason: "lookup-failed" }]);
+      assert.equal(sent.length, 0);
+      await snapshot(["Sent"]);
+      assert.equal((await processMail()).skipped[0].reason, "lookup-failed", "a previous Sent sync alone can go stale");
+      config.runtime.autoSyncFolder = "INBOX,Sent";
+      await processMail();
+      assert.equal(sent.length, 1);
+    } finally { await index.close(); }
+  });
 });

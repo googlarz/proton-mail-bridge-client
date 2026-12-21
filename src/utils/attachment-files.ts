@@ -3,7 +3,7 @@
 // symbolic link anywhere below it, only regular files, never the server's own data directory. Sizes are checked on the opened
 // file BEFORE a byte is read, so a huge file is refused without loading it.
 
-import { constants, type Stats } from "node:fs";
+import { constants, realpathSync, type Stats } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -74,8 +74,8 @@ export function parseAttachmentPaths(value: unknown): AttachmentFileSpec[] {
   if (value.length > MAX_ATTACHMENT_FILES) throw invalid(`attachmentPaths lists ${value.length} files; at most ${MAX_ATTACHMENT_FILES} may be attached in one call.`);
   return value.map((item, index) => {
     const entry = typeof item === "string" ? { path: item } : item && typeof item === "object" && !Array.isArray(item) ? (item as Record<string, unknown>) : undefined;
-    const path = typeof entry?.path === "string" ? entry.path.trim() : "";
-    if (!path) throw invalid(`attachmentPaths[${index}] must be a file path (a string, or an object with a path).`);
+    const path = typeof entry?.path === "string" ? entry.path : "";
+    if (!path.trim()) throw invalid(`attachmentPaths[${index}] must be a file path (a string, or an object with a path).`);
     if (path.includes("\0")) throw invalid(`attachmentPaths[${index}] contains a NUL character.`);
     const filename = typeof entry?.filename === "string" && entry.filename.trim() ? entry.filename.trim() : undefined;
     const contentType = typeof entry?.contentType === "string" && entry.contentType.trim() ? entry.contentType.trim() : undefined;
@@ -126,8 +126,17 @@ export function assertAttachmentBudget(items: readonly SizedAttachment[], maxByt
   );
 }
 
+export function normalizeAttachmentBase64(content: string): string {
+  const clean = content.replace(/[ \t\r\n]/g, "");
+  if (clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) {
+    throw invalid("Attachment content must be valid base64 with correct padding.");
+  }
+  return clean;
+}
+
+// New input is validated in args.ts. Older drafts can omit padding or contain line breaks.
 export const sizedBase64 = (attachments: readonly EmailAttachmentInput[]): SizedAttachment[] =>
-  attachments.map((attachment) => ({ name: attachment.filename, bytes: Buffer.byteLength(attachment.content, "base64"), sourcePath: attachment.sourcePath }));
+  attachments.map((attachment) => ({ name: attachment.filename, bytes: Buffer.byteLength(attachment.content.replace(/[ \t\r\n]/g, ""), "base64"), sourcePath: attachment.sourcePath }));
 
 /** The size policy for base64 attachments already in hand (given by the caller, taken from a forwarded message, or stored in a draft). */
 export function assertAttachmentsWithinLimit(config: AttachmentFileConfig, attachments: readonly EmailAttachmentInput[]): void {
@@ -154,6 +163,7 @@ function notAllowed(spec: AttachmentFileSpec, why: string): McpError {
 
 interface OpenedFile extends AttachmentFileInfo {
   handle: FileHandle;
+  mtimeMs: number;
 }
 
 // Opens one file for reading after every check. The path is walked below the real allowed directory one component at a time
@@ -208,7 +218,7 @@ async function openAttachmentFile(spec: AttachmentFileSpec, allowDir: string, se
     const after = await realpath(current).catch(() => undefined);
     if (!after || !isPathInside(realDir, after, sep)) throw notAllowed(spec, "changed while it was being opened.");
     const filename = sanitizeFileName(spec.filename ?? basename(current), "attachment");
-    return { path: current, filename, contentType: spec.contentType ?? contentTypeForFile(filename), size: info.size, handle };
+    return { path: after, filename, contentType: spec.contentType ?? contentTypeForFile(filename), size: info.size, mtimeMs: info.mtimeMs, handle };
   } catch (error) {
     await handle.close();
     throw error;
@@ -224,7 +234,25 @@ async function readWhole(file: OpenedFile): Promise<Buffer> {
     offset += bytesRead;
   }
   if (offset !== file.size) throw invalid(`attachmentPaths: "${file.path}" became shorter while it was being read.`);
+  const after = await file.handle.stat();
+  if (after.size !== file.size || after.mtimeMs !== file.mtimeMs) throw invalid(`attachmentPaths: "${file.path}" changed while it was being read.`);
   return buffer;
+}
+
+function keepUnreplaced<T extends { sourcePath?: string }>(existing: readonly T[], paths: readonly string[]): T[] {
+  const fresh = new Set(paths);
+  const folded = new Set(paths.map((path) => path.toLowerCase()));
+  return existing.filter(({ sourcePath }) => {
+    if (!sourcePath) return true;
+    if (fresh.has(sourcePath)) return false;
+    // Older drafts kept the requested spelling. Confirm aliases on disk so a.txt and A.txt can still be distinct.
+    if (!folded.has(sourcePath.toLowerCase())) return true;
+    try {
+      return !fresh.has(realpathSync.native(sourcePath));
+    } catch {
+      return true;
+    }
+  });
 }
 
 /**
@@ -243,18 +271,24 @@ export async function loadAttachmentFiles(
   try {
     for (const spec of specs) opened.push(await openAttachmentFile(spec, allowDir, config));
     // A copy of a file that is being attached again replaces the old one: it is not counted twice.
-    const again = new Set(opened.map((file) => file.path));
-    const kept = (options.existing ?? []).filter((item) => !item.sourcePath || !again.has(item.sourcePath));
+    const kept = keepUnreplaced(options.existing ?? [], opened.map((file) => file.path));
     assertAttachmentBudget([...kept, ...opened.map((file) => ({ name: file.filename, bytes: file.size }))], attachmentLimit(config), config.runtime?.driveFolder);
     const result: Array<AttachmentFileInfo & { content?: string }> = [];
     for (const file of opened) {
-      const { handle, ...info } = file;
+      const { handle, mtimeMs, ...info } = file;
       result.push(options.read ? { ...info, content: (await readWhole(file)).toString("base64") } : info);
     }
     return result;
   } finally {
     await Promise.all(opened.map((file) => file.handle.close().catch(() => undefined)));
   }
+}
+
+export function mergeAttachmentFiles(config: AttachmentFileConfig, existing: readonly EmailAttachmentInput[], files: readonly EmailAttachmentInput[]): EmailAttachmentInput[] {
+  const kept = keepUnreplaced(existing, files.flatMap((file) => file.sourcePath ? [file.sourcePath] : []));
+  const all = [...kept, ...files];
+  assertAttachmentsWithinLimit(config, all);
+  return all;
 }
 
 /** Files of attachmentPaths as message attachments, checked together with those already given. */

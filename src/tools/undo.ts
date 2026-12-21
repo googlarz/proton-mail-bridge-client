@@ -134,9 +134,10 @@ async function undoItem(bundle: AccountBundle, work: JournalItem, confirmed: boo
   if (work.labelsAdded?.length) {
     ensureMailboxWriteAllowed(runtime);
     const outcome = await imap.updateMessageLabels(work.emailId, [], work.labelsAdded);
-    if (outcome.notFound.length) {
-      work.labelsAdded = outcome.notFound;
-      throw new Error(`could not take the label off: ${outcome.notFound.join(", ")}`);
+    const remaining = [...outcome.notFound, ...(outcome.failedLabels ?? [])];
+    if (remaining.length) {
+      work.labelsAdded = remaining;
+      throw new Error(`could not take the label off: ${remaining.join(", ")}`);
     }
     delete work.labelsAdded;
   }

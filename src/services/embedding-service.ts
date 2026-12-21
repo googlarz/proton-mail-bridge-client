@@ -67,15 +67,15 @@ export function checkEmbeddingsEndpoint(raw: string, allowRemote: boolean): { ur
   try {
     url = new URL(raw);
   } catch {
-    throw new Error(`PROTONMAIL_EMBEDDINGS_URL is not a valid URL: ${raw}`);
+    throw new Error("PROTONMAIL_EMBEDDINGS_URL is not a valid URL");
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new Error(`PROTONMAIL_EMBEDDINGS_URL must be an http:// or https:// URL, got: ${raw}`);
+    throw new Error("PROTONMAIL_EMBEDDINGS_URL must be an http:// or https:// URL");
   }
   url.pathname = trimSlashes(url.pathname, false);
   const api = url.pathname.endsWith("/api/embed") ? "ollama" : url.pathname.endsWith("/embeddings") ? "openai" : undefined;
   if (!api) {
-    throw new Error(`PROTONMAIL_EMBEDDINGS_URL must end with /api/embed (Ollama) or /v1/embeddings (OpenAI-compatible), got: ${raw}`);
+    throw new Error("PROTONMAIL_EMBEDDINGS_URL must end with /api/embed (Ollama) or /v1/embeddings (OpenAI-compatible)");
   }
   if (!allowRemote && !isLocalBridgeHost(url.hostname.replace(/^\[|\]$/g, ""))) {
     throw new Error(
@@ -213,11 +213,11 @@ export class EmbeddingService {
     private readonly maxVectors = MAX_VECTORS,
   ) {
     this.path = join(dataDir, "mail-embeddings.bin");
-    let label = config.url;
+    let label = "(invalid URL)";
     try {
       // The configuration normally passed this check already; it is repeated so no path sends mail text without it.
       const checked = new URL(checkEmbeddingsEndpoint(config.url, config.allowRemote).url);
-      label = `${checked.origin}${checked.pathname}`;
+      label = checked.origin + (checked.pathname === "/api/embed" || checked.pathname === "/v1/embeddings" ? checked.pathname : "");
     } catch (error) {
       this.configError = error instanceof Error ? error.message : String(error);
     }
@@ -240,12 +240,12 @@ export class EmbeddingService {
         redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
       });
-    } catch (error) {
-      throw new EmbeddingError(`the embedding endpoint ${this.endpointLabel} did not answer (${describe(error)})`);
+    } catch {
+      throw new EmbeddingError(`the embedding endpoint ${this.endpointLabel} did not answer`);
     }
     if (!response.ok) {
-      const detail = (await response.text().catch(() => "")).slice(0, 200).trim();
-      throw new EmbeddingError(`the embedding endpoint ${this.endpointLabel} answered HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+      await response.body?.cancel().catch(() => undefined);
+      throw new EmbeddingError(`the embedding endpoint ${this.endpointLabel} answered HTTP ${response.status}`);
     }
     const body = await this.readJson(response);
     const raw =

@@ -22,7 +22,7 @@ function configFor(dir, port, runtimeOverrides = {}) {
   return {
     smtp, imap, dataDir: dir, debug: false, cacheEnabled: true, analyticsEnabled: true, autoSync: true, syncInterval: 5,
     accounts: [{ address: ADDRESS, slug: slugifyAccountAddress(ADDRESS), imap, smtp, dataDir: dir }],
-    runtime: { readOnly: false, allowSend: true, allowRemoteDraftSync: true, allowedActions: [], startupSync: false, autoSyncFolder: "INBOX",
+    runtime: { readOnly: false, allowSend: true, allowRemoteDraftSync: true, allowedActions: [], startupSync: false, autoSyncFolder: "INBOX,Sent",
       autoSyncFull: false, autoSyncLimitPerFolder: 50, idleWatchEnabled: false, idleMaxSeconds: 30, confirmDestructive: true,
       allowEmptyFolder: false, restrictOutboundToSelf: false, maxInlineBytes: 40960, opDelayMs: 0, ...runtimeOverrides },
   };
@@ -33,7 +33,7 @@ test("a sync that indexes new mail from a person sends one automatic reply, and 
   const soon = (offset) => new Date(Date.now() + 60_000 + offset);
   const bridge = await startFakeBridge({
     mode: "starttls", certificate,
-    folders: { INBOX: { uidValidity: 1, messages: [
+    folders: { Sent: { uidValidity: 1, specialUse: "\\Sent", messages: [] }, INBOX: { uidValidity: 1, messages: [
       createMessage(1, { subject: "Lunch?", from: "alice@example.com", date: soon(0) }),
       createMessage(2, { subject: "Sale", from: "shop@example.com", headers: { "List-Unsubscribe": "<mailto:u@shop.example>" }, date: soon(1) }),
       createMessage(3, { subject: "Old", from: "bob@example.com", date: new Date(Date.UTC(2020, 0, 1)) }),
@@ -68,7 +68,7 @@ test("while the runtime may not send, a reply is prepared as a draft instead of 
     const dir = await mkdtemp(join(tmpdir(), "autoresponder-policy-"));
     const bridge = await startFakeBridge({
       mode: "starttls", certificate,
-      folders: { INBOX: { uidValidity: 1, messages: [createMessage(1, { from: "alice@example.com", date: new Date(Date.now() + 60_000) })] } },
+      folders: { Sent: { uidValidity: 1, specialUse: "\\Sent", messages: [] }, INBOX: { uidValidity: 1, messages: [createMessage(1, { from: "alice@example.com", date: new Date(Date.now() + 60_000) })] } },
     });
     const manager = new AccountManager(configFor(dir, bridge.port, runtime));
     const bundle = manager.primary();
@@ -150,10 +150,13 @@ test("switching the autoresponder on is gated like a send; switching it off neve
     assert.match(JSON.parse(text(result)).warnings.join(" "), /draft/);
   });
   // With nothing it may do at all (read-only), it is refused.
-  await withServer({ readOnly: true, allowSend: false }, async (client) => {
+  await withServer({ readOnly: true, allowSend: false }, async (client, bundle) => {
     const result = await client.callTool({ name: "set_autoresponder", arguments: { enabled: true, body: "Away", confirmed: true } });
     assert.equal(result.isError, true);
     assert.match(text(result), /neither send mail nor write drafts/);
+    const missing = await client.callTool({ name: "set_autoresponder", arguments: { enabled: false } });
+    assert.match(text(missing), /read-only/);
+    await bundle.autoresponderService.set({ enabled: true, body: "Away" });
     const off = await client.callTool({ name: "set_autoresponder", arguments: { enabled: false } });
     assert.ok(!off.isError, "switching off works even in a read-only setup");
   });

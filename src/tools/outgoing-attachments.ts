@@ -1,5 +1,5 @@
 import type { EmailAttachmentInput } from "../types/index.js";
-import { assertAttachmentsWithinLimit, collectAttachmentFiles, parseAttachmentPaths, type AttachmentFileConfig } from "../utils/attachment-files.js";
+import { mergeAttachmentFiles, collectAttachmentFiles, parseAttachmentPaths, type AttachmentFileConfig } from "../utils/attachment-files.js";
 import { optionalAttachmentList } from "./args.js";
 
 // What a tool attaches to a message: the base64 `attachments` plus the files named in `attachmentPaths`, read from disk now.
@@ -14,11 +14,7 @@ export async function collectAttachments(
   const given = optionalAttachmentList(args.attachments);
   const specs = parseAttachmentPaths(args.attachmentPaths);
   if (given === undefined && specs.length === 0 && base === undefined) return undefined;
-  const files = await collectAttachmentFiles(config, specs, [...(base ?? []), ...(given ?? [])]);
-  // Attaching a file again replaces the copy a draft already holds instead of duplicating it.
-  const fresh = new Set(files.map((file) => file.sourcePath));
-  const kept = (base ?? []).filter((attachment) => !attachment.sourcePath || !fresh.has(attachment.sourcePath));
-  const all = [...kept, ...(given ?? []), ...files];
-  assertAttachmentsWithinLimit(config, all);
-  return all;
+  const existing = [...(base ?? []), ...(given ?? [])];
+  const files = await collectAttachmentFiles(config, specs, existing);
+  return mergeAttachmentFiles(config, existing, files);
 }

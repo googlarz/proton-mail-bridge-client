@@ -318,7 +318,7 @@ export function getReplyRecipients(
   // there is nobody else (a "note to self") do we fall back to self, as every
   // mail client does — stripping the owner otherwise leaves zero recipients and
   // the reply would throw "Unable to infer reply recipient."
-  const originalTo = strippedTo.length === 0 ? notSelf(addressValues(detail.to)) : [];
+  const originalTo = sentBySelf && strippedTo.length === 0 ? notSelf(addressValues(detail.to)) : [];
   const to =
     strippedTo.length > 0 ? strippedTo : originalTo.length > 0 ? originalTo : uniqueAddresses(primaryAddresses);
 

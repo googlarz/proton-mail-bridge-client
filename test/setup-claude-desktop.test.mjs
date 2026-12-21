@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import {
   buildWizardEnv,
+  NEW_INSTALL_ENV,
   normalizePortInput,
   parseYesNoAnswer,
 } from "../dist/scripts/setup-claude-desktop.js";
@@ -31,8 +32,8 @@ test("buildWizardEnv fills the standard Proton Bridge defaults", () => {
   assert.equal(env.PROTONMAIL_SMTP_HOST, "127.0.0.1");
   assert.equal(env.PROTONMAIL_SMTP_PORT, "1025");
   assert.equal(env.PROTONMAIL_AUTO_SYNC, "true");
-  assert.equal(env.PROTONMAIL_ALLOW_SEND, "true");
-  assert.match(env.PROTONMAIL_ALLOWED_ACTIONS, /archive/);
+  assert.equal(NEW_INSTALL_ENV.PROTONMAIL_ALLOW_SEND, "true");
+  assert.match(NEW_INSTALL_ENV.PROTONMAIL_ALLOWED_ACTIONS, /archive/);
 });
 
 test("buildWizardEnv carries a certificate pin set in the shell into the client config", () => {

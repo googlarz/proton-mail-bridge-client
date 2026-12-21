@@ -348,6 +348,7 @@ export async function decide(
   const reason = skipReason(email, state, ownAddresses, now, checks);
   if (reason) return { ...base, outcome: "skip", reason };
   // A reply to mail written to steer an AI would confirm that the address is read.
+  if (email.securityLevel !== "ok" && email.securityLevel !== "caution") return { ...base, outcome: "skip", reason: "suspicious" };
   if (assessMail({ from: email.from, replyTo: email.replyTo, subject: email.subject, text: email.preview, automated: email.isAutomated }).level === "high") return { ...base, outcome: "skip", reason: "suspicious" };
 
   // Rules, in order.

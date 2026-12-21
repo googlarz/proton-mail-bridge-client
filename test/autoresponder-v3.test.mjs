@@ -23,7 +23,7 @@ function mail(overrides = {}) {
     id: "INBOX::1", folder: "INBOX", uid: 1, seq: 1, messageId: "<m1@x>", subject: "Question", references: [],
     from: [{ address: "alice@example.com", name: "Alice Kowalska" }], to: [{ address: "owner@example.com" }], cc: [], bcc: [], replyTo: [],
     date: "2026-12-24T11:00:00Z", internalDate: "2026-12-24T11:00:00Z", isRead: false, isStarred: false, flags: [],
-    hasAttachments: false, attachments: [], labels: [], isAutomated: false, ...overrides,
+    hasAttachments: false, attachments: [], labels: [], isAutomated: false, securityLevel: "ok", ...overrides,
   };
 }
 
@@ -226,7 +226,7 @@ function configFor(dir) {
   return {
     smtp, imap, dataDir: dir, debug: false, cacheEnabled: true, analyticsEnabled: true, autoSync: false, syncInterval: 5,
     accounts: [{ address, slug: slugifyAccountAddress(address), imap, smtp, dataDir: dir }],
-    runtime: { readOnly: false, allowSend: true, allowRemoteDraftSync: true, allowedActions: [], startupSync: false, autoSyncFolder: "INBOX",
+    runtime: { readOnly: false, allowSend: true, allowRemoteDraftSync: true, allowedActions: [], startupSync: false, autoSyncFolder: "INBOX,Sent",
       autoSyncFull: false, autoSyncLimitPerFolder: 50, idleWatchEnabled: false, idleMaxSeconds: 30, confirmDestructive: true,
       allowEmptyFolder: false, restrictOutboundToSelf: false, maxInlineBytes: 40960, opDelayMs: 0, autoSync: false },
   };
@@ -244,8 +244,11 @@ test("preview_autoresponder shows the language and which text each message would
     const recent = (offset) => new Date(Date.now() - 3_600_000 + offset).toISOString();
     await bundle.localIndexService.recordSnapshot({
       syncedAt: new Date().toISOString(),
-      folders: [{ path: "INBOX", name: "INBOX", delimiter: "/", specialUse: "\\Inbox", listed: true, subscribed: true, flags: [], messages: 2, unseen: 2 }],
-      folderStats: [{ folder: "INBOX", fetched: 2, total: 2, strategy: "recent" }],
+      folders: [
+        { path: "INBOX", name: "INBOX", delimiter: "/", specialUse: "\\Inbox", listed: true, subscribed: true, flags: [], messages: 2, unseen: 2 },
+        { path: "Sent", name: "Sent", delimiter: "/", specialUse: "\\Sent", listed: true, subscribed: true, flags: [], messages: 0, unseen: 0 },
+      ],
+      folderStats: [{ folder: "INBOX", fetched: 2, total: 2, strategy: "recent" }, { folder: "Sent", fetched: 0, total: 0, strategy: "empty" }],
       emails: [
         mail({ id: "INBOX::1", uid: 1, messageId: "<p1@x>", from: [{ address: "jan@example.pl", name: "Jan" }], preview: PL, date: recent(0), internalDate: recent(0) }),
         mail({ id: "INBOX::2", uid: 2, seq: 2, messageId: "<p2@x>", from: [{ address: "pat@example.com", name: "Pat" }], preview: EN, date: recent(1), internalDate: recent(1) }),

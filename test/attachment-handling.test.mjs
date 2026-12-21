@@ -318,3 +318,9 @@ test("a relative outputPath is relative to the download directory, and the defau
     assert.equal(plain.saved[0].outputPath.split(/[\\/]/).at(-2), folder, "the same folder for the same message");
   });
 });
+
+test("Windows containment accepts drive and directory case changes only within the same folder", () => {
+  assert.equal(isPathInside("C:\\Mail", "c:\\mail\\invoice.pdf", "\\"), true);
+  assert.equal(isPathInside("C:\\Mail", "d:\\mail\\invoice.pdf", "\\"), false);
+  assert.equal(isPathInside("C:\\Mail", "c:\\mailbox\\invoice.pdf", "\\"), false);
+});

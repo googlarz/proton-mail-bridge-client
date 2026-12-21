@@ -15,7 +15,8 @@ import { readFileSync } from "node:fs";
 import { execSync } from "node:child_process";
 import { type EmailAction, type SafetyMode, type AccountConfig, type ProtonMailConfig, type EmbeddingsConfig } from "./types/index.js";
 import { checkEmbeddingsEndpoint } from "./services/embedding-service.js";
-import { optionalEnv, optionalPathEnv } from "./utils/env.js";
+import { jsonErrorLocation } from "./utils/json-error.js";
+import { optionalEnv, optionalPathEnv, safetyEnv } from "./utils/env.js";
 // Read once at startup: a stale path would otherwise fail every connection with a bare ENOENT.
 function parseCaFileEnv(name: string): string | undefined {
   const path = process.env[name]?.trim();
@@ -65,9 +66,9 @@ const FALSE_VALUES = ["0", "false", "no", "off"];
 
 // A typo in a safety switch (PROTONMAIL_READ_ONLY=ture) must stop the start, not quietly become the default.
 export function parseBooleanEnv(name: string, defaultValue: boolean): boolean {
-  const raw = process.env[name]?.trim().toLowerCase();
+  const raw = (name === "DEBUG" ? process.env.DEBUG?.trim() : safetyEnv(name))?.toLowerCase();
   // An unfilled "${user_config...}" from a host that did not substitute it is "not set", not a typo to fail on.
-  if (!raw || raw.startsWith("${")) {
+  if (!raw) {
     return defaultValue;
   }
 
@@ -90,7 +91,7 @@ export function parseIntegerEnv(
   min = 1,
   max = 10_000,
 ): number {
-  const raw = process.env[name]?.trim();
+  const raw = safetyEnv(name);
   if (!raw) {
     return defaultValue;
   }
@@ -105,7 +106,7 @@ export function parseIntegerEnv(
 
 // Not a valid positive integer: the default, not a clamped value (parseIntegerEnv would turn 0 or -5 into the minimum).
 function parsePositiveIntegerEnv(name: string, defaultValue: number): number {
-  const raw = process.env[name]?.trim();
+  const raw = safetyEnv(name);
   if (!raw || !/^\d+$/.test(raw)) return defaultValue;
   const parsed = Number.parseInt(raw, 10);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : defaultValue;
@@ -114,8 +115,8 @@ function parsePositiveIntegerEnv(name: string, defaultValue: number): number {
 // Strict like the other safety values: a typo must stop the start, not quietly become the default. Empty, or an unfilled
 // "${user_config...}" from a host that did not substitute it, is "not set".
 export function parseAttachmentLimitEnv(name: string): number {
-  const raw = process.env[name]?.trim();
-  if (!raw || raw.startsWith("${")) return DEFAULT_MAX_ATTACHMENT_BYTES;
+  const raw = safetyEnv(name);
+  if (!raw) return DEFAULT_MAX_ATTACHMENT_BYTES;
   const parsed = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
   if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_ATTACHMENT_BYTES_CEILING) {
     throw new Error(`${name} must be a whole number of bytes between 1 and ${MAX_ATTACHMENT_BYTES_CEILING} (got "${raw}"). Unset it for the default of ${DEFAULT_MAX_ATTACHMENT_BYTES} bytes (25 MB).`);
@@ -125,8 +126,8 @@ export function parseAttachmentLimitEnv(name: string): number {
 
 // A Proton Drive folder name that only appears in messages as a suggestion: plain text, short, no ".." segments.
 export function parseDriveFolderEnv(name: string): string {
-  const raw = process.env[name]?.trim();
-  if (!raw || raw.startsWith("${")) return DEFAULT_DRIVE_FOLDER;
+  const raw = safetyEnv(name, "drive_folder");
+  if (!raw) return DEFAULT_DRIVE_FOLDER;
   if (!isDriveFolderName(raw)) {
     throw new Error(`${name} must be a folder name of up to 100 letters, digits, spaces, dots, dashes, underscores or slashes (got "${raw}").`);
   }
@@ -135,8 +136,8 @@ export function parseDriveFolderEnv(name: string): string {
 
 // The folder files may be attached from: absolute, so it cannot mean different places depending on where the server was started.
 export function parseAttachDirEnv(name: string): string | undefined {
-  const raw = process.env[name]?.trim();
-  if (!raw || raw.startsWith("${")) return undefined;
+  const raw = safetyEnv(name, "attach_dir");
+  if (!raw) return undefined;
   if (!isAbsolute(raw)) throw new Error(`${name} must be an absolute path, got: ${raw}`);
   return raw;
 }
@@ -145,22 +146,23 @@ export function parseAttachDirEnv(name: string): string | undefined {
 // for its other (non-port) callers — a typo like PROTONMAIL_IMAP_PORT=99999
 // should abort startup with a clear message instead of quietly becoming 65535
 // and failing later with a confusing connection error.
-export function validatePortEnv(name: string): void {
+export function validatePortEnv(name: string): number | undefined {
   const raw = optionalEnv(name);
   if (!raw) {
     return;
   }
-  const parsed = Number.parseInt(raw, 10);
+  const parsed = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65_535) {
     throw new Error(`${name} must be an integer between 1 and 65535, got: ${raw}`);
   }
+  return parsed;
 }
 
 // Like a port, a value outside the range aborts startup: the limit decides what the index stores and when it is
 // rebuilt, so a typo must not quietly become some other limit.
 export function parseIndexBodyCharsEnv(name: string): number {
-  const raw = process.env[name]?.trim();
-  if (!raw || raw.startsWith("${")) {
+  const raw = safetyEnv(name);
+  if (!raw) {
     return DEFAULT_INDEX_BODY_CHARS;
   }
   const parsed = /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : Number.NaN;
@@ -184,9 +186,9 @@ export const SAFETY_MODES: Record<SafetyMode, { readOnly?: boolean; allowSend?: 
 };
 
 export function parseSafetyModeEnv(name: string): SafetyMode | undefined {
-  const raw = process.env[name]?.trim().toLowerCase();
+  const raw = safetyEnv(name)?.toLowerCase();
   // An unfilled "${user_config.mode}" from a host that did not substitute it is "not set", not a typo to fail on.
-  if (!raw || raw.startsWith("${")) {
+  if (!raw) {
     return undefined;
   }
   if (Object.hasOwn(SAFETY_MODES, raw)) {
@@ -196,7 +198,7 @@ export function parseSafetyModeEnv(name: string): SafetyMode | undefined {
 }
 
 export function parseAllowedActionsEnv(name: string): EmailAction[] {
-  const configured = parseListValues(process.env[name]);
+  const configured = parseListValues(safetyEnv(name));
   if (configured.length === 0) {
     return [...ALL_EMAIL_ACTIONS];
   }
@@ -232,7 +234,7 @@ export function parseAdditionalAccountsEnv(primary: AccountConfig): AccountConfi
     parsed = JSON.parse(raw);
   } catch (error) {
     throw new Error(
-      `PROTONMAIL_ACCOUNTS_JSON is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      `PROTONMAIL_ACCOUNTS_JSON is not valid JSON${jsonErrorLocation(raw, error)}.`,
     );
   }
   if (!Array.isArray(parsed)) {
@@ -359,9 +361,9 @@ export function parseEmbeddingsEnv(): EmbeddingsConfig | undefined {
   }
   const { url, api } = checkEmbeddingsEndpoint(raw, allowRemote);
   if (allowRemote && !isLocalBridgeHost(new URL(url).hostname.replace(/^\[|\]$/g, ""))) {
-    logger.warn("Semantic search sends mail text to an embedding endpoint on another host (PROTONMAIL_EMBEDDINGS_ALLOW_REMOTE).", "MCPServer", { url });
+    logger.warn("Semantic search sends mail text to an embedding endpoint on another host (PROTONMAIL_EMBEDDINGS_ALLOW_REMOTE).", "MCPServer", { url: new URL(url).origin });
     if (new URL(url).protocol === "http:") {
-      logger.warn("The remote embedding endpoint uses plain http, so mail text crosses the network unencrypted (PROTONMAIL_EMBEDDINGS_URL).", "MCPServer", { url });
+      logger.warn("The remote embedding endpoint uses plain http, so mail text crosses the network unencrypted (PROTONMAIL_EMBEDDINGS_URL).", "MCPServer", { url: new URL(url).origin });
     }
   }
   return { url, api, model: optionalEnv("PROTONMAIL_EMBEDDINGS_MODEL") || "nomic-embed-text", allowRemote };
@@ -385,25 +387,22 @@ export function buildConfigFromEnv(): ProtonMailConfig {
     throw new MissingCredentialsError();
   }
 
-  validatePortEnv("PROTONMAIL_SMTP_PORT");
-  const smtpPort = parseIntegerEnv("PROTONMAIL_SMTP_PORT", 1025, 1, 65_535);
+  const smtpPort = validatePortEnv("PROTONMAIL_SMTP_PORT") ?? 1025;
   // Bridge's local SMTP port requires implicit TLS from the first byte (no
   // plaintext greeting, no STARTTLS) — confirmed against a live Bridge
   // instance. Overridable for non-Bridge SMTP setups.
   const smtpSecure = parseBooleanEnv("PROTONMAIL_SMTP_SECURE", true);
   // Set by the user (a non-empty value that is not an unfilled "${user_config...}" placeholder), as opposed to the default.
-  const smtpSecureRaw = process.env.PROTONMAIL_SMTP_SECURE?.trim() ?? "";
-  const smtpSecureExplicit = smtpSecureRaw !== "" && !smtpSecureRaw.startsWith("${");
-  validatePortEnv("PROTONMAIL_IMAP_PORT");
-  const imapPort = parseIntegerEnv("PROTONMAIL_IMAP_PORT", 1143, 1, 65_535);
+  const smtpSecureExplicit = safetyEnv("PROTONMAIL_SMTP_SECURE") !== undefined;
+  const imapPort = validatePortEnv("PROTONMAIL_IMAP_PORT") ?? 1143;
   const debug = parseBooleanEnv("DEBUG", false);
   // Read where they are used; checked here too, so a typo stops the start like the other switches.
   parseBooleanEnv("PROTONMAIL_DEBUG", false);
   parseBooleanEnv("PROTONMAIL_ALLOW_UNSAFE_HTML", false);
   const mode = parseSafetyModeEnv("PROTONMAIL_MODE");
   const preset = mode ? SAFETY_MODES[mode] : {};
-  const readOnly = (preset.readOnly ?? false) || parseBooleanEnv("PROTONMAIL_READ_ONLY", false);
-  const allowSend = (preset.allowSend ?? true) && parseBooleanEnv("PROTONMAIL_ALLOW_SEND", !readOnly);
+  const readOnly = parseBooleanEnv("PROTONMAIL_READ_ONLY", false) || (preset.readOnly ?? false);
+  const allowSend = parseBooleanEnv("PROTONMAIL_ALLOW_SEND", !readOnly) && (preset.allowSend ?? true);
   const allowRemoteDraftSync = parseBooleanEnv(
     "PROTONMAIL_ALLOW_REMOTE_DRAFT_SYNC",
     !readOnly,
@@ -412,10 +411,10 @@ export function buildConfigFromEnv(): ProtonMailConfig {
   const syncInterval = parseIntegerEnv("PROTONMAIL_SYNC_INTERVAL_MINUTES", 5, 1, 24 * 60);
   const idleWatchEnabled = parseBooleanEnv("PROTONMAIL_IDLE_WATCH", autoSync);
   const idleMaxSeconds = parseIntegerEnv("PROTONMAIL_IDLE_MAX_SECONDS", 30, 5, 300);
-  const confirmDestructive = (preset.confirmDestructive ?? false) || parseBooleanEnv("PROTONMAIL_CONFIRM_DESTRUCTIVE", false);
+  const confirmDestructive = parseBooleanEnv("PROTONMAIL_CONFIRM_DESTRUCTIVE", false) || (preset.confirmDestructive ?? false);
   const allowEmptyFolder = parseBooleanEnv("PROTONMAIL_ALLOW_EMPTY_FOLDER", false);
   const restrictOutboundToSelf = parseBooleanEnv("PROTONMAIL_RESTRICT_OUTBOUND_TO_SELF", false);
-  const allowFileDownloadDir = optionalEnv("PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR");
+  const allowFileDownloadDir = safetyEnv("PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR", "download_dir");
   const allowAttachDir = parseAttachDirEnv("PROTONMAIL_ALLOW_ATTACH_DIR");
   const maxAttachmentBytes = parseAttachmentLimitEnv("PROTONMAIL_MAX_ATTACHMENT_BYTES");
   // The Desktop bundle always passes this one: empty, or an unfilled "${user_config...}", is "not set".

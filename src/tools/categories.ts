@@ -52,7 +52,7 @@ async function sortMessages(bundle: AccountBundle, emails: EmailSummary[], state
   for (const email of emails) {
     const from = (email.from[0]?.address ?? "").trim().toLowerCase();
     if (wantsContacts && from && !contacts.has(from)) {
-      contacts.set(from, (await bundle.localIndexService.search({ from: bundle.account.address, to: from, limit: 1 })).emails.length > 0);
+      contacts.set(from, await bundle.localIndexService.hasSentTo(bundle.ownAddresses, from));
     }
     const signals: MessageSignals = { from, subject: email.subject, automated: email.isAutomated, knownContact: contacts.get(from) };
     let verdict = classifyMessage(state.categories, state.learned, signals);

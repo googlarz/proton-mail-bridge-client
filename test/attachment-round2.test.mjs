@@ -483,3 +483,26 @@ test("the setup-attachments command needs a person at a terminal, is listed, and
     assert.equal(result.folder, join(home, "FromFlag"));
   } finally { await cleanup(); }
 });
+
+test("concurrent update_draft additions preserve both files and enforce the combined limit", async () => {
+  await withServer({ maxAttachmentBytes: 6 }, async ({ call, file, bundle }) => {
+    await file("a", "abc");
+    await file("b", "def");
+    await file("c", "ghij");
+    for (const other of ["b", "c"]) {
+      const { id } = json(await call("create_draft", mail({ syncToRemote: false })));
+      const results = await Promise.all(["a", other].map((path) =>
+        call("update_draft", { draftId: id, attachmentPaths: [path], syncToRemote: false })));
+      const names = (await bundle.draftStore.getDraft(id)).attachments.map((item) => item.filename);
+      if (other === "b") {
+        assert.deepEqual(results.filter((result) => result.isError), []);
+        assert.deepEqual(names.sort(), ["a", "b"]);
+      } else {
+        const failed = results.filter((result) => result.isError);
+        assert.equal(failed.length, 1);
+        assert.match(text(failed[0]), /limit for one message/);
+        assert.equal(names.length, 1);
+      }
+    }
+  });
+});

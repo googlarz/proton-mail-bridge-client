@@ -4,6 +4,7 @@
 // signed. Everything here is pure, so the same rules serve the gate in front of a tool call, the claim just before the
 // send, the store and the CLI.
 
+import { safetyEnv } from "./env.js";
 /** The only tools a grant can cover: the ones that send mail to a recipient the person can name in advance. */
 export const GRANTABLE_TOOLS = ["send_email", "reply_to_email", "reply_all_email", "forward_email", "send_draft", "schedule_draft"] as const;
 export type GrantableTool = (typeof GRANTABLE_TOOLS)[number];
@@ -18,9 +19,9 @@ export const MAX_GRANT_NOTE_CHARS = 200;
 export type DelegationMode = "off" | "on";
 
 export function parseDelegationEnv(name: string): DelegationMode {
-  const raw = process.env[name]?.trim().toLowerCase();
+  const raw = safetyEnv(name)?.toLowerCase();
   // An unfilled "${user_config.delegation}" from a host that did not substitute it is "not set", not a typo to fail on.
-  if (!raw || raw.startsWith("${")) return "off";
+  if (!raw) return "off";
   if (raw === "off" || raw === "on") return raw;
   throw new Error(`${name} must be one of: off, on (got "${raw}").`);
 }

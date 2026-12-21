@@ -15,6 +15,11 @@ import type { AttachmentContentResult } from "../types/index.js";
 
 export async function handleAttachmentTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
   const { config, resolveAccountForEmailId, prefixedIdFor } = ctx;
+  const requireDownloadDir = () => {
+    const dir = config.runtime.allowFileDownloadDir?.trim();
+    if (!dir) throw new McpError(ErrorCode.InvalidParams, attachFolderHelp(config.runtime.driveFolder, "PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR"));
+    return dir;
+  };
   switch (name) {
     case "list_attachments":
     {
@@ -61,10 +66,7 @@ export async function handleAttachmentTool(name: string, args: Record<string, un
       if (saveTo) {
         // A save writes to disk: it needs the download directory, and the inline-size limit (which bounds
         // what is returned in the reply) does not apply. Checked before the attachment is fetched.
-        const downloadDir = config.runtime.allowFileDownloadDir;
-        if (!downloadDir) {
-          throw new McpError(ErrorCode.InvalidParams, attachFolderHelp(config.runtime.driveFolder, "PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR"));
-        }
+        const downloadDir = requireDownloadDir();
         const saving = await bundle.imapService.getAttachmentContent(emailId, requireString(args, "attachmentId"), { forSave: true });
         const buf = Buffer.from(saving.base64 ?? "", "base64");
         const target = /[\\/]$/.test(saveTo) ? saveTo + sanitizeFileName(saving.attachment?.filename, "attachment") : saveTo;
@@ -79,7 +81,7 @@ export async function handleAttachmentTool(name: string, args: Record<string, un
       result.emailId = prefixedIdFor(bundle, result.emailId);
       if (result.base64) {
         const MAX_INLINE_BYTES = (config.runtime.maxInlineBytes ?? 40) * 1024;
-        const decodedSize = Math.floor(result.base64.length * 0.75);
+        const decodedSize = Buffer.byteLength(result.base64, "base64");
         if (decodedSize > MAX_INLINE_BYTES) {
           throw new McpError(
             ErrorCode.InvalidParams,
@@ -110,14 +112,13 @@ export async function handleAttachmentTool(name: string, args: Record<string, un
 
     case "save_attachment":
     {
+      const allowDir = requireDownloadDir();
       const rawEmailId = requireString(args, "emailId");
       const { bundle, rest: emailId } = resolveAccountForEmailId(rawEmailId);
       const saveTo = optionalString(args, "saveTo");
       const outputPath = optionalString(args, "outputPath");
       let resolvedPath = outputPath;
       if (saveTo) {
-        const allowDir = config.runtime.allowFileDownloadDir;
-        if (!allowDir) throw new McpError(ErrorCode.InvalidParams, attachFolderHelp(config.runtime.driveFolder, "PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR"));
         const absDir = pathResolve(allowDir);
         const absTarget = pathResolve(join(absDir, saveTo));
         // See the identical fix/comment in get_attachment_content above —
@@ -139,6 +140,7 @@ export async function handleAttachmentTool(name: string, args: Record<string, un
 
     case "save_attachments":
     {
+      requireDownloadDir();
       const rawThreadId = optionalString(args, "threadId");
       const rawEmailIds = Array.isArray(args.emailIds) ? args.emailIds.filter((id): id is string => typeof id === "string" && id.trim() !== "").map((id) => id.trim()) : [];
       if (rawThreadId || rawEmailIds.length > 0) {

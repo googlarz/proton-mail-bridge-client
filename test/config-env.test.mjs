@@ -219,3 +219,17 @@ test("buildConfigFromEnv reads *_COMMAND secrets through the platform shell", ()
     for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   }
 });
+
+test("primary ports reject non-decimal suffixes and fractions", () => {
+  const previous = process.env;
+  try {
+    process.env = { HOME: previous.HOME, USERPROFILE: previous.USERPROFILE, PROTONMAIL_USERNAME: "me@example.com", PROTONMAIL_PASSWORD: "test" };
+    for (const [key, value] of [["PROTONMAIL_IMAP_PORT", "1143oops"], ["PROTONMAIL_SMTP_PORT", "1025.9"]]) {
+      process.env[key] = value;
+      assert.throws(() => buildConfigFromEnv(), new RegExp(key));
+      delete process.env[key];
+    }
+  } finally {
+    process.env = previous;
+  }
+});

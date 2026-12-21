@@ -333,7 +333,7 @@ test("a sync announces new unread mail once; the autoresponder, a rule and a due
   const soon = (offset) => new Date(Date.now() + 60_000 + offset);
   const bridge = await startFakeBridge({
     mode: "starttls", certificate,
-    folders: { INBOX: { uidValidity: 1, messages: [
+    folders: { Sent: { uidValidity: 1, specialUse: "\\Sent", messages: [] }, INBOX: { uidValidity: 1, messages: [
       createMessage(1, { subject: "Lunch?", from: "alice@example.com", date: soon(0) }),
       createMessage(2, { subject: "Old", from: "bob@example.com", date: new Date(Date.UTC(2020, 0, 1)) }),
       createMessage(3, { subject: "Already read", from: "carol@example.com", flags: ["\\Seen"], date: soon(1) }),
@@ -345,7 +345,7 @@ test("a sync announces new unread mail once; the autoresponder, a rule and a due
   const manager = new AccountManager({
     smtp, imap, dataDir: dir, debug: false, cacheEnabled: true, analyticsEnabled: true, autoSync: true, syncInterval: 5,
     accounts: [{ address: "owner@example.com", slug: slugifyAccountAddress("owner@example.com"), imap, smtp, dataDir: dir }],
-    runtime: { ...baseRuntime, allowedActions: ["mark_read", "archive", "move"], confirmDestructive: true },
+    runtime: { ...baseRuntime, autoSyncFolder: "INBOX,Sent", allowedActions: ["mark_read", "archive", "move"], confirmDestructive: true },
   });
   const bundle = manager.primary();
   bundle.smtpService.sendEmail = async (input) => ({ messageId: "<r@x>", accepted: input.to, rejected: [], response: "250" });

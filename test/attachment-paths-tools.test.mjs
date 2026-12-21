@@ -358,3 +358,13 @@ test("the audit log keeps the paths asked for, never a file's content", async ()
     assert.ok(!logged.includes(Buffer.from("SECRET-CONTENT").toString("base64")));
   });
 });
+
+test("send_draft accepts legacy unpadded base64 while new input still requires padding", async () => {
+  await withServer({ maxAttachmentBytes: 5 }, async ({ call, sent, bundle }) => {
+    const attachments = [{ filename: "old.txt", content: "SGVsbG8" }];
+    refused(await call("create_draft", mail({ attachments })), /base64/i);
+    const draft = await bundle.draftStore.createDraft({ ...mail({ attachments }), mode: "compose", to: ["bob@example.com"], cc: [], bcc: [] });
+    ok(await call("send_draft", { draftId: draft.id }));
+    assert.equal(Buffer.from(sent[0].attachments[0].content, "base64").toString(), "Hello");
+  });
+});

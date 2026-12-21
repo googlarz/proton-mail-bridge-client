@@ -80,11 +80,9 @@ export async function syncDraftToRemote(
 }> {
   try {
     return await draftStore.withDraftSyncLock(draft.id, async () =>
-      syncDraftToRemoteLocked(draftStore, smtpService, imapService, await draftStore.getDraft(draft.id).catch(() => draft)),
+      syncDraftToRemoteLocked(draftStore, smtpService, imapService, await draftStore.getDraft(draft.id)),
     );
   } catch (error) {
-    // Only reachable when the sync lock itself could not be taken — the upload's own
-    // failures are handled (and recorded) inside syncDraftToRemoteLocked.
     const message = error instanceof Error ? error.message : String(error);
     logger.warn("Draft remote sync could not start", "MCPServer", { draftId: draft.id, error });
     return { draft: await draftStore.markRemoteSyncError(draft.id, message), remoteSync: { ok: false, message } };
@@ -317,7 +315,7 @@ export async function previewEmailAction(
   const detail = await imapService.getEmailById(emailId);
   const target =
     action === "archive"
-      ? "Archive"
+      ? await imapService.resolveArchiveFolder()
       : action === "trash"
         ? "Trash"
         : action === "restore"

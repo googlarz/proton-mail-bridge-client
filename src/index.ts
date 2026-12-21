@@ -37,7 +37,7 @@ import { PACKAGE_VERSION } from "./package-info.js";
 import { createToolContext } from "./tools/context.js";
 import { handleAttachmentTool } from "./tools/attachments.js";
 import { handleFolderTool } from "./tools/folders.js";
-import { handleRuleTool, planApplyRules, rulePatch } from "./tools/rules.js";
+import { applyRulesDigest, handleRuleTool, planApplyRules, rulePatch } from "./tools/rules.js";
 import { handleSendingTool } from "./tools/sending.js";
 import { handleDraftTool } from "./tools/drafts.js";
 import { handleReadingTool } from "./tools/reading.js";
@@ -178,11 +178,12 @@ function approvalLookups(ctx: ReturnType<typeof createToolContext>): ApprovalLoo
     },
     applyPlan: async (args) => {
       const target = ctx.resolveAccountArg(args) ?? ctx.primaryBundle;
-      const { rules, plan } = await planApplyRules(target, typeof args.ruleId === "string" ? args.ruleId : undefined);
+      const { rules, plan } = await planApplyRules(target, typeof args.ruleId === "string" ? args.ruleId.trim() || undefined : undefined);
       const limit = optionalInteger(args.limit, 1, 1000) ?? 200;
       return {
         rules: rules.map((rule) => ({ name: rule.name, actions: rule.actions, matches: plan.filter((change) => change.rules.some((entry) => entry.id === rule.id)).length })),
         total: plan.length,
+        digest: applyRulesDigest(target, rules, plan, limit),
         limit,
       };
     },
@@ -290,7 +291,7 @@ export function createServer(
       // process-wide unhandledRejection handler below calls process.exit(1) —
       // crashing the whole server before it serves a single request over
       // nothing worse than startup lock contention. Log and degrade instead:
-      // the delivery queue just won't be running yet.
+      // the queue retries recovery with bounded backoff.
       bundle.deliveryQueueService.start().catch((error) => {
         logger.error("deliveryQueueService.start() failed", "MCPServer", { account: bundle.account.slug, error });
       });
@@ -807,16 +808,29 @@ export async function stopAllAccounts(
     bundle.deliveryQueueService.stop();
     bundle.snoozeService.stop();
   }
-  const closing = Promise.allSettled(
-    bundles.flatMap((bundle) => [
-      Promise.resolve().then(() => bundle.imapService.disconnect()),
-      Promise.resolve().then(() => bundle.smtpService.close()),
-      Promise.resolve().then(() => bundle.localIndexService.close()),
+  const pending = new Set<string>();
+  // Report failures as they settle, even if a different component hangs until the deadline.
+  const close = async (component: string, action: () => unknown) => {
+    pending.add(component);
+    try {
+      await action();
+    } catch (error) {
+      logger.error(`${component} close failed`, "MCPServer", error);
+    } finally {
+      pending.delete(component);
+    }
+  };
+  const closing = Promise.all(
+    bundles.flatMap((bundle, index) => [
+      close(`account ${index + 1} imapService`, () => bundle.imapService.disconnect()),
+      close(`account ${index + 1} smtpService`, () => bundle.smtpService.close()),
+      close(`account ${index + 1} localIndexService`, () => bundle.localIndexService.close()),
     ]),
   );
   let timer: NodeJS.Timeout | undefined;
   await Promise.race([closing, new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); })]);
   if (timer) clearTimeout(timer);
+  for (const component of pending) logger.error(`${component} close timed out after ${timeoutMs} ms`, "MCPServer");
 }
 
 export const NOT_CONFIGURED_MESSAGE =

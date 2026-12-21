@@ -13,7 +13,7 @@ function mail(overrides = {}) {
     id: "INBOX::1", folder: "INBOX", uid: 1, seq: 1, messageId: "<m1@x>", subject: "Question", references: [],
     from: [{ address: "alice@example.com" }], to: [{ address: "owner@example.com" }], cc: [], bcc: [], replyTo: [],
     date: "2026-12-24T11:00:00Z", internalDate: "2026-12-24T11:00:00Z", isRead: false, isStarred: false, flags: [],
-    hasAttachments: false, attachments: [], labels: [], isAutomated: false, ...overrides,
+    hasAttachments: false, attachments: [], labels: [], isAutomated: false, securityLevel: "ok", ...overrides,
   };
 }
 
@@ -126,4 +126,15 @@ test("helpers: activity, subject template", () => {
   assert.equal(isActive({ enabled: true, subject: "", body: "x", replyEveryDays: 7, updatedAt: "" }, NOW), true);
   assert.equal(replySubject({ subject: "Away: {subject}", body: "", enabled: true, replyEveryDays: 7, updatedAt: "" }, "Re: Hello\r\nBcc: x"), "Away: Hello Bcc: x");
   assert.ok(skipReason(mail(), { replies: {}, handled: [], daily: { date: "", count: 0 }, sentTotal: 0, version: 1 }, OWN, NOW) === "not-active");
+});
+
+test("an ordinary preview is insufficient without a safe full-message assessment", async () => {
+  await withService(async (service) => {
+    await service.set({ enabled: true, body: "Away" }, ENABLED_AT);
+    const sent = [];
+    for (const securityLevel of [undefined, "high"]) {
+      await service.process([mail({ messageId: `<${securityLevel}@x>`, preview: "hello", securityLevel })], OWN, async (reply) => sent.push(reply), NOW);
+    }
+    assert.deepEqual(sent, []);
+  });
 });

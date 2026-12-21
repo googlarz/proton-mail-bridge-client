@@ -17,7 +17,14 @@ import type { ToolResult } from "./results.js";
 // Single-message actions (read, star, move, archive, trash, restore, delete) and the batch and bulk forms.
 
 export async function handleMessageActionTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
-  const { config, accountManager, primaryBundle, auditService, resolveAccountForEmailId, prefixedIdFor, withPrefixedIds, resolveFolderTarget, resolveAccountArg } = ctx;
+  const { config, accountManager, primaryBundle, resolveAccountForEmailId, prefixedIdFor, withPrefixedIds, resolveFolderTarget, resolveAccountArg } = ctx;
+  function prefixEntry(bundle: AccountBundle, entry: BatchActionEntry): BatchActionEntry {
+    return {
+      ...entry,
+      emailId: prefixedIdFor(bundle, entry.emailId),
+      ...(entry.result && typeof entry.result === "object" ? { result: withPrefixedIds(bundle, entry.result) } : {}),
+    };
+  }
   switch (name) {
     case "mark_email_read": {
       ensureEmailActionAllowed(
@@ -30,7 +37,7 @@ export async function handleMessageActionTool(name: string, args: Record<string,
       return createTextResult(
         withPrefixedIds(
           bundle,
-          await withAudit(auditService, name, args, async () =>
+          await withAudit(bundle.auditService, name, args, async () =>
             bundle.imapService.markEmailRead(
               emailId,
               normalizeBoolean(args.isRead, true),
@@ -52,7 +59,7 @@ export async function handleMessageActionTool(name: string, args: Record<string,
       return createTextResult(
         withPrefixedIds(
           bundle,
-          await withAudit(auditService, name, args, async () =>
+          await withAudit(bundle.auditService, name, args, async () =>
             bundle.imapService.starEmail(
               emailId,
               normalizeBoolean(args.isStarred, true),
@@ -71,7 +78,7 @@ export async function handleMessageActionTool(name: string, args: Record<string,
       const targetFolder = requireString(args, "targetFolder");
       await ensureMoveTargetAllowed(config.runtime, bundle.imapService, targetFolder);
       const uidValidity = parseEmailId(emailId).uidValidity;
-      const result = await withAudit(auditService, name, args, async () => {
+      const result = await withAudit(bundle.auditService, name, args, async () => {
         try {
           return await bundle.imapService.moveEmail(emailId, targetFolder, uidValidity);
         } catch (error) {
@@ -105,7 +112,7 @@ export async function handleMessageActionTool(name: string, args: Record<string,
       const rawEmailId = requireString(args, "emailId");
       const { bundle, rest: emailId } = resolveAccountForEmailId(rawEmailId);
       const uidValidity = parseEmailId(emailId).uidValidity;
-      const result = await withAudit(auditService, name, args, async () =>
+      const result = await withAudit(bundle.auditService, name, args, async () =>
         bundle.imapService.archiveEmail(emailId, uidValidity),
       );
       const targetEmailId = result.targetEmailId ? prefixedIdFor(bundle, result.targetEmailId) : undefined;
@@ -129,7 +136,7 @@ export async function handleMessageActionTool(name: string, args: Record<string,
       const rawEmailId = requireString(args, "emailId");
       const { bundle, rest: emailId } = resolveAccountForEmailId(rawEmailId);
       const uidValidity = parseEmailId(emailId).uidValidity;
-      const result = await withAudit(auditService, name, args, async () =>
+      const result = await withAudit(bundle.auditService, name, args, async () =>
         bundle.imapService.trashEmail(emailId, uidValidity),
       );
       const targetEmailId = result.targetEmailId ? prefixedIdFor(bundle, result.targetEmailId) : undefined;
@@ -155,7 +162,7 @@ export async function handleMessageActionTool(name: string, args: Record<string,
       await ensureRestoreSourceAllowed(config.runtime, bundle.imapService, [emailId]);
       await ensureMoveTargetAllowed(config.runtime, bundle.imapService, optionalString(args, "targetFolder"));
       const uidValidity = parseEmailId(emailId).uidValidity;
-      const result = await withAudit(auditService, name, args, async () =>
+      const result = await withAudit(bundle.auditService, name, args, async () =>
         bundle.imapService.restoreEmail(
           emailId,
           optionalString(args, "targetFolder"),
@@ -186,7 +193,7 @@ export async function handleMessageActionTool(name: string, args: Record<string,
       return createTextResult(
         withPrefixedIds(
           bundle,
-          await withAudit(auditService, name, args, async () => bundle.imapService.deleteEmail(emailId, uidValidity)),
+          await withAudit(bundle.auditService, name, args, async () => bundle.imapService.deleteEmail(emailId, uidValidity)),
         ),
       );
     }
@@ -206,15 +213,6 @@ export async function handleMessageActionTool(name: string, args: Record<string,
       if (action === "delete") {
         ensureDestructiveConfirmed(config.runtime, (normalizeBoolean(args.confirmed, false) || normalizeBoolean(args.dryRun, false)), `Permanently delete ${emailIds.length} email(s) (cannot be recovered)`);
       }
-      // emailIds can span multiple configured accounts — group them so
-      // each account's ids run against that account's own imapService
-      // (and get audited to that account's own auditService), then merge
-      // the per-group BatchActionResults back into one. continueOnError
-      // is honored within each group (as before); across groups, a
-      // failure in one account's group still lets independent, unrelated
-      // groups for OTHER accounts run — an id in account B failing
-      // doesn't block account A's ids, which are on an entirely separate
-      // connection anyway.
       const continueOnError = normalizeBoolean(args.continueOnError, true);
       const dryRun = normalizeBoolean(args.dryRun, false);
       const targetFolder = optionalString(args, "targetFolder");
@@ -226,8 +224,13 @@ export async function handleMessageActionTool(name: string, args: Record<string,
         for (const group of groups.values()) await ensureRestoreSourceAllowed(config.runtime, group.bundle.imapService, group.restIds);
       }
 
-      const groupResults: Array<{ slug: string | undefined; result: BatchActionResult }> = [];
-      for (const [slug, group] of groups) {
+      // Stopping on the first failure requires caller order, even when accounts alternate.
+      const batches = continueOnError ? [...groups.values()] : emailIds.map((id) => {
+        const { bundle, rest } = resolveAccountForEmailId(id);
+        return { bundle, restIds: [rest] };
+      });
+      const mergedResults: BatchActionEntry[] = [];
+      for (const group of batches) {
         const entries: BatchActionEntry[] = [];
         const groupResult = await withAudit(group.bundle.auditService, name, args, () =>
           applyBatchEmailAction(group.bundle.imapService, entries, {
@@ -238,13 +241,10 @@ export async function handleMessageActionTool(name: string, args: Record<string,
             dryRun,
           }),
         );
-        groupResults.push({ slug, result: groupResult });
+        mergedResults.push(...groupResult.results.map((entry) => prefixEntry(group.bundle, entry)));
+        if (!continueOnError && groupResult.failed) break;
       }
 
-      const outputSlugFor = (slug: string | undefined) => (slug === primaryBundle.account.slug ? undefined : slug);
-      const mergedResults: BatchActionEntry[] = groupResults.flatMap(({ slug, result: groupResult }) =>
-        groupResult.results.map((entry) => ({ ...entry, emailId: withAccountPrefix(outputSlugFor(slug), entry.emailId) })),
-      );
       // Reordered to match the caller's original emailIds order (each
       // group only preserves order within itself) so a mixed-account
       // request's results still line up with the ids the caller passed.
@@ -254,12 +254,10 @@ export async function handleMessageActionTool(name: string, args: Record<string,
         return entry ? [entry] : [];
       });
       const succeeded = orderedResults.filter((entry) => entry.ok).length;
-      const notAttempted = groupResults.flatMap(({ slug, result: groupResult }) =>
-        (groupResult.notAttempted ?? []).map((id) => withAccountPrefix(outputSlugFor(slug), id)),
-      );
+      const notAttempted = emailIds.filter((id) => !byEmailId.has(id));
       const result: BatchActionResult = {
         action,
-        total: orderedResults.length,
+        total: emailIds.length,
         succeeded,
         failed: orderedResults.length - succeeded,
         results: orderedResults,
@@ -290,10 +288,10 @@ export async function handleMessageActionTool(name: string, args: Record<string,
       // treats that as "unverifiable, don't block on it", same as every
       // other mutation handler below.
       const uidValidity = parseEmailId(emailId).uidValidity;
-      const result = await withAudit(auditService, name, args, async () =>
+      const result = await withAudit(bundle.auditService, name, args, async () =>
         bundle.imapService.updateMessageLabels(emailId, labelsToAdd, labelsToRemove, uidValidity),
       );
-      return createTextResult(result, false, [emailSource({ id: prefixedIdFor(bundle, emailId) } as Parameters<typeof emailSource>[0])]);
+      return createTextResult(withPrefixedIds(bundle, result), false, [emailSource({ id: prefixedIdFor(bundle, emailId) } as Parameters<typeof emailSource>[0])]);
     }
 
     case "update_message_flags": {
@@ -310,10 +308,10 @@ export async function handleMessageActionTool(name: string, args: Record<string,
       }
       ensureFlagChangeAllowed(config.runtime, flagsToAdd, flagsToRemove, normalizeBoolean(args.confirmed, false));
       const uidValidity = parseEmailId(emailId).uidValidity;
-      const result = await withAudit(auditService, name, args, async () =>
+      const result = await withAudit(bundle.auditService, name, args, async () =>
         bundle.imapService.updateMessageFlags(emailId, flagsToAdd, flagsToRemove, uidValidity),
       );
-      return createTextResult(result, false, [emailSource({ id: prefixedIdFor(bundle, emailId) } as Parameters<typeof emailSource>[0])]);
+      return createTextResult(withPrefixedIds(bundle, result), false, [emailSource({ id: prefixedIdFor(bundle, emailId) } as Parameters<typeof emailSource>[0])]);
     }
 
     case "bulk_move": {
@@ -784,12 +782,13 @@ export async function handleMessageActionTool(name: string, args: Record<string,
       );
       const prefixedResult: BatchActionResult = {
         ...result,
-        results: result.results.map((entry) => ({ ...entry, emailId: withAccountPrefix(outputSlug, entry.emailId) })),
+        results: result.results.map((entry) => prefixEntry(bundle, entry)),
+        notAttempted: result.notAttempted?.map((id) => prefixedIdFor(bundle, id)),
       };
 
       const sources = [
-        threadSource(thread),
-        ...result.results.flatMap((entry) => (entry.ok ? emailSourceFromActionResult(entry.result) : [])),
+        threadSource({ ...thread, id: prefixedIdFor(bundle, thread.id) }),
+        ...prefixedResult.results.flatMap((entry) => (entry.ok ? emailSourceFromActionResult(entry.result) : [])),
       ];
 
       return createTextResult(

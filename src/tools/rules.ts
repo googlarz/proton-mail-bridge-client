@@ -4,13 +4,13 @@ import { planChanges, type MailRule, type PlannedChange, type RulePatch, type Ru
 import { exportSieve } from "../services/sieve-export.js";
 import type { EmailSummary } from "../types/index.js";
 import { ensureDestructiveConfirmed, ensureMailboxWriteAllowed, ensureOutboundRecipientsAllowed, ensureSendAllowed } from "../utils/runtime-policy.js";
-import { assertApprovedContentUnchanged, ruleApprovalDigest } from "../utils/approval.js";
+import { assertApprovedContentUnchanged, contentDigest, ruleApprovalDigest } from "../utils/approval.js";
 import { normalizeBoolean, optionalBoolean, optionalInteger } from "../utils/helpers.js";
 import { optionalString, requireString } from "./args.js";
 import { withAudit } from "./audit.js";
 import type { ToolContext } from "./context.js";
 import { createTextResult, type ToolResult } from "./results.js";
-import { assertPlanAllowed, describe, executePlan, requiredActions } from "./rules-runner.js";
+import { assertPlanAllowed, describe, executePlan, normalizeTrashRules, requiredActions } from "./rules-runner.js";
 
 // Mailbox rules: scan for proposals, keep rules, and apply them to mail that is already there (after a preview).
 
@@ -26,12 +26,18 @@ export function rulePatch(args: Record<string, unknown>, proposal?: RuleProposal
   };
 }
 
+export function applyRulesDigest(target: AccountBundle, rules: MailRule[], plan: PlannedChange[], limit: number): string {
+  const changes = plan.map(({ email, ...change }) => ({ ...change, id: email.id, messageId: email.messageId, isRead: email.isRead }));
+  return contentDigest(JSON.stringify({ account: target.account.address, rules, changes, limit }));
+}
+
 /** What apply_rules would do to the mail in the local index, per rule and message; it changes nothing. */
-export async function planApplyRules(target: AccountBundle, ruleId: string | undefined): Promise<{ rules: MailRule[]; plan: PlannedChange[] }> {
+export async function planApplyRules(target: AccountBundle, ruleId: string | undefined, preview = false): Promise<{ rules: MailRule[]; plan: PlannedChange[] }> {
   const all = await target.rulesService.allRules();
   if (ruleId && !all.some((rule) => rule.id === ruleId)) throw new McpError(ErrorCode.InvalidParams, `No rule with id ${ruleId}.`);
-  // A named rule runs even if it is switched off (to try it); otherwise the enabled ones.
-  const rules = ruleId ? all.filter((rule) => rule.id === ruleId).map((rule) => ({ ...rule, enabled: true })) : all.filter((rule) => rule.enabled);
+  const selected = all.filter((rule) => ruleId ? rule.id === ruleId : rule.enabled);
+  if (!preview && selected.some((rule) => !rule.enabled)) throw new McpError(ErrorCode.InvalidParams, "A disabled rule can only be previewed.");
+  const rules = await normalizeTrashRules(target, selected.map((rule) => ({ ...rule, enabled: true })));
   if (rules.length === 0) return { rules, plan: [] };
   const folders = [...new Set(rules.map((rule) => rule.when.folder ?? "INBOX"))];
   const emails: EmailSummary[] = [];
@@ -86,24 +92,22 @@ export async function handleRuleTool(name: string, args: Record<string, unknown>
       const proposal = proposalId ? await target.rulesService.findProposal(proposalId) : undefined;
       if (proposalId && !proposal) throw new McpError(ErrorCode.InvalidParams, `No pending proposal ${proposalId}. Run suggest_rules to see the current ones.`);
       const patch = rulePatch(args, proposal);
-      // Validate first (a bad rule fails with its own message), actions apply the policy to what it would do.
-      const existing = patch.id ? (await target.rulesService.allRules()).find((rule) => rule.id === patch.id) : undefined;
-      const effectiveThen = (patch.actions ?? existing?.actions) as MailRule["actions"] | undefined;
-      if (effectiveThen?.forwardTo?.length && patch.enabled !== false) {
+      const disableOnly = patch.id && patch.enabled === false && Object.keys(args).every((key) => ["account", "id", "enabled", "confirmed"].includes(key));
+      if (!disableOnly) ensureMailboxWriteAllowed(runtime);
+      // Check the effective recipients under the store lock, including when enabling a stored rule by id.
+      const rule = await withAudit(target.auditService, name, args, async () => target.rulesService.set(patch, Date.now(), (effective) => {
+        assertApprovedContentUnchanged(args, "rule", ruleApprovalDigest(effective), name);
+        const recipients = (effective.actions as MailRule["actions"] | undefined)?.forwardTo;
+        if (!effective.enabled || !recipients?.length) return;
         // Forwarding to an address of the same account would feed the copy back into the rule.
         const own = new Set(target.ownAddresses.map((address) => address.trim().toLowerCase()));
-        const loop = effectiveThen.forwardTo.find((address) => own.has(address.trim().toLowerCase()));
+        const loop = recipients.find((address) => own.has(address.trim().toLowerCase()));
         if (loop) throw new McpError(ErrorCode.InvalidParams, `${loop} is an address of this account, so the forwarded copy would come back and be forwarded again. Forward to another address.`);
         // It sends mail on its own: everything a send needs, and a confirmation like one.
         ensureSendAllowed(runtime);
-        ensureOutboundRecipientsAllowed(runtime, target.config.smtp.username, effectiveThen.forwardTo);
-        ensureDestructiveConfirmed(runtime, normalizeBoolean(args.confirmed, false), `Switch on forwarding from ${target.account.address} to ${effectiveThen.forwardTo.join(", ")}: it will send mail without asking each time`);
-      } else if (patch.enabled !== false) {
-        ensureMailboxWriteAllowed(runtime);
-      }
-      // The person was asked about this rule (or proposal): it is refused if what is stored now makes another one.
-      const rule = await withAudit(target.auditService, name, args, async () =>
-        target.rulesService.set(patch, Date.now(), (effective) => assertApprovedContentUnchanged(args, "rule", ruleApprovalDigest(effective), name)));
+        ensureOutboundRecipientsAllowed(runtime, target.config.smtp.username, recipients);
+        ensureDestructiveConfirmed(runtime, normalizeBoolean(args.confirmed, false), `Switch on forwarding from ${target.account.address} to ${recipients.join(", ")}: it will send mail without asking each time`);
+      }));
       const warnings: string[] = [];
       if (rule.enabled && !target.backgroundSyncService.getStatus().enabled) warnings.push("Background sync is off (PROTONMAIL_AUTO_SYNC), so the rule only acts on mail when you run apply_rules.");
       if (rule.enabled && (rule.actions.trash || rule.actions.delete)) warnings.push("This rule trashes or deletes, so it never runs by itself: use apply_rules (it shows a preview first).");
@@ -122,7 +126,7 @@ export async function handleRuleTool(name: string, args: Record<string, unknown>
       const ruleId = optionalString(args, "ruleId");
       const all = await target.rulesService.allRules();
       if (ruleId && !all.some((rule) => rule.id === ruleId)) throw new McpError(ErrorCode.InvalidParams, `No rule with id ${ruleId}.`);
-      // A named rule is exported even if it is switched off, the way apply_rules runs it.
+      // A named rule is exported even if it is switched off.
       const rules = ruleId ? all.filter((rule) => rule.id === ruleId).map((rule) => ({ ...rule, enabled: true })) : all;
       const result = exportSieve(rules);
       return createTextResult({
@@ -140,11 +144,13 @@ export async function handleRuleTool(name: string, args: Record<string, unknown>
       const dryRun = normalizeBoolean(args.dryRun, true);
       const limit = optionalInteger(args.limit, 1, 1000) ?? 200;
       const ruleId = optionalString(args, "ruleId");
-      const { rules, plan } = await planApplyRules(target, ruleId);
+      const { rules, plan } = await planApplyRules(target, ruleId, dryRun);
+      if (!dryRun) assertApprovedContentUnchanged(args, "plan", applyRulesDigest(target, rules, plan, limit), name);
       if (rules.length === 0) return createTextResult({ account: target.account.address, dryRun, note: "There are no enabled rules." });
-      const kinds = requiredActions(plan);
+      const kinds = requiredActions(plan.slice(0, limit));
       if (!dryRun) {
         assertPlanAllowed(target, plan.slice(0, limit));
+        if (kinds.includes("forward")) ensureDestructiveConfirmed(runtime, normalizeBoolean(args.confirmed, false), "Forward matching mail");
         if (kinds.includes("delete")) {
           ensureDestructiveConfirmed(runtime, normalizeBoolean(args.confirmed, false), `Delete ${plan.filter((change) => change.disposition?.kind === "delete").length} message(s) for good`);
         }

@@ -4,6 +4,35 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [2.24.0] — 2026-12-21
+
+A review of the whole server, with fixes across the command line, installer, rules, drafts, mail operations and audit log. Read **Changed behaviour** before upgrading.
+
+### Changed behaviour
+
+- Saving an attachment or exporting mail needs `PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR`, also when no destination is given.
+- Automatically named exports carry a short account hash, so two accounts no longer write the same file.
+- In messages with several attachments, attachment ids follow the MIME part. Older checksum ids still resolve.
+- Disabled rules can only be previewed, and a manual run that forwards needs `confirmed`.
+- The command line rejects unknown or malformed switches and missing values (exit code 2), and `send --wait` exits non-zero when delivery does not succeed.
+- A safety setting that still holds an unresolved `${...}` placeholder now stops the start.
+- The auto-reply stays silent when the Sent folder is not indexed and it cannot tell whether you already answered.
+- Thread operations that cannot search every folder act on what they found and report it as incomplete. The search has a 20 second budget, and rules can forward more than 20 attachments.
+- `PROTONMAIL_OCR_COMMAND` must name a program on your PATH or use absolute paths: it now runs in an empty temporary folder.
+- `get_audit_logs` offsets count back from the newest entry, and an audit integrity warning stays until the log is re-baselined.
+
+### Fixed
+
+- **Approval matches what runs.** `apply_rules` executes only the plan that was approved, and moves or restores into Trash are treated as deletions.
+- **Updating through the setup wizard keeps existing restrictions**, and the installer no longer prints passwords.
+- **The MCP registry entry starts the server** instead of the command-line help.
+- **OCR checks the image signature** and runs in an empty directory, so an attachment that merely claims to be an image cannot make it read other files.
+- **Drafts and sending:** concurrent edits no longer lose attachments or send an older body, replies go to the right recipient, and replies and forwards include the active outgoing note.
+- **Several accounts:** message ids keep their account prefix, and audit entries of every account are listed.
+- **Mail operations** report failures instead of success, and check the mailbox generation before acting.
+- Automatic rules and auto-replies assess the message itself (HTML up to 2 million characters), not its preview.
+- Embedding endpoint credentials are kept out of logs, and error responses are size-limited.
+
 ## [2.23.1] — 2026-12-19
 
 ### Fixed

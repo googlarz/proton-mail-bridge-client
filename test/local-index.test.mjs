@@ -2546,6 +2546,8 @@ test("opening an index created before the is_automated column migrates in place 
     try {
       const columns = db.prepare(`PRAGMA table_info(messages)`).all().map((row) => row.name);
       assert.ok(columns.includes("is_automated"));
+      assert.ok(columns.includes("security_level"));
+      assert.equal(recent[0].securityLevel, undefined);
       assert.equal(db.prepare(`SELECT is_automated FROM messages WHERE email_id = 'INBOX::1'`).get().is_automated, null);
     } finally {
       db.close();

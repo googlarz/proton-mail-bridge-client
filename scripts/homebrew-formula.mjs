@@ -70,7 +70,7 @@ async function main(argv) {
   const writeIndex = argv.indexOf("--write");
   const target = writeIndex === -1 ? undefined : argv[writeIndex + 1];
   if (writeIndex !== -1 && !target) throw new Error("--write requires a path.");
-  const version = argv.find((arg, i) => !arg.startsWith("--") && i !== writeIndex + 1);
+  const version = argv.find((arg, i) => !arg.startsWith("--") && (writeIndex === -1 || i !== writeIndex + 1));
   const formula = renderFormula({ version, sha256: await fetchTarballSha256(version) });
   if (target) {
     writeFileSync(target, formula);

@@ -5,7 +5,7 @@ import { type ActionableThreadSummary, type EmailAddress, type EmailSummary, typ
 import { refreshIndexForSearch, maybeRefreshLocalIndex, getAnalyticsSampleFromIndex } from "./index-refresh.js";
 import { type AccountBundle } from "../services/account-manager.js";
 import { embeddingsFor, MAX_VECTORS, type EmbeddingService } from "../services/embedding-service.js";
-import { parseSearchQuery } from "../services/local-index-service.js";
+import { parseSearchQuery, summarizeThread } from "../services/local-index-service.js";
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { assessMail } from "../utils/mail-security.js";
 import { formatEmailDetailOutput, extractUnsubscribeInfo } from "./compose.js";
@@ -76,7 +76,7 @@ async function rankSemantically(
 }
 
 export async function handleReadingTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
-  const { config, accountManager, imapService, analyticsService, auditService, localIndexService, resolveAccountArg, resolveFolderTarget, selectedBundles, evaluateReminders, resolveAccountForEmailId, prefixedIdFor, slugForBundle, taint } = ctx;
+  const { config, accountManager, imapService, analyticsService, localIndexService, resolveAccountArg, resolveFolderTarget, selectedBundles, evaluateReminders, resolveAccountForEmailId, prefixedIdFor, slugForBundle, taint } = ctx;
   switch (name) {
     case "get_emails": {
       const effectiveLimit = normalizeLimit(args.limit, 50);
@@ -967,21 +967,12 @@ export async function handleReadingTool(name: string, args: Record<string, unkno
       const rawFolders = args?.folders;
       const threadFolders = Array.isArray(rawFolders) ? rawFolders.filter((f): f is string => typeof f === "string") : undefined;
       const rawThread = await threadBundle.localIndexService.getThreadById(unprefixedThreadId);
-      const thread = threadAccountSlug
-        ? {
-            ...rawThread,
-            id: withAccountPrefix(threadAccountSlug, rawThread.id),
-            messageIds: rawThread.messageIds.map((id) => withAccountPrefix(threadAccountSlug, id)),
-          }
-        : rawThread;
-      const filteredThread = threadFolders && threadFolders.length > 0
-        ? {
-            ...thread,
-            messages: thread.messages.filter((message) => threadFolders.includes(message.folder)),
-            messageCount: thread.messages.filter((message) => threadFolders.includes(message.folder)).length,
-            unreadCount: thread.messages.filter((message) => threadFolders.includes(message.folder) && !message.isRead).length,
-          }
-        : thread;
+      const thread = tagAccountIds(threadAccountSlug, rawThread);
+      let filteredThread = thread;
+      if (threadFolders?.length) {
+        const messages = thread.messages.filter((message) => threadFolders.includes(message.folder));
+        filteredThread = { ...summarizeThread(thread.id, messages), messages };
+      }
       // Same per-call attachment trimming as every search/list tool — see
       // projectFields' comment. get_thread_by_id's messages carry full
       // MailboxMessage/EmailSummary objects (unlike get_threads' lean
@@ -1197,6 +1188,9 @@ export async function handleReadingTool(name: string, args: Record<string, unkno
     }
 
     case "export_email": {
+      if (!config.runtime.allowFileDownloadDir?.trim()) {
+        throw new McpError(ErrorCode.InvalidParams, "Set PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to enable exporting mail to disk.");
+      }
       const rawEmailId = requireString(args, "emailId");
       const { bundle, rest: emailId } = resolveAccountForEmailId(rawEmailId);
       const format = optionalString(args, "format")?.toLowerCase() ?? "eml";
@@ -1223,7 +1217,7 @@ export async function handleReadingTool(name: string, args: Record<string, unkno
           })),
         }));
       };
-      const result = await withAudit(auditService, name, args, async () =>
+      const result = await withAudit(bundle.auditService, name, args, async () =>
         format === "eml"
           ? bundle.imapService.exportEmail(emailId, optionalString(args, "outputPath"))
           : bundle.imapService.exportPrintable(emailId, {

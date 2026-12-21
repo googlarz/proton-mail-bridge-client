@@ -211,3 +211,28 @@ test("a forwarding rule may not point at an address of the same account (the cop
     }
   });
 });
+
+test("read-only permits only disabling an existing rule or automatic reply", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "disable-"));
+  const config = configFor(dir, 9, { readOnly: true, allowSend: false });
+  const manager = new AccountManager(config);
+  const bundle = manager.primary();
+  const ctx = createToolContext(config, manager);
+  const { handleTemplateAndReminderTool } = await import("../dist/tools/templates-and-reminders.js");
+  const reply = (args) => handleTemplateAndReminderTool("set_autoresponder", args, ctx);
+  try {
+    await bundle.autoresponderService.set({ enabled: true, body: "old" });
+    await assert.rejects(reply({ enabled: false, body: "new" }), /read-only/);
+    await reply({ enabled: false });
+    assert.equal((await bundle.autoresponderService.get()).rule.body, "old");
+    const rule = { name: "fwd", when: { unread: true, from: ["a@example.org"] }, actions: { forwardTo: ["x@example.org"] } };
+    await assert.rejects(handleRuleTool("set_rule", { ...rule, enabled: false }, ctx), /read-only/);
+    const { id } = await bundle.rulesService.set(rule);
+    await assert.rejects(handleRuleTool("set_rule", { id, enabled: false, name: "changed" }, ctx), /read-only/);
+    await handleRuleTool("set_rule", { id, enabled: false }, ctx);
+    assert.equal((await bundle.rulesService.allRules())[0].enabled, false);
+  } finally {
+    await bundle.localIndexService.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -38,7 +38,7 @@ function email(id, folder, from, to, subject, date) {
   return {
     id: `${folder}::${id}`, folder, uid: id, seq: id, messageId: `<${folder}-${id}@example.com>`, subject,
     from: [from], to: [to], cc: [], bcc: [], replyTo: [], date, internalDate: date, isRead: true, isStarred: false,
-    flags: [], preview: subject, hasAttachments: false, attachments: [], labels: [], isAutomated: false,
+    flags: [], preview: subject, hasAttachments: false, attachments: [], labels: [], isAutomated: false, securityLevel: "ok",
   };
 }
 

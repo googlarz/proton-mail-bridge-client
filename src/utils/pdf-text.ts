@@ -11,6 +11,7 @@ import { encodePng } from "./png.js";
 export const DEFAULT_PDF_MAX_MB = 10;
 export const DEFAULT_PDF_MAX_PAGES = 50;
 export const PDF_EXTRACTION_TIMEOUT_MS = 30_000;
+export const PDF_JOB_GRACE_MS = 2000;
 
 // A page image larger than this is not decoded for OCR.
 const MAX_OCR_IMAGE_PIXELS = 20_000_000;
@@ -18,6 +19,7 @@ const MAX_OCR_IMAGE_PIXELS = 20_000_000;
 export interface PdfTextOptions {
   maxPages?: number;
   timeoutMs?: number;
+  noQueue?: boolean;
   /** For OCR: up to this many pages without text hand back their largest image as a PNG. 0 or unset: none. */
   ocrPages?: number;
 }
@@ -73,6 +75,7 @@ export async function extractPdfText(content: Buffer, options: PdfTextOptions = 
   return slots.run(
     () => runPdfJob(content, options),
     () => new PdfTextError("busy", "Too many documents are being read at the moment; try again in a few seconds."),
+    options.noQueue,
   );
 }
 
@@ -84,7 +87,7 @@ async function runPdfJob(content: Buffer, options: PdfTextOptions): Promise<PdfT
     payload,
     // The child enforces timeoutMs itself; this is the backstop for a parse that cannot be interrupted. In a worker
     // thread (Electron) there is no memory limit, as before.
-    { timeoutMs: timeoutMs + 2000, execArgv: CHILD_EXEC_ARGV },
+    { timeoutMs: timeoutMs + PDF_JOB_GRACE_MS, execArgv: CHILD_EXEC_ARGV },
   );
   if (end.kind === "timeout") throw new PdfTextError("timeout", `Reading the PDF took longer than ${Math.round(timeoutMs / 1000)} seconds and was stopped.`);
   if (end.kind === "message") {

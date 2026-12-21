@@ -58,7 +58,9 @@ export class DeliveryQueueService {
   private readonly queuePath: string;
   private _lock: Promise<void> = Promise.resolve();
   private timer?: NodeJS.Timeout;
-  private started = false;
+  private status: "stopped" | "starting" | "retrying" | "running" = "stopped";
+  private generation = 0;
+  private retryMs = 1000;
   private identityChecked = false;
   // Optional — set via setDraftStore() right after construction in
   // index.ts's wiring. Lets checkDue() close the loop back to the draft that
@@ -104,38 +106,61 @@ export class DeliveryQueueService {
     return this.draftStore;
   }
 
+  getStatus() {
+    return this.status;
+  }
+
   async start(): Promise<void> {
-    if (this.started) return;
-    this.started = true;
+    if (this.status === "running" || this.status === "starting") return;
+    if (this.timer) clearTimeout(this.timer);
+    const generation = ++this.generation;
+    this.status = "starting";
     // A "sending" record left over from a process that died mid-send has an
     // unknown outcome — resolve those before the catch-up pass can touch
     // anything, so we never guess and double-send.
-    await this.recoverInterruptedSends();
+    try {
+      await this.recoverInterruptedSends();
+    } catch (error) {
+      if (generation !== this.generation) return;
+      this.status = "retrying";
+      this.timer = setTimeout(() => {
+        void this.start().catch((retryError) => this.log.error("Queue recovery failed", "DeliveryQueueService", retryError));
+      }, this.retryMs);
+      this.timer.unref?.();
+      this.retryMs = Math.min(this.retryMs * 2, CHECK_INTERVAL_MS);
+      throw error;
+    }
+    // A stop or restart during recovery invalidates this loop.
+    if (generation !== this.generation) return;
+    this.status = "running";
+    this.retryMs = 1000;
     // Catch-up pass immediately, then check periodically. Fire-and-forget,
     // but guarded: an unhandled rejection here (e.g. a file-lock acquisition
     // timeout) would otherwise propagate to index.ts's global handler and
     // take down the whole server over one bad tick.
     void this.checkDue().catch((error) => this.log.error("checkDue failed", "DeliveryQueueService", error));
-    this.scheduleNext();
+    this.scheduleNext(generation);
   }
 
   stop(): void {
-    this.started = false;
+    this.generation++;
+    this.status = "stopped";
+    this.retryMs = 1000;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
   }
 
-  private scheduleNext(): void {
-    if (!this.started) return;
+  private scheduleNext(generation: number): void {
+    if (generation !== this.generation) return;
     this.timer = setTimeout(() => {
       // .catch() before .finally() so a rejection (e.g. a lock-acquire
       // timeout) is swallowed here — logged, not left to become an unhandled
       // rejection — while .finally() still always re-arms the next tick.
       void this.checkDue()
         .catch((error) => this.log.error("checkDue failed", "DeliveryQueueService", error))
-        .finally(() => this.scheduleNext());
+        .finally(() => this.scheduleNext(generation));
     }, CHECK_INTERVAL_MS);
     this.timer.unref?.();
   }

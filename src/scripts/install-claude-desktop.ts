@@ -1,10 +1,14 @@
 import { exec, execFile } from "node:child_process";
-import { constants as fsConstants, readdirSync, realpathSync, statSync } from "node:fs";
+import { constants as fsConstants, realpathSync } from "node:fs";
 import { access, chmod, copyFile, cp, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+
+import { jsonErrorLocation } from "../utils/json-error.js";
+import { findMsixClaudeConfig } from "../utils/claude-config.js";
+export { findMsixClaudeConfig };
 
 const DEFAULT_SERVER_NAME = "proton-mail-bridge";
 const execFileAsync = promisify(execFile);
@@ -139,42 +143,6 @@ export function resolveClaudeDesktopConfigPath(explicitPath?: string): string {
     default:
       return join(homedir(), ".config", "Claude", "claude_desktop_config.json");
   }
-}
-
-// The Microsoft Store (MSIX) build of Claude Desktop keeps its data outside the classic %APPDATA%. Since October 2026
-// that is %LOCALAPPDATA%\\Claude-Data\\claude_<package id>\\; before it was inside the package folder,
-// %LOCALAPPDATA%\\Packages\\Claude_<package id>\\LocalCache\\Roaming\\Claude\\ (which now holds only a marker file). The
-// config that exists wins (the newest, if both do); with a Claude-Data folder but no config yet, that folder is where
-// one belongs.
-export function findMsixClaudeConfig(localAppData = process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local")): string | undefined {
-  const found: Array<{ path: string; modified: number }> = [];
-  const note = (candidate: string) => {
-    try {
-      found.push({ path: candidate, modified: statSync(candidate).mtimeMs });
-    } catch {
-      // no config there
-    }
-  };
-  let claudeDataFolder: string | undefined;
-  try {
-    for (const entry of readdirSync(join(localAppData, "Claude-Data"))) {
-      if (!/^claude_/i.test(entry)) continue;
-      claudeDataFolder ??= join(localAppData, "Claude-Data", entry, "claude_desktop_config.json");
-      note(join(localAppData, "Claude-Data", entry, "claude_desktop_config.json"));
-    }
-  } catch {
-    // no Claude-Data folder
-  }
-  try {
-    for (const entry of readdirSync(join(localAppData, "Packages"))) {
-      if (!/^(Claude|AnthropicPBC\.Claude)_/i.test(entry)) continue;
-      note(join(localAppData, "Packages", entry, "LocalCache", "Roaming", "Claude", "claude_desktop_config.json"));
-    }
-  } catch {
-    // no Packages folder (not a Store install)
-  }
-  if (found.length > 0) return found.sort((a, b) => b.modified - a.modified)[0].path;
-  return claudeDataFolder;
 }
 
 export function resolveClaudeDesktopRuntimeDir(explicitPath?: string): string {
@@ -496,23 +464,14 @@ export function mergeClaudeDesktopConfig(
   };
 }
 
-function lineOf(raw: string, message: string): string {
-  const line = message.match(/\(line (\d+)/)?.[1];
-  if (line) return line;
-  const position = message.match(/position (\d+)/)?.[1];
-  if (position) return String(raw.slice(0, Number(position)).split("\n").length);
-  return "unknown";
-}
-
 export function parseClaudeDesktopConfig(raw: string, configPath: string): Record<string, unknown> {
   const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
     throw new Error(
-      `${basename(configPath)} is not valid JSON at line ${lineOf(text, message)}: ${message} — Claude Desktop does not accept comments or trailing commas. The file was not changed.`,
+      `${basename(configPath)} is not valid JSON${jsonErrorLocation(text, error)}: Claude Desktop does not accept comments or trailing commas. The file was not changed.`,
     );
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -699,17 +658,15 @@ export async function installClaudeDesktopConfig(options: InstallOptions = {}): 
   };
 }
 
+export function printableInstallResult(result: Awaited<ReturnType<typeof installClaudeDesktopConfig>>) {
+  const { command, args, cwd } = result.serverConfig;
+  return { ...result, serverConfig: { command, args, cwd } };
+}
+
 async function main(): Promise<void> {
   const options = parseCliArgs(process.argv.slice(2));
   const result = await installClaudeDesktopConfig(options);
-  const printable = {
-    ...result,
-    serverConfig: {
-      ...result.serverConfig,
-      ...(result.serverConfig.env ? { env: redactEnv(result.serverConfig.env) } : {}),
-    },
-  };
-  process.stdout.write(`${JSON.stringify(printable, null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify(printableInstallResult(result), null, 2)}\n`);
   for (const warning of result.warnings) {
     process.stderr.write(`Warning: ${warning}\n`);
   }
