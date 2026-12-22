@@ -179,6 +179,7 @@ export async function handleTriageTool(name: string, args: Record<string, unknow
               const runtime = bundle.config.runtime;
               await ensureMoveTargetAllowed({ ...runtime, allowedActions: runtime.allowedActions.filter((action) => action !== "trash") }, bundle.imapService, item.target);
               const result = await bundle.imapService.moveEmail(item.emailId, item.target as string, uidValidity);
+              if (result.alreadyInTarget) throw new Error(result.note);
               out.push(result.targetEmailId ? { n: item.n, ok: true, undo: { kind: "move", emailId: result.targetEmailId, backTo: original } } : { n: item.n, ok: true, notUndoable: "no new id was returned" });
             } else if (item.action === "mark_read") {
               const current = await bundle.imapService.getEmailById(item.emailId);
@@ -241,7 +242,8 @@ export async function handleTriageTool(name: string, args: Record<string, unknow
             if (item.undo.kind === "move") {
               ensureEmailActionAllowed(bundle.config.runtime, "move");
               await ensureMoveTargetAllowed(bundle.config.runtime, bundle.imapService, item.undo.backTo);
-              await bundle.imapService.moveEmail(item.undo.emailId, item.undo.backTo);
+              const result = await bundle.imapService.moveEmail(item.undo.emailId, item.undo.backTo);
+              if (result?.alreadyInTarget) throw new Error(result.note);
             } else if (item.undo.kind === "unread") {
               ensureEmailActionAllowed(bundle.config.runtime, "mark_read");
               const result = await bundle.imapService.markEmailRead(item.undo.emailId, false);

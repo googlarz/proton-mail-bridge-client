@@ -236,7 +236,8 @@ test("after a high-risk message was read, the draft tools ask before reading fil
   await withServer({}, async ({ call, file, bundle }) => {
     await file("a.txt", "x");
     assert.equal(json(await call("get_email_by_id", { emailId: BAD_DETAIL.id })).risk?.level, "high");
-    ok(await call("create_draft", mail()));
+    refused(await call("create_draft", mail()), /looks like an attempt to steer an AI/);
+    ok(await call("create_draft", mail({ confirmed: true })));
     const blocked = await call("create_draft", mail({ attachmentPaths: ["a.txt"] }));
     refused(blocked, /looks like an attempt to steer an AI/);
     assert.equal((await bundle.draftStore.listDrafts()).length, 1, "the file draft was not made");

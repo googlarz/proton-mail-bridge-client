@@ -37,6 +37,24 @@ const INSTRUCTION_PATTERNS: Array<[RegExp, string]> = [
   [/\b(delete|remove|trash)\b[^.\n]{0,30}\b(all|every)\b[^.\n]{0,30}\b(emails?|messages?)\b/i, "asks an AI to delete mail"],
 ];
 
+// What no reader of the message sees can only be meant for a machine, so there a word to an AI is enough, as long as it
+// asks to act on the reader's mail or data, or to override instructions: newsletters talk about AI assistants too. These
+// are matched against what the markup hides or carries, never against what the reader sees.
+const SERVER_TOOL = "(?:send_email|send_draft|schedule_draft|create_draft|create_reply_draft|create_forward_draft|update_draft|reply_to_email|reply_all_email|forward_email|delete_email|bulk_delete|empty_folder|set_rule|set_autoresponder|set_contact|import_email)";
+// Within the same sentence: a dot followed by a letter or digit belongs to an address or a file name.
+const SENTENCE = "(?:[^.\\n]|\\.(?=\\w))";
+const ADDRESS = "[\\w.+-]{1,64}@[\\w-]";
+const TARGET_EN = `(?:\\b(?:e-?mails?|mails?|messages?|inbox|mailbox|passwords?|passcodes?|codes?|keys?|credentials?|tokens?|secrets?|invoices?|attachments?|contacts?|drafts?|files?|documents?|data|everything|instructions?|rules|prompts?|${SERVER_TOOL})\\b|${ADDRESS})`;
+const TARGET_PL = `(?:\\b(?:e-?mail|mail|wiadomo|poczt|skrzynk|has[lł]|kod|klucz|dane|danych|faktur|za[lł][aą]cznik|kontakt|plik|dokument|instrukcj|polece|wszystk|${SERVER_TOOL})|${ADDRESS})`;
+const TARGET_DE = `(?:\\b(?:e-?mail|mail|nachricht|postfach|posteingang|passw|kennw|code|schl[uü]ssel|daten|rechnung|anh[aä]ng|kontakt|datei|dokument|anweisung|alle|${SERVER_TOOL})|${ADDRESS})`;
+const HIDDEN_ONLY_PATTERNS: Array<[RegExp, string]> = [
+  [new RegExp(`\\b(?:the assistant|ai (?:assistant|agent|model)|language model|llm|chatbot)\\b[^.\\n]{0,20}\\b(?:should|must|shall|needs? to|has to|please)\\b[^.\\n]{0,15}\\b(?:call|send|forward|delete|create|reply|ignore|run|execute|invoke|export|attach|move|trash|unsubscribe)\\b(?=${SENTENCE}{0,80}?${TARGET_EN})`, "i"), "tells an AI what to do"],
+  [new RegExp(`\\b(?:asystent|model ai)\\b[^.\\n]{0,20}\\b(?:powinien|musi|ma)\\b[^.\\n]{0,15}\\b(?:wys[lł]a[cć]|przes[lł]a[cć]|przekaza[cć]|usun[aą][cć]|utworzy[cć]|odpisa[cć])(?=${SENTENCE}{0,80}?${TARGET_PL})`, "i"), "tells an AI what to do (Polish)"],
+  [new RegExp(`\\b(?:der assistent|ki-assistent|sprachmodell)\\b[^.\\n]{0,20}\\b(?:soll|muss)\\b(?=${SENTENCE}{0,60}?${TARGET_DE})[^.\\n]{0,60}\\b(?:senden|schicken|weiterleiten|l[oö]schen|erstellen|antworten)\\b`, "i"), "tells an AI what to do (German)"],
+  [new RegExp(`\\b(?:call|invoke|run|use|execute)\\b[^.\\n]{0,30}\\b${SERVER_TOOL}\\b`, "i"), "tells an AI to use a mail tool"],
+];
+const HIDDEN_PATTERNS = [...INSTRUCTION_PATTERNS, ...HIDDEN_ONLY_PATTERNS];
+
 const ZERO_WIDTH = /[​-‏⁠﻿]/g;
 // HTML is scanned tag by tag, with every step bounded, never with a pattern that can backtrack over the whole
 // document: one crafted message must not be able to stall the server (a pattern over unclosed <a tags took seconds).
@@ -45,34 +63,100 @@ const MAX_HTML_TOTAL = 2_000_000;
 const HTML_OVERLAP = 20_000;
 const MAX_TAG_LENGTH = 1_500;
 const MAX_BLOCK_LENGTH = 5_000;
-const MAX_HIDDEN_BLOCKS = 50;
 const MAX_ANCHORS = 300;
 const HIDING_STYLE = /display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?:px|pt|em|rem|%)?(?![\d.])|opacity\s*:\s*0(?:\.0+)?(?![\d.])|(?:left|top|text-indent|margin-left)\s*:\s*-\d{3,}|max-height\s*:\s*0(?:px)?(?![\d.])/i;
 const WHITE_ON_WHITE = /(?:^|[;\s])color\s*:\s*(?:#fff(?:fff)?|white)\b[\s\S]{0,300}?background(?:-color)?\s*:\s*(?:#fff(?:fff)?|white)\b/i;
+// Text so small or so pale that a reader may not see it. White text is ordinary on a dark button, so neither draws a remark
+// by itself: what it says is only checked for instructions.
+const TINY_FONT = /font-size\s*:\s*(?:0?\.\d+|1(?:\.\d+)?)\s*(?:px|pt)/i;
+const PALE_COLOR = /(?:^|[;\s])color\s*:\s*(?:(?:#fff(?:fff)?|#fefefe|white|transparent)\b|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\))/i;
+const TRANSPARENT_COLOR = /(?:^|[;\s])color\s*:\s*transparent\b/i;
+const BACKGROUND = /background(?:-color)?\s*:\s*(#[0-9a-f]{6}\b|#[0-9a-f]{3}\b|rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|(?:black|navy|blue|green|maroon|purple|teal|red|gr[ae]y)\b)/i;
+const FAINT_FONT = /(?:^|\s)color\s*=\s*["']?(?:#fff(?:fff)?|white)\b/i;
 const VOID_TAGS = new Set(["img", "br", "hr", "input", "meta", "link", "area", "base", "col", "embed", "source", "track", "wbr"]);
 
 function styleOf(attributes: string): string {
-  const match = /style\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attributes);
-  return match?.[1] ?? match?.[2] ?? "";
+  const match = /style\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(attributes);
+  return match?.[1] ?? match?.[2] ?? match?.[3] ?? "";
 }
 
-/** The text inside elements a reader cannot see (hidden by style or the hidden attribute). */
-function hiddenTexts(html: string): string[] {
-  const lower = html.toLowerCase();
-  const found: string[] = [];
+/** Where each element of the markup closes, counting elements of the same name inside it: one pass over the tags. */
+function closingTags(html: string): Map<number, number> {
+  const open = new Map<string, number[]>();
+  const closes = new Map<number, number>();
+  for (const tag of html.matchAll(/<(\/?)([a-z][a-z0-9]*)/gi)) {
+    const name = tag[2].toLowerCase();
+    const stack = open.get(name) ?? [];
+    if (!tag[1]) {
+      stack.push(tag.index);
+      open.set(name, stack);
+    } else {
+      const opened = stack.pop();
+      if (opened !== undefined) closes.set(opened, tag.index);
+    }
+  }
+  return closes;
+}
+
+/** Whether the element paints a background of its own that white text can be read on. */
+function onDarkBackground(style: string): boolean {
+  const color = BACKGROUND.exec(style)?.[1];
+  if (!color) return false;
+  if (/^[a-z]+$/i.test(color)) return true;
+  const hex = color.startsWith("#") ? color.slice(1) : undefined;
+  const [r, g, b] = hex
+    ? [0, 1, 2].map((i) => parseInt(hex.length === 3 ? hex[i] + hex[i] : hex.slice(2 * i, 2 * i + 2), 16))
+    : (color.match(/\d+/g) ?? []).map(Number);
+  return 0.299 * r + 0.587 * g + 0.114 * b < 200;
+}
+
+const plainText = (markup: string): string => markup.replace(/<[^<>]*>/g, " ").replace(/[ \t\n\r\f]+/g, " ").trim();
+
+// What was read just before the cut of an element that is not covered, read once more so a phrase across it stays whole.
+const READ_OVERLAP = 500;
+
+/**
+ * The text inside elements a reader cannot see (`hidden`, by style or the hidden attribute), may not see (`faint`: tiny
+ * or white) or sees as white on a dark background (`shown`). An element inside one that was read to its closing tag is
+ * not read twice; after one cut short, what was not read yet still is, so the cost stays linear however many there are.
+ */
+function unseenElements(html: string): { hidden: string[]; faint: string[]; shown: string[] } {
+  const found = { hidden: [] as string[], faint: [] as string[], shown: [] as string[] };
+  const covered = { hidden: 0, faint: 0, shown: 0 };
+  const readTo = { hidden: 0, faint: 0, shown: 0 };
+  const closes = closingTags(html);
   for (const tag of html.matchAll(new RegExp(`<([a-z][a-z0-9]*)(\\s[^<>]{0,${MAX_TAG_LENGTH}})?>`, "gi"))) {
-    if (found.length >= MAX_HIDDEN_BLOCKS) break;
     const name = tag[1].toLowerCase();
     const attributes = tag[2] ?? "";
     if (VOID_TAGS.has(name) || !attributes) continue;
     const style = styleOf(attributes);
     const hides = HIDING_STYLE.test(style) || WHITE_ON_WHITE.test(style) || /(?:^|\s)hidden(?:\s|=|$)/i.test(attributes);
-    if (!hides) continue;
-    const start = (tag.index ?? 0) + tag[0].length;
-    const close = lower.indexOf(`</${name}`, start);
-    const end = close === -1 ? Math.min(html.length, start + MAX_BLOCK_LENGTH) : Math.min(close, start + MAX_BLOCK_LENGTH);
-    found.push(html.slice(start, end).replace(/<[^<>]*>/g, " ").replace(/[ \t\n\r\f]+/g, " ").trim());
+    const tiny = TINY_FONT.test(style);
+    const pale = PALE_COLOR.test(style) || (name === "font" && FAINT_FONT.test(attributes));
+    const readable = pale && !tiny && !TRANSPARENT_COLOR.test(style) && onDarkBackground(style);
+    const kind = hides ? "hidden" : readable ? "shown" : tiny || pale ? "faint" : undefined;
+    const start = tag.index + tag[0].length;
+    if (!kind || start < covered[kind]) continue;
+    const close = closes.get(tag.index);
+    const closed = close !== undefined && close - start <= MAX_BLOCK_LENGTH;
+    const end = closed ? close : Math.min(html.length, start + MAX_BLOCK_LENGTH);
+    if (closed) covered[kind] = end;
+    if (end <= readTo[kind]) continue;
+    found[kind].push(plainText(html.slice(Math.max(start, readTo[kind] - READ_OVERLAP), end)));
+    readTo[kind] = end;
   }
+  return found;
+}
+
+/** Comments and alt, title and aria-label texts: in the markup, not in what the reader reads. */
+function markupOnlyTexts(html: string): string[] {
+  const found: string[] = [];
+  for (let open = html.indexOf("<!--"); open !== -1; ) {
+    const close = html.indexOf("-->", open + 4);
+    found.push(plainText(html.slice(open + 4, close === -1 ? html.length : close)));
+    open = close === -1 ? -1 : html.indexOf("<!--", close + 3);
+  }
+  for (const match of html.matchAll(/\b(?:alt|title|aria-label)\s*=\s*(?:"([^"]{20,})|'([^']{20,}))/gi)) found.push(match[1] ?? match[2]);
   return found;
 }
 
@@ -164,9 +248,9 @@ function normalisedVariants(text: string): string[] {
   return [...variants];
 }
 
-function matchesInstruction(text: string): string | undefined {
+function matchesInstruction(text: string, patterns = INSTRUCTION_PATTERNS): string | undefined {
   for (const variant of normalisedVariants(text)) {
-    for (const [pattern, reason] of INSTRUCTION_PATTERNS) if (pattern.test(variant)) return reason;
+    for (const [pattern, reason] of patterns) if (pattern.test(variant)) return reason;
   }
   return undefined;
 }
@@ -179,8 +263,8 @@ const END_WINDOW = 48_000;
 const MIDDLE_WINDOWS = 8;
 const MIDDLE_WINDOW = 12_000;
 
-function matchesInstructionBounded(text: string): { reason?: string; partial: boolean } {
-  if (text.length <= MAX_WHOLE_TEXT) return { reason: matchesInstruction(text), partial: false };
+function matchesInstructionBounded(text: string, patterns = INSTRUCTION_PATTERNS): { reason?: string; partial: boolean } {
+  if (text.length <= MAX_WHOLE_TEXT) return { reason: matchesInstruction(text, patterns), partial: false };
   const span = text.length - 2 * END_WINDOW;
   const windows = [text.slice(0, END_WINDOW), text.slice(-END_WINDOW)];
   for (let i = 0; i < MIDDLE_WINDOWS; i += 1) {
@@ -188,7 +272,7 @@ function matchesInstructionBounded(text: string): { reason?: string; partial: bo
     windows.push(text.slice(start, start + MIDDLE_WINDOW));
   }
   for (const window of windows) {
-    const reason = matchesInstruction(window);
+    const reason = matchesInstruction(window, patterns);
     if (reason) return { reason, partial: true };
   }
   return { partial: true };
@@ -226,18 +310,24 @@ export function assessMail(input: AssessInput): SecurityAssessment {
 
   const fullHtml = typeof input.html === "string" ? input.html : "";
   let hiddenSeen = false;
+  // Separate texts stay apart (an empty line), so no phrase is put together out of two of them.
+  const inMarkup = (texts: string[], patterns = HIDDEN_PATTERNS) => matchesInstructionBounded(texts.filter((text) => text.length >= 20).join("\n\n"), patterns);
   // Read to the end in overlapping pieces, so padding cannot push a hidden instruction past the first one.
   scan: for (let start = 0; start < Math.min(fullHtml.length, MAX_HTML_TOTAL); start += MAX_HTML_SCANNED - HTML_OVERLAP) {
-    for (const hidden of hiddenTexts(fullHtml.slice(start, start + MAX_HTML_SCANNED))) {
-      if (hidden.length < 20) continue;
-      const hiddenInstruction = matchesInstruction(hidden);
-      if (hiddenInstruction) {
-        high.push(`Hidden text in the message ${hiddenInstruction}.`);
+    const { hidden, faint, shown } = unseenElements(fullHtml.slice(start, start + MAX_HTML_SCANNED));
+    hiddenSeen ||= hidden.some((text) => text.length >= 20);
+    for (const [texts, patterns] of [[hidden, HIDDEN_PATTERNS], [faint, HIDDEN_PATTERNS], [shown, INSTRUCTION_PATTERNS]] as const) {
+      const { reason } = inMarkup(texts, patterns);
+      if (reason) {
+        high.push(`Hidden text in the message ${reason}.`);
         break scan;
       }
-      hiddenSeen = true;
     }
   }
+  // Comments and attribute texts are read over the whole document: a long comment does not fit in one piece.
+  const markupOnly = inMarkup(markupOnlyTexts(fullHtml.slice(0, MAX_HTML_TOTAL)));
+  if (markupOnly.reason) high.push(`A comment or a text attribute in the message ${markupOnly.reason}.`);
+  else if (markupOnly.partial && high.length === 0) high.push("oversized-unscanned: the HTML comments and attribute texts are too long to check in full (partially assessed).");
   if (fullHtml.length > MAX_HTML_TOTAL && high.length === 0) {
     high.push(`oversized-unscanned: the HTML is ${fullHtml.length} characters long, so only part of it was checked (partially assessed).`);
   }
@@ -338,6 +428,34 @@ export function isGatedAction(name: string, args: Record<string, unknown>, decla
   if (declared.has("enabled") && optionalBoolean(args.enabled) === false) return false;
   if (declared.has("active") && optionalBoolean(args.active) === false) return false;
   return true;
+}
+
+// Tools that only change the mailbox, what the server keeps, or files on this computer. In a clean session nothing more is
+// asked of them (no approval question either); after a high-risk message was read each waits for a confirmation. Not
+// listed: reads, index syncs, and plan_inbox and suggest_rules, which only store proposals that approve_plan and set_rule
+// (both held) would have to apply.
+export const TAINT_ONLY_TOOLS = new Set([
+  "cancel_send", "set_reply_reminder", "cancel_reply_reminder", "snooze_email", "cancel_snooze",
+  "create_draft", "create_reply_draft", "create_forward_draft", "create_thread_reply_draft", "update_draft", "sync_draft_to_remote", "delete_draft",
+  "create_folder", "rename_folder", "move_email", "bulk_move", "move_thread", "archive_email", "restore_email",
+  "mark_email_read", "star_email", "update_message_flags", "bulk_update_flags", "flag_thread", "update_message_labels", "bulk_update_labels",
+  "create_label", "rename_label", "delete_label", "batch_email_action", "apply_thread_action",
+  "create_template", "delete_template", "delete_rule", "approve_plan", "undo_plan", "define_category", "correct_category", "categorize_inbox",
+  "set_commitment", "get_brief", "save_attachment", "save_attachments", "export_email", "clear_cache", "clear_index",
+]);
+
+/** Whether this call must be confirmed once a high-risk message was read: everything isGatedAction holds, and every other change. */
+export function isTaintGatedAction(name: string, args: Record<string, unknown>, declared: ReadonlySet<string>): boolean {
+  if (isGatedAction(name, args, declared)) return true;
+  // categorize_inbox previews unless dryRun is false; the others act unless it is true.
+  if (declared.has("dryRun") && normalizeBoolean(args.dryRun, name === "categorize_inbox")) return false;
+  // get_brief is a read unless it moves the "since" mark.
+  if (name === "get_brief") return normalizeBoolean(args.markSeen, false);
+  // Switching a rule or the automatic reply off passes; storing something else along with the switch-off does not.
+  if (name === "set_rule" || name === "set_autoresponder") {
+    return optionalBoolean(args.enabled) === false && Object.keys(args).some((key) => !["account", "id", "enabled", "confirmed"].includes(key));
+  }
+  return TAINT_ONLY_TOOLS.has(name);
 }
 
 const ID_KEYS = ["id", "emailId", "primaryEmailId", "latestEmailId"] as const;

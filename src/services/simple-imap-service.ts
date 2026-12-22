@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { assessMail, authVerdict } from "../utils/mail-security.js";
 import { assertAttachmentBudget, attachmentLimit, attachFolderHelp } from "../utils/attachment-files.js";
@@ -70,6 +71,8 @@ import { extractOfficeTextAsync, OFFICE_EXTRACTION_TIMEOUT_MS, officeKind, Offic
 import { OCR_MAX_PDF_PAGES, OcrError, ocrImageExtension, runOcr } from "../utils/ocr.js";
 import { describeImapError, isLikelyAuthenticationError, isLikelyCertificateError, isLikelyConnectionError, isLikelyTlsMismatchError } from "./imap-errors.js";
 import { writeFileNoFollow, writeFileUnique } from "../utils/safe-write.js";
+import { withFileLock } from "../utils/file-lock.js";
+import { HeldMessages, identityKeys, identityOf, type MoveIdentity } from "../utils/move-identity.js";
 import { isInsideServerState } from "../utils/server-state-paths.js";
 export { describeImapError, isLikelyAuthenticationError, isLikelyCertificateError, isLikelyConnectionError, isLikelyTlsMismatchError };
 
@@ -259,6 +262,10 @@ const FOLDER_CACHE_TTL_MS = 5 * 60_000;
 // legitimate call covering many messages can reasonably take longer than a
 // single-email round trip.
 const BULK_BATCH_TIMEOUT_MS = 60_000;
+/** How long a move with an unknown outcome is still distrusted after its connection closed. */
+const LOST_MOVE_EXPIRY_MS = 5 * 60_000;
+/** A turn is bounded by its own timeouts, so a move-guard lock this old belongs to a stuck or unrelated process. */
+const MOVE_LOCK_MAX_HELD_MS = 5 * 60_000;
 // resolveMessageLabels runs on every single-email read (get_email_by_id/
 // get_emails_by_ids), not a bulk operation — a much tighter per-folder
 // timeout than BULK_ITEM_TIMEOUT_MS, plus an overall budget so a handful of
@@ -399,6 +406,44 @@ function checkThreadDeadline(deadline: number): void {
 
 function copyUidNote(unmapped: number): ThreadReport {
   return unmapped ? { note: `${unmapped} move(s) acknowledged without a COPYUID mapping; destination UIDs are unknown.` } : {};
+}
+
+// What a move into one folder has to respect. `held` is set for Trash and Drafts only.
+interface MoveGuard {
+  target: string;
+  /** What the target already holds; absent when a second copy there does no harm. */
+  held?: HeldMessages;
+  /** Keys of the messages this operation sent there without a success. */
+  unsure: Set<string>;
+  /** The same across operations, for moves whose outcome is not known: they may still complete. */
+  lost: Map<string, LostMove>;
+}
+
+/** A move whose outcome is not known, with the connection that carried it. */
+interface LostMove {
+  message: MoveIdentity;
+  client: ImapFlow;
+}
+
+/** A call that stops waiting at some point; a move it has not sent by then must not be sent later. */
+interface CallScope {
+  expired: boolean;
+  outer?: CallScope;
+}
+
+const normalizeFolderPath = (path: string): string => trimSlashes(path.trim()).trim().toLowerCase();
+
+const alreadyThereNote = (folder: string): string =>
+  `Already in ${folder} (same message), so it was not moved there again: Proton Bridge would delete it for good. Nothing to retry.`;
+const unconfirmedNote = (folder: string): string =>
+  `Not moved: ${folder} may already hold this message (same Message-ID, or size and date), but it cannot be confirmed to be the same one. If it is, Proton Bridge would delete it for good on a second move. Compare the two, and move it in a Proton app if needed.`;
+const unsureNote = (folder: string): string =>
+  `Not moved: an earlier move of the same message into ${folder} did not complete and may still do so. Check ${folder}; if it is not there, try again in a few minutes.`;
+
+function threadMoveNotes(unmapped: number, alreadyInTarget: number, folder: string | undefined): ThreadReport & { alreadyInTarget?: number } {
+  if (!alreadyInTarget || !folder) return copyUidNote(unmapped);
+  const note = [copyUidNote(unmapped).note, `${alreadyInTarget} message(s): ${alreadyThereNote(folder)}`].filter(Boolean).join(" ");
+  return { alreadyInTarget, note };
 }
 
 function describeThreadFailure(folder: string, uid: number, error: unknown): string {
@@ -834,6 +879,13 @@ export class SimpleIMAPService {
   private client?: ImapFlow;
   private folderCache?: FolderInfo[];
   private folderCacheAt?: number;
+  private guardedMoves: Promise<unknown> = Promise.resolve();
+  private readonly callScope = new AsyncLocalStorage<CallScope>();
+  // Per target folder, by its normalised path.
+  private readonly lostMoves = new Map<string, Map<string, LostMove>>();
+  private readonly closedAt = new WeakMap<ImapFlow, number>();
+  private moveLockUnavailable = false;
+  private readonly heldCache = new Map<string, { validity: string; next: number; count: number; held: HeldMessages }>();
   // The folder list WITHOUT the freshness of its message counts: paths, flags, special-use
   // roles. Every message mutation invalidates folderCache (the counts changed), but not
   // this — see getFolderStructure().
@@ -901,10 +953,12 @@ export class SimpleIMAPService {
       client.on("error", (error) => {
         this.log.warn("IMAP client error", "IMAPService", error);
       });
+      client.once("close", () => this.closedAt.set(client, Date.now()));
 
       this._connectingClient = client;
       try {
-        await client.connect();
+        // Outside any call's scope: what this connection later triggers is not part of the call that opened it.
+        await this.callScope.exit(() => client.connect());
         this.client = client;
       } finally {
         if (this._connectingClient === client) this._connectingClient = undefined;
@@ -2408,6 +2462,167 @@ export class SimpleIMAPService {
     return { emailId, folder, uid, isStarred, notApplied };
   }
 
+  // Every move in this service goes through withMoveGuard and moveGuarded. Proton Bridge takes a message out of the
+  // destination before adding it there again, and taking it out of Trash or Drafts deletes it for good. One message
+  // can sit in several folders (a mail sent to yourself is in INBOX and Sent), so a folder that already holds its
+  // Message-ID must not be given it a second time.
+  private async withMoveGuard<T>(target: string, run: (guard: MoveGuard) => Promise<T>, readTimeoutMs = BULK_BATCH_TIMEOUT_MS): Promise<T> {
+    const destructive = normalizeFolderPath(target) === "drafts" || (await this.isTrashFolder(target)) === true;
+    if (!destructive) return run({ target, unsure: new Set(), lost: new Map() });
+    // One at a time: two calls that both look before either moves would both move.
+    const turn = this.guardedMoves.then(async () => {
+      this.assertStillWanted();
+      const guarded = async (): Promise<T> => {
+        const held = await this.withTimeout(
+          () => this.readHeld(target),
+          readTimeoutMs,
+          `Timed out reading ${target} before moving into it. Nothing was moved.`,
+        );
+        const key = normalizeFolderPath(target);
+        const lost = this.lostMoves.get(key) ?? new Map<string, LostMove>();
+        this.lostMoves.set(key, lost);
+        for (const [name, { message, client }] of lost) {
+          const closed = this.closedAt.get(client);
+          const expired = closed !== undefined && Date.now() - closed > LOST_MOVE_EXPIRY_MS;
+          if (expired || held.match(message) === "same") lost.delete(name);
+        }
+        return run({ target, held, unsure: new Set(), lost });
+      };
+      // The same for another server process on this data directory.
+      if (!this.config.dataDir) return guarded();
+      let locked = false;
+      try {
+        return await withFileLock(join(this.config.dataDir, "move-guard"), () => {
+          locked = true;
+          return guarded();
+        }, MOVE_LOCK_MAX_HELD_MS);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code ?? "";
+        if (locked || !["EACCES", "EPERM", "EROFS"].includes(code)) throw error;
+        if (!this.moveLockUnavailable) {
+          this.moveLockUnavailable = true;
+          this.log.warn("The data directory is not writable, so moves are not serialized across server processes", "IMAPService", error);
+        }
+        return guarded();
+      }
+    });
+    this.guardedMoves = turn.catch(() => {});
+    return turn;
+  }
+
+  /**
+   * What `target` holds. Read in full once, then only what was added: UIDVALIDITY, UIDNEXT and the message count say
+   * whether that is enough. Fails when the folder answers with fewer messages than it lists.
+   */
+  private async readHeld(target: string): Promise<HeldMessages> {
+    const query = { uid: true, envelope: true, size: true, internalDate: true };
+    return this.withMailbox(target, true, async (client) => {
+      const status = (await client.status(target, { messages: true, uidNext: true, uidValidity: true }).catch(() => undefined)) || undefined;
+      const validity = status?.uidValidity?.toString();
+      const next = status?.uidNext;
+      const count = status?.messages;
+      const key = normalizeFolderPath(target);
+      const cached = this.heldCache.get(key);
+      if (cached && validity === cached.validity && next !== undefined && count !== undefined && next >= cached.next) {
+        let added = 0;
+        if (next > cached.next) {
+          for await (const message of client.fetch(`${cached.next}:*`, query, { uid: true })) {
+            if (message.uid < cached.next) continue; // "n:*" names the last message even when it is older than n
+            cached.held.add(identityOf(message));
+            added += 1;
+          }
+        }
+        // Anything missing from the sum means a message left the folder, and it may be moved there again.
+        if (count === cached.count + added) {
+          cached.next = next;
+          cached.count = count;
+          return cached.held;
+        }
+      }
+      this.heldCache.delete(key);
+      const held = new HeldMessages();
+      const uids = await client.search({ all: true }, { uid: true });
+      if (!Array.isArray(uids)) throw new Error(`Could not list ${target}, so nothing was moved there`);
+      const unread = new Set(uids);
+      if (uids.length > 0) {
+        for await (const message of client.fetch("1:*", query, { uid: true })) {
+          unread.delete(message.uid);
+          held.add(identityOf(message));
+        }
+      }
+      if (unread.size > 0) {
+        throw new Error(`Only ${uids.length - unread.size} of ${uids.length} messages in ${target} could be read, so nothing was moved there.`);
+      }
+      // A STATUS count that lags behind would let a later, equal count pass for "nothing left".
+      if (validity !== undefined && next !== undefined && count === uids.length) this.heldCache.set(key, { validity, next, count, held });
+      return held;
+    });
+  }
+
+  /** Throws when the call this runs for has already stopped waiting. */
+  private assertStillWanted(): void {
+    for (let scope = this.callScope.getStore(); scope; scope = scope.outer) {
+      if (scope.expired) throw new Error("Not moved: the call had already timed out before this move's turn came.");
+    }
+  }
+
+  /**
+   * Call with `source` locked. `skipped` holds the uids the target already has, `refused` those left where they are for
+   * the reason given; `moved` is absent when none was sent.
+   */
+  private async moveGuarded(client: ImapFlow, source: string, uids: number[], guard: MoveGuard) {
+    const skipped = new Set<number>();
+    const refused = new Map<number, string>();
+    const claimed = new Map<string, MoveIdentity>();
+    const taken: MoveIdentity[] = [];
+    let sending = uids;
+    if (guard.held) {
+      const found = new Map<number, MoveIdentity>();
+      for await (const message of client.fetch(uids.join(","), { uid: true, envelope: true, size: true, internalDate: true }, { uid: true })) {
+        found.set(message.uid, identityOf(message));
+      }
+      const ontoItself = normalizeFolderPath(source) === normalizeFolderPath(guard.target);
+      const inThisMove = new HeldMessages();
+      sending = uids.filter((uid) => {
+        const message = found.get(uid);
+        if (!message) {
+          refused.set(uid, `Email not found for uid ${uid}`);
+          return false;
+        }
+        const match = ontoItself ? "same" : guard.held!.match(message) ?? inThisMove.match(message);
+        if (match === "same") {
+          skipped.add(uid);
+          return false;
+        }
+        const keys = identityKeys(message);
+        if (match === "unconfirmed" || keys.some((key) => guard.unsure.has(key) || guard.lost.has(key))) {
+          refused.set(uid, match ? unconfirmedNote(guard.target) : unsureNote(guard.target));
+          return false;
+        }
+        inThisMove.add(message);
+        taken.push(message);
+        for (const key of keys) claimed.set(key, message);
+        return true;
+      });
+    }
+    if (sending.length === 0) return { skipped, refused, moved: undefined };
+    this.assertStillWanted();
+    for (const [key, message] of claimed) {
+      guard.unsure.add(key);
+      guard.lost.set(key, { message, client });
+    }
+    // The cached listing is wrong from here on; the rest of this turn keeps its own moves in guard.held.
+    if (guard.held) this.heldCache.delete(normalizeFolderPath(guard.target));
+    const moved = (await client.messageMove(sending.join(","), guard.target, { uid: true })) ?? false;
+    if (moved !== false) {
+      for (const key of claimed.keys()) guard.unsure.delete(key);
+      for (const message of taken) guard.held?.add(message);
+    }
+    // `false` on a live connection is the server's answer, so nothing is left running there.
+    if (moved !== false || client.usable) for (const key of claimed.keys()) guard.lost.delete(key);
+    return { skipped, refused, moved };
+  }
+
   async moveEmail(emailId: string, targetFolder: string, uidValidity?: string): Promise<{
     emailId: string;
     sourceEmailId: string;
@@ -2416,6 +2631,8 @@ export class SimpleIMAPService {
     uid: number;
     targetUid?: number;
     targetEmailId?: string;
+    alreadyInTarget?: true;
+    note?: string;
   }> {
     // Same reasoning as markEmailRead above: the id's own embedded
     // uidValidity is what actually protects this call, the parameter only
@@ -2426,11 +2643,19 @@ export class SimpleIMAPService {
     let targetUid: number | undefined;
     let targetFolderUidValidity: string | undefined;
 
-    await this.withTimeout(
-      this.withMailbox(folder, false, async (client) => {
+    let alreadyInTarget = false;
+
+    await this.withMoveGuard(targetFolder, (guard) => this.withTimeout(
+      () => this.withMailbox(folder, false, async (client) => {
         this.assertMailboxUidValidity(client, expectedUidValidity);
-        const moved = await client.messageMove(String(uid), targetFolder, { uid: true });
-        if (moved === false) {
+        const { skipped, refused, moved } = await this.moveGuarded(client, folder, [uid], guard);
+        const reason = refused.get(uid);
+        if (reason) throw new Error(reason);
+        if (skipped.has(uid)) {
+          alreadyInTarget = true;
+          return;
+        }
+        if (!moved) {
           throw new Error(`Server did not move email ${emailId} to ${targetFolder}`);
         }
         targetUid = moved.uidMap?.get(uid);
@@ -2469,7 +2694,11 @@ export class SimpleIMAPService {
       }),
       BULK_ITEM_TIMEOUT_MS,
       `Timed out after ${BULK_ITEM_TIMEOUT_MS}ms moving email ${emailId} to ${targetFolder}. The outcome is unknown: the server may have completed the move, so check both folders before retrying.`,
-    );
+    ));
+
+    if (alreadyInTarget) {
+      return { emailId, sourceEmailId: emailId, fromFolder: folder, targetFolder, uid, alreadyInTarget: true, note: alreadyThereNote(targetFolder) };
+    }
 
     const cached = this.messageCache.get(emailId);
     this.messageCache.delete(emailId);
@@ -3028,14 +3257,20 @@ export class SimpleIMAPService {
       try {
         let uidMap: Map<number, number> | undefined;
         let hasUidPlus = false;
-        await this.withTimeout(
-          this.withMailbox(folder, false, async (client) => {
+        let skipped = new Set<number>();
+        let refused = new Map<number, string>();
+        await this.withMoveGuard(input.targetFolder, (guard) => this.withTimeout(
+          () => this.withMailbox(folder, false, async (client) => {
             sourceUidValidity = (client.mailbox || undefined)?.uidValidity?.toString();
             // Re-verify the generation resolvedUids was resolved under,
             // inside the same lock the actual move runs under — see
             // bulkDelete's identical check for the full rationale.
             this.assertMailboxUidValidity(client, input.uidValidity);
-            const moved = await client.messageMove(uidSet, input.targetFolder, { uid: true });
+            const outcome = await this.moveGuarded(client, folder, uids, guard);
+            skipped = outcome.skipped;
+            refused = outcome.refused;
+            const moved = outcome.moved;
+            if (moved === undefined) return;
             if (moved === false) {
               throw new Error(`Server did not move uid set ${uidSet}`);
             }
@@ -3054,9 +3289,20 @@ export class SimpleIMAPService {
           }),
           BULK_BATCH_TIMEOUT_MS,
           `Timed out after ${BULK_BATCH_TIMEOUT_MS}ms moving uid set ${uidSet} The outcome is unknown: the server may have completed the move, so check the folders before retrying.`,
-        );
+        ));
         for (const uid of uids) {
           const emailId = createEmailId(folder, uid, sourceUidValidity);
+          const reason = refused.get(uid);
+          if (reason) {
+            results.push({ uid, emailId, ok: false, error: reason });
+            failed++;
+            continue;
+          }
+          if (skipped.has(uid)) {
+            results.push({ uid, emailId, ok: true, alreadyInTarget: true, note: alreadyThereNote(input.targetFolder) });
+            succeeded++;
+            continue;
+          }
           // `moved === false` above only catches an empty/invalid range,
           // not a syntactically valid UID that doesn't match any message —
           // IMAP's MOVE silently succeeds with nothing moved in that case
@@ -3197,6 +3443,9 @@ export class SimpleIMAPService {
     if (uids.length > 0) {
       const uidSet = uids.join(",");
       let folderUidValidity: string | undefined;
+      let skipped = new Set<number>();
+      let refused = new Map<number, string>();
+      const timedOut = (action: string) => `Timed out after ${BULK_BATCH_TIMEOUT_MS}ms ${action} uid set ${uidSet}. The outcome is unknown: the server may have completed it, so check the folders before retrying.`;
       try {
         let existingUids: Set<number>;
         if (input.permanent || !trashFolder) {
@@ -3208,39 +3457,55 @@ export class SimpleIMAPService {
           // *before* issuing the delete rather than trying to infer it
           // after the fact. Found live: bulk_delete with one real id and
           // one deliberately fake one reported ok:true for both.
-          existingUids = await this.withMailbox(folder, true, async (client) => {
+          existingUids = await this.withTimeout(() => this.withMailbox(folder, true, async (client) => {
             folderUidValidity = (client.mailbox || undefined)?.uidValidity?.toString();
             const found = await client.search({ uid: uidSet }, { uid: true });
             return new Set(Array.isArray(found) ? found : []);
-          });
-          await this.withMailbox(folder, false, async (client) => {
+          }), BULK_BATCH_TIMEOUT_MS, `Timed out after ${BULK_BATCH_TIMEOUT_MS}ms looking up uid set ${uidSet}. Nothing was deleted.`);
+          await this.withTimeout(() => this.withMailbox(folder, false, async (client) => {
             // Re-verify the generation resolvedUids was resolved under,
             // inside the same lock the actual delete runs under — the
             // filtering in resolveUidsForBulkOp only caught a stale id at
             // resolution time, not a mailbox change in the gap between then
             // and this lock being acquired.
             this.assertMailboxUidValidity(client, input.uidValidity);
+            this.assertStillWanted();
             const deleted = await client.messageDelete(uidSet, { uid: true });
             if (!deleted) throw new Error(`Server did not delete uid set ${uidSet}`);
-          });
+          }), BULK_BATCH_TIMEOUT_MS, timedOut("deleting"));
         } else {
           let uidMap: Map<number, number> | undefined;
           let hasUidPlus = false;
-          await this.withMailbox(folder, false, async (client) => {
+          await this.withMoveGuard(trashFolder, (guard) => this.withTimeout(() => this.withMailbox(folder, false, async (client) => {
             folderUidValidity = (client.mailbox || undefined)?.uidValidity?.toString();
             // Same lock-scoped re-check as the permanent-delete branch above.
             this.assertMailboxUidValidity(client, input.uidValidity);
-            const moved = await client.messageMove(uidSet, trashFolder, { uid: true });
+            const outcome = await this.moveGuarded(client, folder, uids, guard);
+            skipped = outcome.skipped;
+            refused = outcome.refused;
+            const moved = outcome.moved;
+            if (moved === undefined) return;
             if (moved === false) throw new Error(`Server did not move uid set ${uidSet} to trash`);
             uidMap = moved.uidMap;
             hasUidPlus = client.capabilities.has("UIDPLUS");
-          });
+          }), BULK_BATCH_TIMEOUT_MS, timedOut("moving")));
           // Same UIDPLUS-gated check as bulkMove — see its comment for why
           // a server lacking UIDPLUS falls back to trusting the bulk result.
           existingUids = hasUidPlus && uidMap ? new Set(uidMap.keys()) : new Set(uids);
         }
         for (const uid of uids) {
           const emailId = createEmailId(folder, uid, folderUidValidity);
+          const reason = refused.get(uid);
+          if (reason) {
+            results.push({ uid, emailId, ok: false, error: reason });
+            failed++;
+            continue;
+          }
+          if (skipped.has(uid)) {
+            results.push({ uid, emailId, ok: true, alreadyInTarget: true, note: alreadyThereNote(trashFolder!) });
+            succeeded++;
+            continue;
+          }
           if (!existingUids.has(uid)) {
             results.push({ uid, emailId, ok: false, error: `Email not found for uid ${uid}` });
             failed++;
@@ -3642,7 +3907,7 @@ export class SimpleIMAPService {
     acrossFolders?: boolean;
     dryRun?: boolean;
     maxBatchSize?: number;
-  }): Promise<ThreadReport & { messageId: string; destination: string; moved: number; notMoved: number; dryRun: boolean; errors?: string[] }> {
+  }): Promise<ThreadReport & { messageId: string; destination: string; moved: number; notMoved: number; dryRun: boolean; errors?: string[]; alreadyInTarget?: number; note?: string }> {
     const { matches, report, writeDeadline } = await this.scanThread(input.messageId, input.acrossFolders ?? false);
 
     if (input.dryRun) {
@@ -3654,12 +3919,15 @@ export class SimpleIMAPService {
     let moved = 0;
     let notMoved = 0;
     const errors: string[] = [];
+    let alreadyInTarget = 0;
 
+    const moveAll = async (guard: MoveGuard) => {
     for (const { folder, uid, emailId, uidValidity } of matches) {
       try {
         checkThreadDeadline(writeDeadline);
+        let left = false;
         await this.withTimeout(
-          this.withMailbox(folder, false, async (client) => {
+          () => this.withMailbox(folder, false, async (client) => {
             // Re-verify the generation this match was resolved under
             // (resolveThreadUids's own captured uidValidity for this
             // specific folder/uid, not a single shared folder-level value —
@@ -3668,13 +3936,23 @@ export class SimpleIMAPService {
             // bulkDelete/bulkMove for the batch case.
             checkThreadDeadline(writeDeadline);
             this.assertMailboxUidValidity(client, uidValidity);
-            const result = await client.messageMove(String(uid), input.destination, { uid: true });
-            if (result === false) throw new Error(`Server did not move uid ${uid}`);
+            const { skipped, refused, moved: result } = await this.moveGuarded(client, folder, [uid], guard);
+            const reason = refused.get(uid);
+            if (reason) throw new Error(reason);
+            if (skipped.has(uid)) {
+              left = true;
+              return;
+            }
+            if (!result) throw new Error(`Server did not move uid ${uid}`);
             if (!result.uidMap?.has(uid)) unmapped++;
           }),
           threadWriteTimeout(writeDeadline),
           `Timed out moving uid ${uid} for thread ${input.messageId} The outcome is unknown: the server may have completed the move, so check the folders before retrying.`,
         );
+        if (left) {
+          alreadyInTarget++;
+          continue;
+        }
         this.messageCache.delete(emailId);
         moved++;
       } catch (error) {
@@ -3682,6 +3960,8 @@ export class SimpleIMAPService {
         errors.push(describeThreadFailure(folder, uid, error));
       }
     }
+    };
+    if (matches.length) await this.withMoveGuard(input.destination, moveAll, threadWriteTimeout(writeDeadline));
 
     if (moved > 0) {
       // A move changes the message count of both the source and target
@@ -3690,7 +3970,7 @@ export class SimpleIMAPService {
       this.folderCache = undefined;
     }
     this.lastSyncAt = new Date().toISOString();
-    return { ...report, messageId: input.messageId, destination: input.destination, moved, notMoved, dryRun: false, ...copyUidNote(unmapped), ...(errors.length > 0 ? { errors: errors.slice(0, 10) } : {}) };
+    return { ...report, messageId: input.messageId, destination: input.destination, moved, notMoved, dryRun: false, ...threadMoveNotes(unmapped, alreadyInTarget, input.destination), ...(errors.length > 0 ? { errors: errors.slice(0, 10) } : {}) };
   }
 
   async deleteThread(input: {
@@ -3699,7 +3979,7 @@ export class SimpleIMAPService {
     acrossFolders?: boolean;
     dryRun?: boolean;
     maxBatchSize?: number;
-  }): Promise<ThreadReport & { messageId: string; deleted: number; notDeleted: number; dryRun: boolean; errors?: string[] }> {
+  }): Promise<ThreadReport & { messageId: string; deleted: number; notDeleted: number; dryRun: boolean; errors?: string[]; alreadyInTarget?: number; note?: string }> {
     const { matches, report, writeDeadline } = await this.scanThread(input.messageId, input.acrossFolders ?? false);
 
     if (input.dryRun) {
@@ -3724,23 +4004,33 @@ export class SimpleIMAPService {
     let unmapped = 0;
     let deleted = 0;
     const deleteErrors: string[] = [];
+    let alreadyInTarget = 0;
 
+    const deleteAll = async (guard?: MoveGuard) => {
     for (const { folder, uid, emailId, uidValidity } of matches) {
       try {
         checkThreadDeadline(writeDeadline);
+        let left = false;
         // Re-verify the generation this match was resolved under — see
         // moveThread's identical check for the full rationale.
-        const action = input.permanent || !trashFolder
+        const action = () => !guard
           ? this.withMailbox(folder, false, async (client) => {
               checkThreadDeadline(writeDeadline);
               this.assertMailboxUidValidity(client, uidValidity);
+              this.assertStillWanted();
               if (await client.messageDelete(String(uid), { uid: true }) === false) throw new Error(`Server did not delete uid ${uid}`);
             })
           : this.withMailbox(folder, false, async (client) => {
               checkThreadDeadline(writeDeadline);
               this.assertMailboxUidValidity(client, uidValidity);
-              const result = await client.messageMove(String(uid), trashFolder, { uid: true });
-              if (result === false) throw new Error(`Server did not move uid ${uid}`);
+              const { skipped, refused, moved: result } = await this.moveGuarded(client, folder, [uid], guard);
+              const reason = refused.get(uid);
+              if (reason) throw new Error(reason);
+              if (skipped.has(uid)) {
+                left = true;
+                return;
+              }
+              if (!result) throw new Error(`Server did not move uid ${uid}`);
               if (!result.uidMap?.has(uid)) unmapped++;
             });
         await this.withTimeout(
@@ -3748,12 +4038,19 @@ export class SimpleIMAPService {
           threadWriteTimeout(writeDeadline),
           `Timed out deleting uid ${uid} for thread ${input.messageId}`,
         );
+        if (left) {
+          alreadyInTarget++;
+          continue;
+        }
         this.messageCache.delete(emailId);
         deleted++;
       } catch (error) {
         deleteErrors.push(describeThreadFailure(folder, uid, error));
       }
     }
+    };
+    if (!trashFolder) await deleteAll();
+    else if (matches.length) await this.withMoveGuard(trashFolder, deleteAll, threadWriteTimeout(writeDeadline));
 
     if (deleted > 0) {
       // Deletion changes the folder's message count — see the
@@ -3762,7 +4059,7 @@ export class SimpleIMAPService {
       this.folderCache = undefined;
     }
     this.lastSyncAt = new Date().toISOString();
-    return { ...report, messageId: input.messageId, deleted, notDeleted: deleteErrors.length, dryRun: false, ...copyUidNote(unmapped), ...(deleteErrors.length > 0 ? { errors: deleteErrors.slice(0, 10) } : {}) };
+    return { ...report, messageId: input.messageId, deleted, notDeleted: deleteErrors.length, dryRun: false, ...threadMoveNotes(unmapped, alreadyInTarget, trashFolder), ...(deleteErrors.length > 0 ? { errors: deleteErrors.slice(0, 10) } : {}) };
   }
 
   async flagThread(input: {
@@ -4085,28 +4382,12 @@ export class SimpleIMAPService {
     return this.resolveSpecialFolder("\\Archive", ["Archive", "All Mail"]);
   }
 
-  async archiveEmail(emailId: string, uidValidity?: string): Promise<{
-    emailId: string;
-    sourceEmailId: string;
-    fromFolder: string;
-    targetFolder: string;
-    uid: number;
-    targetUid?: number;
-    targetEmailId?: string;
-  }> {
+  async archiveEmail(emailId: string, uidValidity?: string): ReturnType<SimpleIMAPService["moveEmail"]> {
     const targetFolder = await this.resolveArchiveFolder();
     return this.moveEmail(emailId, targetFolder, uidValidity);
   }
 
-  async trashEmail(emailId: string, uidValidity?: string): Promise<{
-    emailId: string;
-    sourceEmailId: string;
-    fromFolder: string;
-    targetFolder: string;
-    uid: number;
-    targetUid?: number;
-    targetEmailId?: string;
-  }> {
+  async trashEmail(emailId: string, uidValidity?: string): ReturnType<SimpleIMAPService["moveEmail"]> {
     const targetFolder = await this.resolveSpecialFolder("\\Trash", ["Trash"]);
     return this.moveEmail(emailId, targetFolder, uidValidity);
   }
@@ -4115,15 +4396,7 @@ export class SimpleIMAPService {
     emailId: string,
     targetFolder?: string,
     uidValidity?: string,
-  ): Promise<{
-    emailId: string;
-    sourceEmailId: string;
-    fromFolder: string;
-    targetFolder: string;
-    uid: number;
-    targetUid?: number;
-    targetEmailId?: string;
-  }> {
+  ): ReturnType<SimpleIMAPService["moveEmail"]> {
     const destination =
       targetFolder?.trim() || (await this.resolveSpecialFolder("\\Inbox", ["INBOX"]));
     return this.moveEmail(emailId, destination, uidValidity);
@@ -4150,6 +4423,7 @@ export class SimpleIMAPService {
     const clearedMessages = this.messageCache.size;
     const clearedFolders = Boolean(this.folderCache);
     this.messageCache.clear();
+    this.heldCache.clear();
     this.folderCache = undefined;
     this.folderStructureCache = undefined;
     this.lastSyncAt = undefined;
@@ -5106,15 +5380,19 @@ export class SimpleIMAPService {
   // Public: index.ts's applyBatchEmailAction (batch_email_action/apply_thread_action)
   // reuses this exact per-item timeout+reconnect behavior rather than
   // duplicating it, since it drives the same shared IMAP connection.
-  async withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  // Given a function, what it starts is told when the wait is over (assertStillWanted), so it sends no move afterwards.
+  async withTimeout<T>(work: Promise<T> | (() => Promise<T>), ms: number, message: string): Promise<T> {
     let timer: NodeJS.Timeout | undefined;
     let timedOut = false;
+    const scope: CallScope = { expired: false, outer: this.callScope.getStore() };
+    const promise = typeof work === "function" ? this.callScope.run(scope, work) : work;
     try {
       return await Promise.race([
         promise,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             timedOut = true;
+            scope.expired = true;
             reject(new Error(message));
           }, ms);
           timer.unref?.();

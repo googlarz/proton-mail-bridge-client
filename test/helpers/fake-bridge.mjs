@@ -75,7 +75,7 @@ function parseSet(set, maxUid) {
 export async function startFakeBridge(options) {
   const { accounts = { "owner@example.com": "secret" }, mode = "plain", certificate, loginDelayMs = 0 } = options;
   const folders = options.folders;
-  const state = { connections: 0, logins: 0, commands: [], folders };
+  const state = { connections: 0, logins: 0, commands: [], folders, destroyed: [] };
   const sockets = new Set();
 
   const handle = (rawSocket) => {
@@ -253,6 +253,16 @@ export async function startFakeBridge(options) {
             if (!target) return write(`${tag} NO [TRYCREATE] Mailbox does not exist\r\n`);
             const inSet = parseSet(set, maxUid);
             const chosen = messages.filter((m) => inSet(m.uid));
+            // Bridge (gluon) removes a message from the destination before adding it again. Messages that share a
+            // protonId are one Proton message shown in several folders; removing it from Trash or Drafts deletes it
+            // for good, everywhere, and the labelling that follows fails.
+            const destroys = target.specialUse === "\\Trash" || target.specialUse === "\\Drafts" || destination === "Trash" || destination === "Drafts";
+            const doomed = new Set(destroys ? chosen.filter((m) => m.protonId && target.messages.some((held) => held.protonId === m.protonId)).map((m) => m.protonId) : []);
+            if (doomed.size) {
+              for (const f of Object.values(folders)) f.messages = f.messages.filter((m) => !doomed.has(m.protonId));
+              state.destroyed.push(...doomed);
+              return write(`${tag} NO Message does not exist\r\n`);
+            }
             const pairs = chosen.map((m) => {
               const copy = { ...m, uid: nextUid(destination), flags: new Set(m.flags) };
               target.messages.push(copy);
@@ -279,7 +289,8 @@ export async function startFakeBridge(options) {
             const items = args.slice(set.length + 1).toUpperCase();
             const inSet = parseSet(set, maxUid);
             for (const [index, m] of messages.entries()) {
-              if (!inSet(m.uid)) continue;
+              // A short answer: the folder leaves some of its messages out of a FETCH of envelopes.
+              if (!inSet(m.uid) || (/ENVELOPE/.test(items) && folder(selected).hideFromFetch?.has(m.uid))) continue;
               const parts = [`UID ${m.uid}`];
               if (/FLAGS/.test(items)) parts.push(`FLAGS (${[...m.flags].join(" ")})`);
               if (/INTERNALDATE/.test(items)) parts.push(`INTERNALDATE "${m.internalDate.toUTCString().replace(/^\w+, (\d+) (\w+) (\d+) ([\d:]+) GMT$/, "$1-$2-$3 $4 +0000")}"`);

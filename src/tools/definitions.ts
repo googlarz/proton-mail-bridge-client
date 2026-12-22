@@ -3,6 +3,7 @@
 // (TOOL_ONLY_COMMANDS in cli.ts) and, if it is routine, in CORE_TOOL_NAMES.
 
 import { safetyEnv } from "../utils/env.js";
+import { TAINT_ONLY_TOOLS } from "../utils/mail-security.js";
 
 const ACCOUNT_FILTER_PROPERTY = {
   type: "string",
@@ -1311,7 +1312,7 @@ export const TOOLS = [
   },
   {
     name: "delete_email",
-    description: "Permanently delete a single email via IMAP expunge. Use only when certain the message is no longer needed. Prefer trash_email if recovery may be required. Prefer bulk_delete to delete multiple emails at once. Prefer delete_thread to delete all messages in a conversation. Irreversible.",
+    description: "Expunge a single email from the folder its id names. In Trash or Drafts this deletes it for good. In any other folder Proton Bridge probably only removes it from that folder and keeps the message (not verified): do not count on it being gone, nor on getting it back. To delete for good, use trash_email and then delete_email on the copy in Trash. Use only when certain the message is no longer needed there. Prefer trash_email if recovery may be required. Prefer bulk_delete to delete multiple emails at once. Prefer delete_thread to delete all messages in a conversation. Irreversible.",
     annotations: { destructiveHint: true },
     inputSchema: {
       type: "object",
@@ -2337,6 +2338,12 @@ export const TOOLS = [
     },
   },
 ] as const;
+
+// A tool held only after a high-risk message was read needs a place for the user's yes; most have no other use for one.
+for (const tool of TOOLS) {
+  if (!TAINT_ONLY_TOOLS.has(tool.name)) continue;
+  (tool.inputSchema.properties as Record<string, unknown>).confirmed ??= { type: "boolean", description: "Set after the user agrees, when the call is held because a message read in this session looks written to steer an AI." };
+}
 
 export type Toolset = "full" | "core" | "reader";
 

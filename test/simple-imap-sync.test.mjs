@@ -1104,6 +1104,9 @@ test("bulkDelete (to Trash) reports failure for a UID that doesn't exist (UIDPLU
     mailbox: { path: "INBOX" },
     capabilities: new Map([["UIDPLUS", true]]),
     getMailboxLock: async () => ({ release() {} }),
+    status: async () => ({}),
+    search: async () => [], // Trash is empty
+    fetch: async function* () { yield { uid: 10, envelope: { messageId: "<ten@x>" } }; },
     messageMove: async () => ({ path: "INBOX", destination: "Trash", uidMap: new Map([[10, 100]]) }),
   };
   service.client = fakeClient;

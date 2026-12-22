@@ -212,12 +212,18 @@ export async function executePlan(bundle: AccountBundle, plan: PlannedChange[], 
           if (record) record.movedTo = { folder: moved.targetFolder, ...(moved.targetEmailId ? { emailId: moved.targetEmailId } : {}) };
         } else if (d.kind === "move") {
           const moved = await bundle.imapService.moveEmail(email.id, d.target as string, uidValidity);
-          did.push(`moved to ${d.target}`);
-          if (record) record.movedTo = { folder: moved.targetFolder, ...(moved.targetEmailId ? { emailId: moved.targetEmailId } : {}) };
+          if (moved.alreadyInTarget) did.push(`already in ${moved.targetFolder}, left where it is`);
+          else {
+            did.push(`moved to ${d.target}`);
+            if (record) record.movedTo = { folder: moved.targetFolder, ...(moved.targetEmailId ? { emailId: moved.targetEmailId } : {}) };
+          }
         } else if (d.kind === "trash") {
           const moved = await bundle.imapService.trashEmail(email.id, uidValidity);
-          did.push("moved to Trash");
-          if (record) record.movedTo = { folder: moved.targetFolder, ...(moved.targetEmailId ? { emailId: moved.targetEmailId } : {}) };
+          if (moved.alreadyInTarget) did.push(`already in ${moved.targetFolder}, left where it is`);
+          else {
+            did.push("moved to Trash");
+            if (record) record.movedTo = { folder: moved.targetFolder, ...(moved.targetEmailId ? { emailId: moved.targetEmailId } : {}) };
+          }
         } else {
           await bundle.imapService.deleteEmail(email.id, uidValidity);
           did.push("deleted");

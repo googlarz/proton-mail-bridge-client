@@ -4,6 +4,24 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [2.25.1] — 2026-12-22
+
+### Fixed
+
+- **Earlier versions could permanently delete mail while moving it to Trash.** One Proton message can show up in several folders (a mail you sent to yourself is in INBOX and in Sent). Moving a second copy into a Trash that already held it, or moving a message in Trash into Trash, made Proton Bridge delete it for good instead of keeping it in Trash. This affected `trash_email`, `move_email`, `bulk_move`, `bulk_delete` without `permanent`, `batch_email_action`, `move_thread` and `delete_thread` (also without `permanent`), and whatever uses them, such as rules and undo. Drafts was open to the same thing. Before any move into Trash or Drafts the server now looks for the message there; one already held is left where it is and reported as `alreadyInTarget`, not as a failure. The same message means the same Message-ID, size and date; without a Message-ID, the same size, date, subject and sender.
+- What cannot be told apart is not moved, and is reported as not moved with the reason: a message that shares its Message-ID with one in the folder but differs in size or date, and any move into a folder that answers with fewer messages than it lists.
+- A move into Trash or Drafts whose outcome is unknown (it timed out) may still complete, so no other copy of that message is moved there until the folder shows it or the server restarts. This is remembered by one server process only; two processes on the same data directory take turns, but do not share it.
+- A move that was still waiting its turn when its call timed out is no longer sent afterwards. `bulk_delete` now has a time limit.
+- Trash and Drafts are read in full once and then only for what was added, not before every single move.
+- Waking a snooze whose folder already holds the message no longer passes silently: the record notes that the copy was left in the snooze folder.
+- The description of `delete_email` says what it does outside Trash and Drafts, as far as that is known.
+
+### Security
+
+- An instruction to an AI that only the markup carries (hidden, tiny or white text, an HTML comment, an `alt`/`title` attribute) now rates the message high-risk, like a visible one. In such places text that asks an assistant to act on mail or data, or to call a mail tool, is enough; talk about AI assistants is not, and white text on a dark background is read like visible text. Nesting an element inside a hidden one, unquoted `style` values and padding with many hidden blocks no longer get text past the check.
+- After a high-risk message was read, every tool that changes something asks for `confirmed: true` (with `PROTONMAIL_APPROVAL` on, the person is asked): drafts, moves and archiving, flags, labels, folders, templates, snoozes, reminders, scheduled sends, rule deletion, categories, commitments, triage plans, saved and exported files, cache and index clearing, `get_brief` with `markSeen`. Reads and previews stay free. These tools now declare `confirmed`.
+- `set_commitment` is refused in read-only mode.
+
 ## [2.25.0] — 2026-12-22
 
 ### Security

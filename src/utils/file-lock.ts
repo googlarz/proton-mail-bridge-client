@@ -41,7 +41,7 @@ function isWindowsContention(code: string | undefined): boolean {
   return process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY");
 }
 
-async function stealStale(lockPath: string): Promise<void> {
+async function stealStale(lockPath: string, maxHeldMs: number): Promise<void> {
   const guard = `${lockPath}.steal`;
   let handle;
   try {
@@ -58,7 +58,7 @@ async function stealStale(lockPath: string): Promise<void> {
   }
   try {
     await handle.close();
-    if (await isStale(lockPath)) {
+    if (await isStale(lockPath, maxHeldMs)) {
       logger.warn(`Stale lock file detected, stealing it: ${lockPath}`, "FileLock");
       await unlink(lockPath).catch(() => undefined);
     }
@@ -100,7 +100,7 @@ export function isProcessAlive(pid: number): boolean | undefined {
   }
 }
 
-async function isStale(lockPath: string): Promise<boolean> {
+async function isStale(lockPath: string, maxHeldMs: number): Promise<boolean> {
   try {
     const info = await stat(lockPath);
     const ageMs = Date.now() - info.mtimeMs;
@@ -124,8 +124,8 @@ async function isStale(lockPath: string): Promise<boolean> {
         return true;
       }
       if (alive === true) {
-        // Confirmed alive — never steal, no matter how old the lock file
-        // is. Falling through to the age check here (a real, found-live
+        // Confirmed alive — never steal on STALE_LOCK_MS; only a caller
+        // that bounds its own work passes a finite maxHeldMs. Falling through to the age check here (a real, found-live
         // bug) let a second process steal a live holder's lock after just
         // 30s of legitimately slow I/O (long-running critical section, or
         // the process resuming from sleep), silently reintroducing the
@@ -133,7 +133,7 @@ async function isStale(lockPath: string): Promise<boolean> {
         // release() only stops the *original* holder from unlinking a lock
         // it no longer owns, it doesn't restore mutual exclusion once two
         // processes are both inside the critical section at once.
-        return false;
+        return ageMs > maxHeldMs;
       }
       // Probe was inconclusive (unexpected error code) — be conservative
       // and fall through to the existing age-based check below rather than
@@ -162,7 +162,7 @@ async function isStale(lockPath: string): Promise<boolean> {
 // letting a third caller acquire while the second still believed it held
 // exclusivity — reintroducing the exact lost-update race this exists to
 // prevent).
-async function acquire(lockPath: string): Promise<string> {
+async function acquire(lockPath: string, maxHeldMs: number): Promise<string> {
   // A lock is often the first thing written, so it may be what creates the data directory: owner-only.
   await mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
   const deadline = Date.now() + LOCK_ACQUIRE_TIMEOUT_MS;
@@ -189,16 +189,17 @@ async function acquire(lockPath: string): Promise<string> {
         throw error;
       }
 
-      if (!contendedOnWindows && (await isStale(lockPath))) {
-        await stealStale(lockPath);
+      if (!contendedOnWindows && (await isStale(lockPath, maxHeldMs))) {
+        await stealStale(lockPath, maxHeldMs);
         continue;
       }
 
       if (Date.now() > deadline) {
         const owner = await readRegularFile(lockPath).catch(() => "unknown");
+        const pid = owner.match(/^(\d+)-/)?.[1];
         throw new Error(
-          `Timed out after ${LOCK_ACQUIRE_TIMEOUT_MS}ms waiting for lock ${lockPath} (held by ${owner.trim()}). ` +
-            "Another process is using the same data directory right now.",
+          `Timed out after ${LOCK_ACQUIRE_TIMEOUT_MS / 1000}s waiting for ${pid ? `server process ${pid}` : "another process"} ` +
+            `to release ${lockPath}. Nothing was started. Try again shortly, or stop that process if it is stuck.`,
         );
       }
 
@@ -220,10 +221,10 @@ async function release(lockPath: string, token: string): Promise<void> {
 
 // Serializes `fn` against every other process (not just this one) also
 // calling withFileLock on the same storePath. Always releases the lock even
-// if `fn` throws.
-export async function withFileLock<T>(storePath: string, fn: () => Promise<T>): Promise<T> {
+// if `fn` throws. A lock older than `maxHeldMs` is taken over even from a live holder.
+export async function withFileLock<T>(storePath: string, fn: () => Promise<T>, maxHeldMs = Infinity): Promise<T> {
   const lockPath = lockPathFor(storePath);
-  const token = await acquire(lockPath);
+  const token = await acquire(lockPath, maxHeldMs);
   try {
     return await fn();
   } finally {

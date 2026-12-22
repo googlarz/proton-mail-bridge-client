@@ -36,7 +36,7 @@ function fakeImap() {
   const imap = {
     mode: "ok", moves: [], uid: 100,
     async createFolder() { return { path: "Folders/MCP-Snoozed", created: true }; },
-    async withTimeout(promise) { return promise; },
+    async withTimeout(work) { return typeof work === "function" ? work() : work; },
     async moveEmail(emailId, targetFolder) {
       imap.moves.push({ from: emailId, to: targetFolder });
       if (imap.mode === "down") throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:1143"), { code: "ECONNREFUSED" });

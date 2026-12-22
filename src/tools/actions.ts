@@ -266,7 +266,8 @@ export async function applyBatchEmailAction(
       // per-item failure. Reused verbatim rather than duplicated, since it
       // also forces the same reconnect-on-timeout SimpleIMAPService's other
       // callers rely on to keep the item after it from wedging too.
-      const action = input.dryRun
+      // A function, so that a move still waiting when the time is up is never sent.
+      const action = () => input.dryRun
         ? previewEmailAction(imapService, emailId, input.action, input.targetFolder)
         : runEmailAction(imapService, emailId, input.action, input.targetFolder);
       const result = await imapService.withTimeout(

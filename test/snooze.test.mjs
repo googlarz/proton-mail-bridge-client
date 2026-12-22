@@ -48,8 +48,8 @@ function fakeImap() {
     },
     // Real SimpleIMAPService.withTimeout is a public passthrough-with-a-race;
     // this fake only needs the passthrough half since it never actually hangs.
-    async withTimeout(promise) {
-      return promise;
+    async withTimeout(work) {
+      return typeof work === "function" ? work() : work;
     },
     async moveEmail(emailId, targetFolder) {
       this.moves.push({ from: emailId, to: targetFolder });
@@ -279,8 +279,8 @@ test("concurrent wake() calls for the same record issue only one moveEmail", asy
       async createFolder() {
         return { path: "Folders/MCP-Snoozed", created: true };
       },
-      async withTimeout(promise) {
-        return promise;
+      async withTimeout(work) {
+        return typeof work === "function" ? work() : work;
       },
       // Blocks on movePromise so the first wake()'s move can be held "in
       // flight" while a second concurrent wake() call races it.
@@ -347,7 +347,7 @@ test("checkDue stops retrying a permanently-failing wake and marks it terminally
     const imap = {
       async createFolder() { return { path: "Folders/MCP-Snoozed", created: true }; },
       async moveEmail() { throw new Error("message not found"); },
-      async withTimeout(promise) { return promise; },
+      async withTimeout(work) { return typeof work === "function" ? work() : work; },
     };
     const service = new SnoozeService(createConfig(dataDir), imap);
 
@@ -495,5 +495,21 @@ test("a failed snooze-record save moves the message back and reports the failure
     assert.equal(imap.moves.length, 2, "moved into the snooze folder, then back");
     assert.equal(imap.moves[1].to, "INBOX");
     assert.ok(imap.moves[1].from.startsWith("Folders/MCP-Snoozed::"));
+  });
+});
+
+test("a wake that finds the message already in its folder says the snoozed copy was left", async () => {
+  await withTempDir(async (dataDir) => {
+    const imap = fakeImap();
+    const service = new SnoozeService(createConfig(dataDir), imap);
+    const record = await service.snooze("Trash::42", new Date(Date.now() - 1_000).toISOString());
+    imap.moveEmail = async (emailId, targetFolder) => ({ emailId, sourceEmailId: emailId, fromFolder: "Folders/MCP-Snoozed", targetFolder, uid: 100, alreadyInTarget: true, note: "Already in Trash (same message)." });
+
+    assert.equal((await service.checkDue()).woken, 1);
+
+    const after = await service.get(record.id);
+    assert.equal(after.status, "woken");
+    assert.equal(after.currentEmailId, record.currentEmailId, "the copy in the snooze folder is where it was");
+    assert.match(after.note, /Already in Trash.*left in Folders\/MCP-Snoozed/);
   });
 });

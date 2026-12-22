@@ -166,7 +166,8 @@ async function withServer(addresses, fn, runtimeOverrides = {}) {
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(b), client.connect(a)]);
   const call = async (name, args) => {
-    const result = await client.callTool({ name, arguments: args });
+    // The mailbox holds a hostile message, so once it is read every change asks for the user's yes; the gate has its own tests.
+    const result = await client.callTool({ name, arguments: { confirmed: true, ...args } });
     const text = result.content.find((c) => c.type === "text").text;
     return result.isError ? { error: text } : JSON.parse(text);
   };

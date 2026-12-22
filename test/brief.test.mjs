@@ -66,7 +66,7 @@ test("get_brief counts new mail, flags suspicious mail and moves its since mark 
 
     const untouched = await brief({});
     assert.equal(untouched.newMail.total, 0, "the default window is the last 24 hours, and these messages are older");
-    await brief({ since: "2026-01-01T00:00:00Z", markSeen: true });
+    await brief({ since: "2026-01-01T00:00:00Z", markSeen: true, confirmed: true });
     const afterSeen = await brief({ since: undefined });
     assert.equal(afterSeen.newMail.total, 0);
     assert.ok(Date.parse(afterSeen.since) > Date.parse("2026-10-01"), "since is now the moment it was marked seen");

@@ -221,3 +221,17 @@ test("a lock file whose encoded PID is confirmed alive is never stolen, even wel
     await rm(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test("a lock timeout names the process holding it and says nothing was started", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "protonmail-file-lock-timeout-test-"));
+  const storePath = join(dataDir, "store.json");
+  try {
+    await writeFile(`${storePath}.lock`, `${process.pid}-live-holder-uuid`);
+    await assert.rejects(
+      withFileLock(storePath, async () => {}),
+      new RegExp(`process ${process.pid}\\b.*Nothing was started`),
+    );
+  } finally {
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});

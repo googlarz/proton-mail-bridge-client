@@ -11,6 +11,7 @@ import { maybeRefreshLocalIndex } from "./index-refresh.js";
 import { createTextResult } from "./results.js";
 import type { ToolContext } from "./context.js";
 import type { ToolResult } from "./results.js";
+import { ensureMailboxWriteAllowed } from "../utils/runtime-policy.js";
 
 // find_commitments / set_commitment / list_commitments: a ledger of what you promised and what was promised to you.
 // The server finds the sentences that look like promises (with the date they name) and keeps the ledger; the
@@ -117,6 +118,7 @@ export async function handleCommitmentTool(name: string, args: Record<string, un
     }
 
     case "set_commitment": {
+      ensureMailboxWriteAllowed(bundle.config.runtime);
       const id = optionalString(args, "id");
       if (id) {
         const status = args.status;

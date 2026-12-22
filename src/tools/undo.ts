@@ -57,6 +57,8 @@ export async function runWithUndo(bundle: AccountBundle, params: BulkJournalPara
       const entry = byUid.get(uid);
       if (!entry) return { ...item, ok: false, error: "no outcome reported" };
       if (!entry.ok) return { ...item, ok: false, error: entry.error };
+      // Nothing was moved, so there is nothing to put back: an undo would move the copy that was there before.
+      if (entry.alreadyInTarget) return { ...item, ok: false, error: entry.note };
       if (permanent) return { ...item, ok: true };
       if (params.tool === "bulk_move") return { ...item, ok: true, movedTo: { folder: params.targetFolder as string, ...(entry.targetEmailId ? { emailId: entry.targetEmailId } : {}) } };
       const before = new Set((item.flagsBefore ?? []).map(lower));
@@ -91,19 +93,25 @@ export function undoResponse(summaries: UndoSummary[]): Record<string, unknown> 
 async function moveBack(bundle: AccountBundle, item: JournalItem): Promise<string | undefined> {
   const imap = bundle.imapService;
   const from = item.movedTo?.folder as string;
+  const movedBack = (result: Awaited<ReturnType<typeof imap.moveEmail>>): string | undefined => {
+    if (result.alreadyInTarget) throw new Error(result.note);
+    return result.targetEmailId;
+  };
   if (item.movedTo?.emailId) {
+    let result: Awaited<ReturnType<typeof imap.moveEmail>> | undefined;
     try {
-      return (await imap.moveEmail(item.movedTo.emailId, item.folder)).targetEmailId;
+      result = await imap.moveEmail(item.movedTo.emailId, item.folder);
     } catch (error) {
       if (!item.messageId) throw error;
     }
+    if (result) return movedBack(result);
   }
   if (!item.messageId) throw new Error("no new id and no Message-ID were recorded, so the message cannot be found again");
   const uids = await imap.findUidsByMessageId(from, item.messageId);
   if (uids.length === 0) throw new Error(`the message is no longer in ${from}`);
   if (uids.length > 1) throw new Error(`${uids.length} messages in ${from} carry the same Message-ID, so the right one cannot be told apart`);
   const found = createEmailId(from, uids[0], await imap.getMailboxUidValidity(from));
-  return (await imap.moveEmail(found, item.folder)).targetEmailId;
+  return movedBack(await imap.moveEmail(found, item.folder));
 }
 
 // Puts one message back, step by step. `work` is updated as each step succeeds, so a retry continues where this one stopped.

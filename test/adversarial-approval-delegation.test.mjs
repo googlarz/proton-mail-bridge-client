@@ -11,6 +11,7 @@ import { GrantService } from "../dist/services/grant-service.js";
 import { TOOLS } from "../dist/tools/definitions.js";
 import { needsApproval, buildApprovalMessage } from "../dist/utils/approval.js";
 import { closeTrackedIndexes } from "./helpers/close-indexes.mjs";
+import { TAINT_ONLY_TOOLS } from "../dist/utils/mail-security.js";
 
 // Independent adversarial suite for the 2.17 human-approval gate and delegation grants. Each test asserts the secure behaviour; the defects
 // they first found were fixed within 2.17.
@@ -93,8 +94,9 @@ test("approval: every tool that declares confirmed (and every taint-gated tool) 
   const names = TOOLS.filter((t) => Object.hasOwn(t.inputSchema?.properties ?? {}, "confirmed")).map((t) => t.name);
   const uncovered = names.filter((name) => {
     const declared = new Set(Object.keys(TOOLS.find((t) => t.name === name).inputSchema.properties));
-    const args = { dryRun: false, enabled: true, actions: { forwardTo: ["x@y.example"] }, flagsToAdd: ["\\Deleted"], action: "delete", permanent: true, targetFolder: "Trash", destination: "Trash", attachmentPaths: ["report.pdf"] };
-    return !needsApproval(name, args, declared);
+    const args = { dryRun: false, enabled: true, actions: { forwardTo: ["x@y.example"] }, flagsToAdd: ["\\Deleted"], action: "delete", permanent: true, targetFolder: "Trash", destination: "Trash", attachmentPaths: ["report.pdf"], markSeen: true };
+    // Tools held only after a high-risk message are asked about then, not in a clean session.
+    return !needsApproval(name, args, declared, TAINT_ONLY_TOOLS.has(name));
   });
   assert.deepEqual(uncovered, []);
 });

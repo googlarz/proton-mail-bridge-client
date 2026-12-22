@@ -298,7 +298,7 @@ test("snooze and the delivery queue report what they did", async () => {
     const imap = {
       fail: false,
       async createFolder() { return { path: "Folders/MCP-Snoozed", created: true }; },
-      async withTimeout(promise) { return promise; },
+      async withTimeout(work) { return typeof work === "function" ? work() : work; },
       async moveEmail(_emailId, targetFolder) {
         if (this.fail) throw new Error("Message not found");
         return { targetEmailId: `${targetFolder}::7` };

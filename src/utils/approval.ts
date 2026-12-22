@@ -17,7 +17,7 @@ import { CONTACT_NAME_MAX, CONTACT_NOTES_MAX } from "./vcard.js";
 import type { AutoresponderRule } from "../services/autoresponder-service.js";
 import { cleanContactText, wellFormed } from "./contact-text.js";
 import { normalizeBoolean, parseEmails } from "./helpers.js";
-import { FLAG_TOOLS, addsDeletedFlag, isGatedAction } from "./mail-security.js";
+import { FLAG_TOOLS, addsDeletedFlag, isGatedAction, isTaintGatedAction } from "./mail-security.js";
 import type { SearchEmailsInput } from "../types/index.js";
 
 export type ApprovalMode = "off" | "elicit" | "require";
@@ -38,8 +38,12 @@ const ALSO_APPROVED = new Set(["approve_plan", "send_test_email", "delete_draft"
 const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.map(String) : typeof value === "string" && value ? [value] : []);
 
-/** Whether this call is one a person must approve: what the confirmation gate asks `confirmed` for, plus approve_plan. */
-export function needsApproval(name: string, args: Record<string, unknown>, declared: ReadonlySet<string>): boolean {
+/**
+ * Whether this call is one a person must approve: what the confirmation gate asks `confirmed` for, plus approve_plan, and
+ * after a high-risk message was read (`tainted`) every change, since the model's own `confirmed` counts for nothing here.
+ */
+export function needsApproval(name: string, args: Record<string, unknown>, declared: ReadonlySet<string>, tainted = false): boolean {
+  if (tainted && isTaintGatedAction(name, args, declared)) return true;
   if (ALSO_APPROVED.has(name)) return true;
   // What a contact is called decides whom a nickname or a name leads to (resolve_recipient), so these are asked about every
   // time approval is on, whatever the taint gate says: an import, and a set_contact that sets aliases, a name or a merge.
@@ -430,13 +434,14 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
     case "create_reply_draft":
     case "create_forward_draft":
     case "create_thread_reply_draft":
-      // Only asked about when it reads files from disk (isGatedAction): the person sees which files go into the draft.
+      // Asked about when it reads files from disk or after a high-risk message: the person sees what goes into the draft.
       if (name === "update_draft") add("Draft", quoted(args.draftId, 80));
       else if (name === "create_reply_draft") await message("Replying to", args.emailId);
       else if (name === "create_forward_draft") await message("Forwarding", args.emailId);
       else if (name === "create_thread_reply_draft") add("Reply to thread", quoted(args.threadId, 80));
       recipients("To", args.to); recipients("Cc", args.cc); recipients("Bcc", args.bcc);
       add("Subject", typeof args.subject === "string" ? quoted(args.subject) : undefined);
+      if (!Array.isArray(args.attachmentPaths) || args.attachmentPaths.length === 0) excerpt(written());
       await files();
       break;
     case "send_draft":
@@ -723,7 +728,15 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
       break;
     }
     default: {
-      // update_message_flags, bulk_update_flags, flag_thread: only reached when \Deleted is added.
+      // Changes asked about only because a high-risk message was read: the call's own arguments.
+      if (!FLAG_TOOLS.has(name)) {
+        for (const [key, value] of Object.entries(args)) {
+          if (key !== "confirmed" && value !== undefined) add(key, quoted(typeof value === "object" ? JSON.stringify(value) : value, 200));
+        }
+        if (typeof args.emailId === "string") await message("Message", args.emailId);
+        break;
+      }
+      // update_message_flags, bulk_update_flags, flag_thread.
       add("Flags to add", listed(strings(args.flagsToAdd)));
       add("Flags to remove", listed(strings(args.flagsToRemove)));
       if (name === "bulk_update_flags") await bulkTargets();
@@ -798,13 +811,14 @@ export async function applyApprovalPolicy(options: {
   declared: ReadonlySet<string>;
   lookups: ApprovalLookups;
   timeoutSeconds?: number;
+  tainted?: boolean;
 }): Promise<void> {
   const { mode, server, name, args } = options;
   if (mode === "off") return;
   const capable = clientCanElicit(server);
   if (mode === "elicit" && !capable) return;
   delete args.confirmed;
-  if (!needsApproval(name, args, options.declared)) return;
+  if (!needsApproval(name, args, options.declared, options.tainted)) return;
   if (!capable) {
     throw refuse(`${name} needs the user's approval and PROTONMAIL_APPROVAL=require, but this client does not support MCP elicitation, so the user cannot be asked. Use a client that supports it, or set PROTONMAIL_APPROVAL=elicit (or off) to go back to confirmed: true.`);
   }

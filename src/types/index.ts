@@ -73,6 +73,8 @@ export interface SnoozeRecord {
   currentEmailId: string;
   wokenAt?: string;
   failureReason?: string;
+  // Why waking did not move anything although it did not fail.
+  note?: string;
   // Consecutive failed wake attempts. After MAX_WAKE_FAILURES, status flips
   // to the terminal "failed" instead of retrying every 15s forever.
   failureCount?: number;
@@ -444,6 +446,9 @@ export interface BulkOperationResult {
     notApplied?: string[];
     /** bulk_move: where the message is now (absent when the server gave no new UID). */
     targetEmailId?: string;
+    /** The destination already held this message, so it was not moved (see `note`). */
+    alreadyInTarget?: true;
+    note?: string;
   }>;
   /** Set on a real run that recorded undo data (see UndoSummary). */
   undo?: UndoSummary;

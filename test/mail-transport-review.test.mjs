@@ -14,6 +14,7 @@ function service(client = {}) {
   const svc = new SimpleIMAPService({ smtp: conn, imap: conn, runtime: {} });
   client.mailbox ??= { uidValidity: 1n };
   client.capabilities ??= new Set(["UIDPLUS"]);
+  client.status ??= async () => ({});
   svc.withMailbox = async (_folder, _ro, action) => action(client);
   svc.ensureConnected = async () => client;
   return svc;
@@ -136,7 +137,7 @@ test("M8 thread search includes folder 21 and reports inaccessible folders", asy
 });
 
 test("M9 negative mutation results never count as moved or deleted", async () => {
-  const svc = service({ search: async () => [7], messageDelete: async () => false, messageMove: async () => false });
+  const svc = service({ search: async () => [7], fetch: async function* (range) { if (range !== "1:*") yield { uid: 7 }; else yield { uid: 7, envelope: { messageId: "<held@x>" } }; }, messageDelete: async () => false, messageMove: async () => false });
   svc.resolveThreadUids = async () => [{ emailId, folder: "INBOX", uid: 7 }];
   svc.resolveSpecialFolder = async () => "Trash";
   await assert.rejects(svc.emptyFolder("Archive"), /delete/i);
@@ -182,7 +183,8 @@ test("oversized HTML is assessed to the end, and fails closed past the total lim
 });
 
 test("missing COPYUID is a note for successful thread moves and moves to Trash", async () => {
-  const svc = service({ search: async () => [7, 8], messageMove: async () => ({ uidMap: new Map([[8, 42]]) }) });
+  const fetch = async function* (range) { for (const uid of [7, 8]) yield { uid, ...(range === "1:*" ? {} : { envelope: { messageId: `<${uid}@x>` } }) }; };
+  const svc = service({ search: async () => [7, 8], fetch, messageMove: async () => ({ uidMap: new Map([[8, 42]]) }) });
   svc.getFolders = async () => [{ path: "INBOX" }];
   svc.resolveSpecialFolder = async () => "Trash";
   const input = { messageId: "<test@x.org>", destination: "Archive" };

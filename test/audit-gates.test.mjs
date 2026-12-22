@@ -82,13 +82,14 @@ for (const [tool, args] of [
   });
 }
 
-test("adding another flag, or a dry run, stays outside the gate", async () => {
+test("after a high-risk message adding another flag is held too; a dry run stays outside the gate", async () => {
   await withDataDir((dir) => withServer(dir, {}, async ({ call, imapService }) => {
     imapService.getEmailById = async () => ({ id: createEmailId("INBOX", 1, "1"), subject: "Hello", text: INJECTION, from: [], to: [], attachments: [] });
     imapService.updateMessageFlags = async () => ({ emailId });
     imapService.flagThread = async () => ({ results: [] });
     await call("get_email_by_id", { emailId: createEmailId("INBOX", 1, "1") });
-    assert.doesNotMatch((await call("update_message_flags", { emailId, flagsToAdd: ["\\Flagged"] })).text, GATED);
+    assert.match((await call("update_message_flags", { emailId, flagsToAdd: ["\\Flagged"] })).text, GATED);
+    assert.doesNotMatch((await call("update_message_flags", { emailId, flagsToAdd: ["\\Flagged"], confirmed: true })).text, GATED);
     assert.doesNotMatch((await call("flag_thread", { messageId: "<a@example.com>", flagsToAdd: ["\\Deleted"], dryRun: true })).text, GATED);
   }));
 });

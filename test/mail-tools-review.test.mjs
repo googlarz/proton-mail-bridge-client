@@ -36,7 +36,7 @@ function context() {
       eventLog: { emit() {} },
       smtpService: { verifyConnection: async () => true },
       imapService: {
-        withTimeout: promise => promise, getEmailById: async () => message,
+        withTimeout: work => typeof work === "function" ? work() : work, getEmailById: async () => message,
         markEmailRead: async id => ({ emailId: id }), updateMessageLabels: async id => ({ emailId: id }),
         ping: async () => true, isConnected: () => true, getIdleStatus: () => ({}),
       },

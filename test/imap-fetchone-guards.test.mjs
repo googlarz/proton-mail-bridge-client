@@ -25,7 +25,7 @@ function serviceWith(fetchOneResult) {
     messageFlagsRemove: async () => true,
   };
   service.withMailbox = async (_folder, _readOnly, action) => action(client);
-  service.withTimeout = async (promise) => promise;
+  service.withTimeout = async (work) => (typeof work === "function" ? work() : work);
   return { service, calls };
 }
 

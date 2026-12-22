@@ -240,7 +240,7 @@ export class SnoozeService {
       // reschedules its next tick after the whole pass settles, so this
       // wake() call blocking the loop blocked every later due item too.
       moved = await this.imapService.withTimeout(
-        this.imapService.moveEmail(claimed.currentEmailId, claimed.originalFolder),
+        () => this.imapService.moveEmail(claimed.currentEmailId, claimed.originalFolder),
         SNOOZE_WAKE_TIMEOUT_MS,
         `Timed out after ${SNOOZE_WAKE_TIMEOUT_MS}ms waking snooze ${id}`,
       );
@@ -281,6 +281,8 @@ export class SnoozeService {
         return record;
       }
       record.currentEmailId = moved.targetEmailId ?? record.currentEmailId;
+      // The folder already had it (Trash, Drafts), so nothing moved: say where the other copy still is.
+      if (moved.alreadyInTarget) record.note = `${moved.note} The copy was left in ${SNOOZE_FOLDER}.`;
       record.status = status;
       record.wokenAt = new Date().toISOString();
       await this.save(store);
