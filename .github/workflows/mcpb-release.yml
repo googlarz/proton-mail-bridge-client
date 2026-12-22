@@ -18,11 +18,10 @@ jobs:
       matrix:
         include:
           # One runner builds every target whose native prebuild better-sqlite3 ships in the
-          # package (checked by test/mcpb-build.test.mjs); no extra runner types needed.
-          - os: macos-latest
-            targets: darwin-arm64,darwin-x64
+          # package (checked by test/mcpb-build.test.mjs). macOS bundles are built on Linux too:
+          # nothing is compiled, and hosted macOS runners are often not acquired.
           - os: ubuntu-latest
-            targets: linux-x64,linux-arm64
+            targets: darwin-arm64,darwin-x64,linux-arm64,linux-x64
           - os: windows-latest
             targets: win32-x64
     runs-on: ${{ matrix.os }}
