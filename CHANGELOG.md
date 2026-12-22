@@ -4,6 +4,35 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [2.25.2] — 2026-12-22
+
+### Dependencies
+
+- `htmlparser2` 12 (and with it `domutils` 4.1) and `hono` 4.13.28, fixing published denial-of-service and path-confusion advisories. The first matters here: it parses the HTML of received mail.
+
+### Fixed
+
+- **A mail reusing another message's Message-ID could get the real conversation deleted.** `delete_thread`, a `move_thread` into Trash or Spam and a `flag_thread` that sets `\Deleted` now look in every folder for who carries the Message-ID they are given. When different messages do (another sender or subject; list tags and `Re:` aside), nothing is changed and the error names them by folder and uid; act on them one at a time. Copies of one message, such as a mailing list's echo of what you sent or a second delivery through an alias, do not count as different. When the copies cannot all be read to be compared, nothing is changed and the result says `incomplete`. Other thread actions work as before.
+- The second of two identical messages in one folder, which is deliberately not moved into Trash, is reported as not moved instead of `alreadyInTarget` with "Nothing to retry". This is remembered by one server process: after a restart it reads as before.
+- A move into Trash or Drafts no longer makes the next one read the whole folder again (`batch_email_action` read it once per message). The listing is reused only when the next read shows the moved messages there.
+
+### Security
+
+- Moving into Spam, which Proton can empty by itself, is held to the rules of moving into Trash, by every move tool and by rules: it needs the `trash` action as well as `move`, asks for approval, and is gated after a high-risk message was read.
+- The `rename-folder` command line needs the `move` action, like the `rename_folder` tool it now goes through.
+- **Attachment bytes are scanned.** `get_attachment_content` (`includeBase64`, `asImage`, `saveTo`), `get_draft` with `includeAttachmentContent` and `resources/read` take the text out of PDF, DOCX, XLSX, PPTX, attached messages, UTF-16 and text files before it is checked. A document or archive handed to the model that cannot be read, or is past the limits, and a picture it is shown, mark the session like a hit (`unscanned-attachment`).
+- **Saved files are assessed when they are written**: `save_attachment`, `save_attachments`, `get_attachment_content` with `saveTo` and `export_email`. A file that matches marks the session; one that cannot be read, or only in part, hands the model nothing, so the result says so in `scanNote` and the session is left as it was.
+- `get_attachment_content` with `saveTo` can replace a file, so after a high-risk message it asks for `confirmed: true` (and for your approval, with `PROTONMAIL_APPROVAL`) like `save_attachment`.
+- **Encodings are undone before the scan**: HTML tags and entities (also double), JSON `\uXXXX`, folded calendar and contact lines, base64 and quoted-printable parts of a raw message, encoded words in headers, percent-encoded links, and entities inside comments and attribute values.
+- The `resource_link` parts of a result and the entries of `resources/list` are scanned; a flagged entry says so in its description.
+- **Hidden text can no longer be kept from the check** by a `data-style` attribute, a tag inside an attribute value, an opening tag over 1,500 characters, a hidden block over 5,000 characters, the `<title>` element, an unfinished tag, a stray `</body>` or `</html>`, or a `<font>` or `<b>` closed past by the element around it. The markup is now read token by token, as a browser reads it.
+
+### Known limits
+
+- A thread delete that runs out of time before it reaches the folder with a forged copy of a Message-ID still acts on the copies it has seen.
+- A forged copy with the same Message-ID, sender and subject as the real message is treated as the same message (it goes to Trash, not deleted for good).
+- A very large file that starts like a binary is checked only at both ends.
+
 ## [2.25.1] — 2026-12-22
 
 ### Fixed

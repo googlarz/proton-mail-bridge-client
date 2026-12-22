@@ -8,6 +8,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "../dist/index.js";
 import { closeTrackedIndexes } from "./helpers/close-indexes.mjs";
+import { isGatedAction } from "../dist/utils/mail-security.js";
+import { requiredActions } from "../dist/tools/rules-runner.js";
 
 net.Socket.prototype.connect = () => { throw new Error("Network disabled in this test file"); };
 
@@ -115,6 +117,35 @@ test("restoring to an ordinary destination still works with only restore allowed
     const result = await run(client, "restore_email", { emailId: "Trash::1", targetFolder: "Folders/Receipts" });
     assert.doesNotMatch(result.text, POLICY);
   });
+});
+
+// Proton can empty Spam by itself, so every way of moving there is held to what moving into Trash is.
+const SPAM_MOVES = [
+  ["move_email", { emailId: "INBOX::1", targetFolder: "Spam" }],
+  ["move_email", { emailId: "INBOX::1", targetFolder: " junk/ " }],
+  ["bulk_move", { emailIds: ["INBOX::1"], targetFolder: "Spam" }],
+  ["move_thread", { messageId: "<a@example.com>", destination: "Spam" }],
+  ["batch_email_action", { emailIds: ["INBOX::1"], action: "move", targetFolder: "Spam" }],
+  ["apply_thread_action", { threadId: "t", action: "move", targetFolder: "Spam" }],
+  ["restore_email", { emailId: "Trash::1", targetFolder: "Spam" }],
+];
+
+for (const [tool, args] of SPAM_MOVES) {
+  test(`${tool} to ${JSON.stringify(args.targetFolder ?? args.destination)} needs trash and passes the gate a move into Trash passes`, async () => {
+    await withServer(["move", "restore"], async (client, moved) => {
+      const result = await run(client, tool, args);
+      assert.equal(result.error, true);
+      assert.match(result.text, POLICY);
+      assert.deepEqual(moved, [], "nothing was moved");
+    });
+    assert.equal(isGatedAction(tool, args, new Set(Object.keys(args))), true);
+  });
+}
+
+test("a rule that moves mail to Spam needs trash as well as move", () => {
+  const change = (target) => ({ email: { isRead: true }, label: [], forwardTo: [], markRead: false, disposition: { kind: "move", target } });
+  assert.deepEqual(requiredActions([change("Spam")]), ["move", "trash"]);
+  assert.deepEqual(requiredActions([change("Folders/Spam")]), ["move"]);
 });
 
 test("isTrashFolder reads the folder the server marks as Trash, in any spelling", async () => {

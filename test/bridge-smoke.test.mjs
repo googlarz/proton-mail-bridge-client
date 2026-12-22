@@ -55,7 +55,7 @@ function smoke(t, settings = {}) {
   const preload = `
     import { registerHooks } from "node:module";
     registerHooks({ load(url, ctx, next) {
-      if (url.endsWith("/dist/index.js")) return { shortCircuit: true, format: "module", source: ${JSON.stringify(source)} };
+      if (url.endsWith("/dist/index.js") && !url.includes("/node_modules/")) return { shortCircuit: true, format: "module", source: ${JSON.stringify(source)} };
       return next(url, ctx);
     } });
   `;

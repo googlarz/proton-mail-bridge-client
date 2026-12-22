@@ -8,6 +8,7 @@ import { embeddingsFor, MAX_VECTORS, type EmbeddingService } from "../services/e
 import { parseSearchQuery, summarizeThread } from "../services/local-index-service.js";
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { assessMail } from "../utils/mail-security.js";
+import { assessSavedFile } from "../utils/payload-scan.js";
 import { formatEmailDetailOutput, extractUnsubscribeInfo } from "./compose.js";
 import { describeAccountFailure, accountSlugForTag, sortByDateDesc, paginateMergedAccountResults, trimThreadsToBudget, paginationFields, tagAccountIds, THREAD_LIST_RESPONSE_BUDGET_CHARS, mergeCountedEntries, mergeContactStats, mergeVolumeTrends } from "./merge.js";
 import { emailSource, attachmentSource, threadSource } from "./resources.js";
@@ -1227,7 +1228,11 @@ export async function handleReadingTool(name: string, args: Record<string, unkno
             }),
       );
       result.emailId = prefixedIdFor(bundle, result.emailId);
-      return createTextResult(result);
+      // The file holds the message and its attachments, and can be read from disk: assessed like the message itself.
+      const { risk, scanNote } = await assessSavedFile(result.outputPath, { pdfMaxMb: config.runtime.pdfMaxMb, pdfMaxPages: config.runtime.pdfMaxPages });
+      if (risk) taint.mark(result.emailId, risk);
+      // A PDF is a rendering of the message: one with no text to read back (only pictures) is not remarked on.
+      return createTextResult({ ...result, ...(risk ? { risk } : {}), ...(scanNote && format !== "pdf" ? { scanNote } : {}) });
     }
 
     case "import_email": {

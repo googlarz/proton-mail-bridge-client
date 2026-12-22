@@ -4,7 +4,7 @@ import { planChanges } from "../services/rules-service.js";
 import type { JournalItem } from "../services/undo-journal-service.js";
 import type { EmailSummary, SendEmailInput, UndoSummary } from "../types/index.js";
 import { labelMatchesFolder, parseEmailId } from "../utils/helpers.js";
-import { isTrashPath } from "../utils/mail-security.js";
+import { isPurgedPath, isTrashPath } from "../utils/mail-security.js";
 import { logger } from "../utils/logger.js";
 import { ensureEmailActionAllowed, ensureMailboxWriteAllowed, ensureOutboundRecipientsAllowed, ensureSendAllowed } from "../utils/runtime-policy.js";
 import { buildForwardText, prefixedSubject } from "./compose.js";
@@ -62,6 +62,8 @@ export function requiredActions(plan: PlannedChange[]): Array<"mark_read" | "arc
     if (change.label.length) needed.add("label");
     if (change.forwardTo.length) needed.add("forward");
     if (change.disposition) needed.add(change.disposition.kind === "move" ? "move" : change.disposition.kind);
+    // A rule that files mail into Spam needs what trashing needs, like the move tools.
+    if (change.disposition?.kind === "move" && isPurgedPath(change.disposition.target)) needed.add("trash");
   }
   return [...needed];
 }
@@ -204,8 +206,8 @@ export async function executePlan(bundle: AccountBundle, plan: PlannedChange[], 
       }
       const d = change.disposition;
       if (d) {
-        const action = d.kind === "move" ? "move" : d.kind;
-        if (!allowed(bundle, action)) skipped.add(action);
+        const lacking = requiredActions([{ ...change, label: [], forwardTo: [], markRead: false }]).find((action) => !allowed(bundle, action));
+        if (lacking) skipped.add(lacking);
         else if (d.kind === "archive") {
           const moved = await bundle.imapService.archiveEmail(email.id, uidValidity);
           did.push("archived");

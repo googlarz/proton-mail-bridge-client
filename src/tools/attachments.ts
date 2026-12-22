@@ -7,6 +7,8 @@ import { createTextResult } from "./results.js";
 import { normalizeBoolean, sanitizeFileName, isPathInside, splitAccountPrefix, withAccountPrefix } from "../utils/helpers.js";
 import { maybeRefreshLocalIndex } from "./index-refresh.js";
 import { attachFolderHelp } from "../utils/attachment-files.js";
+import { assessFile, assessSavedFile, assessStored, type FileInfo } from "../utils/payload-scan.js";
+import type { SecurityAssessment } from "../utils/mail-security.js";
 import { requireString, optionalString } from "./args.js";
 import type { ToolContext } from "./context.js";
 import type { ToolResult } from "./results.js";
@@ -15,6 +17,13 @@ import type { AttachmentContentResult } from "../types/index.js";
 
 export async function handleAttachmentTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
   const { config, resolveAccountForEmailId, prefixedIdFor } = ctx;
+  // Bytes handed to the model or written for it are assessed like a message: a finding marks the session and is said.
+  const flagged = (emailId: string, risk: SecurityAssessment | undefined): { risk?: SecurityAssessment } => {
+    if (!risk) return {};
+    ctx.taint.mark(emailId, risk);
+    return { risk };
+  };
+  const limits: FileInfo = { pdfMaxMb: config.runtime.pdfMaxMb, pdfMaxPages: config.runtime.pdfMaxPages };
   const requireDownloadDir = () => {
     const dir = config.runtime.allowFileDownloadDir?.trim();
     if (!dir) throw new McpError(ErrorCode.InvalidParams, attachFolderHelp(config.runtime.driveFolder, "PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR"));
@@ -73,7 +82,8 @@ export async function handleAttachmentTool(name: string, args: Record<string, un
         const intoFolder = /[\\/]$/.test(saveTo);
         const target = intoFolder ? saveTo + sanitizeFileName(saving.attachment?.filename, "attachment") : saveTo;
         const savedPath = await writeAttachmentToDownloadDir(downloadDir, target, buf, config, intoFolder);
-        return createTextResult({ saved: true, path: pathResolve(savedPath), bytes: buf.length, sha256: createHash("sha256").update(buf).digest("hex"), filename: saving.attachment?.filename });
+        const { risk, scanNote } = await assessStored(buf, { ...limits, contentType: saving.attachment?.contentType, filename: saving.attachment?.filename });
+        return createTextResult({ saved: true, path: pathResolve(savedPath), bytes: buf.length, sha256: createHash("sha256").update(buf).digest("hex"), filename: saving.attachment?.filename, ...(scanNote ? { scanNote } : {}), ...flagged(prefixedIdFor(bundle, emailId), risk) });
       }
       const result = await bundle.imapService.getAttachmentContent(
         emailId,
@@ -92,13 +102,18 @@ export async function handleAttachmentTool(name: string, args: Record<string, un
         }
       }
       const imageType = String(result.attachment?.contentType ?? "").toLowerCase();
-      if (normalizeBoolean(args.asImage, false) && result.base64 && /^image\/(png|jpeg|gif|webp)$/.test(imageType)) {
-        const { base64, ...metadata } = result;
+      const asImage = normalizeBoolean(args.asImage, false) && Boolean(result.base64) && /^image\/(png|jpeg|gif|webp)$/.test(imageType);
+      const risk = result.base64
+        ? await assessFile(Buffer.from(result.base64, "base64"), { ...limits, contentType: imageType, filename: result.attachment?.filename, modelSeesImage: asImage })
+        : undefined;
+      const noted = { ...result, ...flagged(result.emailId, risk) };
+      if (asImage && noted.base64) {
+        const { base64, ...metadata } = noted;
         const text = createTextResult({ ...metadata, returnedAs: "image" }, false, [attachmentSource(result.emailId, result.attachment)]);
         text.content.push({ type: "image", data: base64, mimeType: imageType });
         return text;
       }
-      return createTextResult(result, false, [attachmentSource(result.emailId, result.attachment)]);
+      return createTextResult(noted, false, [attachmentSource(result.emailId, result.attachment)]);
     }
 
     case "get_attachment_text": {
@@ -137,7 +152,8 @@ export async function handleAttachmentTool(name: string, args: Record<string, un
         resolvedPath,
       );
       result.emailId = prefixedIdFor(bundle, result.emailId);
-      return createTextResult(result, false, [attachmentSource(result.emailId, result.attachment)]);
+      const { risk, scanNote } = result.outputPath ? await assessSavedFile(result.outputPath, { ...limits, contentType: result.attachment?.contentType }) : {};
+      return createTextResult({ ...result, ...(scanNote ? { scanNote } : {}), ...flagged(result.emailId, risk) }, false, [attachmentSource(result.emailId, result.attachment)]);
     }
 
     case "save_attachments":
@@ -161,8 +177,9 @@ export async function handleAttachmentTool(name: string, args: Record<string, un
         contentType: optionalString(args, "contentType"),
       });
       result.emailId = prefixedIdFor(bundle, result.emailId);
+      const risk = await assessSaved(result.saved, ctx, result.emailId);
       return createTextResult(
-        result,
+        risk ? { ...result, risk } : result,
         false,
         result.saved.map((entry) => attachmentSource(result.emailId, entry.attachment)),
       );
@@ -171,6 +188,21 @@ export async function handleAttachmentTool(name: string, args: Record<string, un
     default:
       throw new Error(`handleAttachmentTool: unexpected tool ${name}`);
   }
+}
+
+// The first finding among the files a save wrote; the session is marked with the message that file came from. A file
+// that could not be checked gets a `scanNote` on its entry.
+async function assessSaved(saved: AttachmentContentResult[], ctx: ToolContext, emailId?: string): Promise<SecurityAssessment | undefined> {
+  const limits: FileInfo = { pdfMaxMb: ctx.config.runtime.pdfMaxMb, pdfMaxPages: ctx.config.runtime.pdfMaxPages };
+  for (const entry of saved) {
+    const { risk, scanNote } = entry.outputPath ? await assessSavedFile(entry.outputPath, { ...limits, contentType: entry.attachment?.contentType }) : {};
+    if (scanNote) entry.scanNote = scanNote;
+    if (risk) {
+      ctx.taint.mark(emailId ?? entry.emailId, risk);
+      return risk;
+    }
+  }
+  return undefined;
 }
 
 // The most messages one save_attachments call takes (a thread, or a list of emailIds).
@@ -227,8 +259,9 @@ async function saveAttachmentsOfSeveral(args: Record<string, unknown>, ctx: Tool
   }
   if (saved.length === 0 && failed.length > 0) throw firstError;
   const first = saved[0]?.outputPath;
+  const risk = await assessSaved(saved, ctx);
   return createTextResult(
-    { ...(threadId ? { threadId } : {}), messages: targets.length, folder: first ? dirname(first) : undefined, saved, failed, skipped },
+    { ...(threadId ? { threadId } : {}), messages: targets.length, folder: first ? dirname(first) : undefined, saved, failed, skipped, ...(risk ? { risk } : {}) },
     false,
     saved.map((entry) => attachmentSource(entry.emailId, entry.attachment)),
   );

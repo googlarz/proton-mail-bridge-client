@@ -19,6 +19,8 @@ import type { ToolResult } from "./results.js";
 import type { SendEmailInput } from "../types/index.js";
 import { sendOutcomeIsUnknown } from "../services/smtp-service.js";
 import { assertApprovedContentUnchanged, draftApprovalDigest } from "../utils/approval.js";
+import { assessFile } from "../utils/payload-scan.js";
+import type { SecurityAssessment } from "../utils/mail-security.js";
 
 // Drafts: create (new, reply, forward, thread reply), list, read, edit, sync to the Drafts folder, send and schedule.
 
@@ -429,8 +431,15 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       const draftResponse = normalizeBoolean(args.includeAttachmentContent, false)
         ? { ...draft, attachments: draft.attachments.map((attachment, index) => (attachment.sourcePath ? redacted.attachments[index] : attachment)) }
         : redacted;
+      // Bytes asked back are read like any attachment the model gets (a forwarded one is somebody else's file).
+      let risk: SecurityAssessment | undefined;
+      for (const attachment of draftResponse.attachments) {
+        const content = (attachment as { content?: string }).content;
+        if (content) risk ??= await assessFile(Buffer.from(content, "base64"), { contentType: attachment.contentType, filename: attachment.filename, pdfMaxMb: config.runtime.pdfMaxMb, pdfMaxPages: config.runtime.pdfMaxPages });
+      }
+      if (risk) ctx.taint.mark(`draft:${draft.id}`, risk);
       return createTextResult(
-        draftResponse,
+        risk ? { ...draftResponse, risk } : draftResponse,
         false,
         [
           draftSource(draft),

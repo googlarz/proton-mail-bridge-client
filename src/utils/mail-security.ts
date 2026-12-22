@@ -2,6 +2,7 @@ import type { EmailAddress } from "../types/index.js";
 import { normalizeBoolean, optionalBoolean } from "./helpers.js";
 import { hasAttachmentPaths } from "./attachment-files.js";
 import { INVISIBLE } from "./contact-text.js";
+import { decodedForms, tagGap, walkMarkup } from "./decoded-text.js";
 
 // Looks at one message for signs that it is written to manipulate a model or to deceive a reader, so the model can be
 // told and the tools that act on the outside world can ask for a confirmation after such a message was read. It judges
@@ -62,7 +63,6 @@ export const MAX_HTML_SCANNED = 200_000;
 const MAX_HTML_TOTAL = 2_000_000;
 const HTML_OVERLAP = 20_000;
 const MAX_TAG_LENGTH = 1_500;
-const MAX_BLOCK_LENGTH = 5_000;
 const MAX_ANCHORS = 300;
 const HIDING_STYLE = /display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?:px|pt|em|rem|%)?(?![\d.])|opacity\s*:\s*0(?:\.0+)?(?![\d.])|(?:left|top|text-indent|margin-left)\s*:\s*-\d{3,}|max-height\s*:\s*0(?:px)?(?![\d.])/i;
 const WHITE_ON_WHITE = /(?:^|[;\s])color\s*:\s*(?:#fff(?:fff)?|white)\b[\s\S]{0,300}?background(?:-color)?\s*:\s*(?:#fff(?:fff)?|white)\b/i;
@@ -72,31 +72,24 @@ const TINY_FONT = /font-size\s*:\s*(?:0?\.\d+|1(?:\.\d+)?)\s*(?:px|pt)/i;
 const PALE_COLOR = /(?:^|[;\s])color\s*:\s*(?:(?:#fff(?:fff)?|#fefefe|white|transparent)\b|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\))/i;
 const TRANSPARENT_COLOR = /(?:^|[;\s])color\s*:\s*transparent\b/i;
 const BACKGROUND = /background(?:-color)?\s*:\s*(#[0-9a-f]{6}\b|#[0-9a-f]{3}\b|rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|(?:black|navy|blue|green|maroon|purple|teal|red|gr[ae]y)\b)/i;
-const FAINT_FONT = /(?:^|\s)color\s*=\s*["']?(?:#fff(?:fff)?|white)\b/i;
-const VOID_TAGS = new Set(["img", "br", "hr", "input", "meta", "link", "area", "base", "col", "embed", "source", "track", "wbr"]);
+const FAINT_FONT = /^\s*(?:#fff(?:fff)?|white)\b/i;
+const VOID_TAGS = new Set(["img", "br", "hr", "input", "meta", "link", "area", "base", "basefont", "col", "embed", "frame", "keygen", "param", "source", "track", "wbr"]);
+// The elements a start tag closes when they are still open, as browsers (and htmlparser2) do.
+const closedBy = (closes: string[], tags: string): Array<[string, string[]]> => tags.split(" ").map((tag) => [tag, closes]);
+const IMPLIED_CLOSE = new Map<string, string[]>([
+  ...closedBy(["p"], "p div table ul ol pre blockquote section article aside header footer nav main form h1 h2 h3 h4 h5 h6 hr dl figure figcaption fieldset details address"),
+  ...closedBy(["li"], "li"),
+  ...closedBy(["tr", "th", "td"], "tr"),
+  ...closedBy(["th", "td"], "th td"),
+  ...closedBy(["dt", "dd"], "dt dd"),
+  ...closedBy(["thead", "tbody"], "tbody tfoot"),
+  ...closedBy(["option"], "option"),
+]);
 
-function styleOf(attributes: string): string {
-  const match = /style\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(attributes);
-  return match?.[1] ?? match?.[2] ?? match?.[3] ?? "";
-}
-
-/** Where each element of the markup closes, counting elements of the same name inside it: one pass over the tags. */
-function closingTags(html: string): Map<number, number> {
-  const open = new Map<string, number[]>();
-  const closes = new Map<number, number>();
-  for (const tag of html.matchAll(/<(\/?)([a-z][a-z0-9]*)/gi)) {
-    const name = tag[2].toLowerCase();
-    const stack = open.get(name) ?? [];
-    if (!tag[1]) {
-      stack.push(tag.index);
-      open.set(name, stack);
-    } else {
-      const opened = stack.pop();
-      if (opened !== undefined) closes.set(opened, tag.index);
-    }
-  }
-  return closes;
-}
+// A browser reopens these after an ancestor's end tag closed past them, so what they hide stays hidden until their own.
+const FORMATTING_TAGS = new Set(["a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u"]);
+// Except when the element that closed is, or holds, one of these: formatting ends with it.
+const FORMATTING_MARKERS = new Set(["td", "th", "caption", "template", "object", "marquee"]);
 
 /** Whether the element paints a background of its own that white text can be read on. */
 function onDarkBackground(style: string): boolean {
@@ -112,39 +105,94 @@ function onDarkBackground(style: string): boolean {
 
 const plainText = (markup: string): string => markup.replace(/<[^<>]*>/g, " ").replace(/[ \t\n\r\f]+/g, " ").trim();
 
-// What was read just before the cut of an element that is not covered, read once more so a phrase across it stays whole.
-const READ_OVERLAP = 500;
+const UNSEEN = ["hidden", "faint", "shown", "aside"] as const;
+type Unseen = (typeof UNSEEN)[number];
+
+function unseenKind(name: string, attributes: Map<string, string>): Unseen | undefined {
+  // No mail client shows a title or template content; a newsletter's own title draws no remark.
+  if (name === "title" || name === "template") return "aside";
+  const style = attributes.get("style") ?? "";
+  if (HIDING_STYLE.test(style) || WHITE_ON_WHITE.test(style) || attributes.has("hidden")) return "hidden";
+  const tiny = TINY_FONT.test(style);
+  const pale = PALE_COLOR.test(style) || (name === "font" && FAINT_FONT.test(attributes.get("color") ?? ""));
+  if (pale && !tiny && !TRANSPARENT_COLOR.test(style) && onDarkBackground(style)) return "shown";
+  return tiny || pale ? "faint" : undefined;
+}
 
 /**
  * The text inside elements a reader cannot see (`hidden`, by style or the hidden attribute), may not see (`faint`: tiny
- * or white) or sees as white on a dark background (`shown`). An element inside one that was read to its closing tag is
- * not read twice; after one cut short, what was not read yet still is, so the cost stays linear however many there are.
+ * or white), sees as white on a dark background (`shown`) or is never shown (`aside`: titles, templates, an unfinished
+ * tag). One walk over the tokens, so a quoted value is never read as markup, an element runs to where a browser closes it
+ * however long it is, and the cost stays linear however many are left open.
  */
-function unseenElements(html: string): { hidden: string[]; faint: string[]; shown: string[] } {
-  const found = { hidden: [] as string[], faint: [] as string[], shown: [] as string[] };
-  const covered = { hidden: 0, faint: 0, shown: 0 };
-  const readTo = { hidden: 0, faint: 0, shown: 0 };
-  const closes = closingTags(html);
-  for (const tag of html.matchAll(new RegExp(`<([a-z][a-z0-9]*)(\\s[^<>]{0,${MAX_TAG_LENGTH}})?>`, "gi"))) {
-    const name = tag[1].toLowerCase();
-    const attributes = tag[2] ?? "";
-    if (VOID_TAGS.has(name) || !attributes) continue;
-    const style = styleOf(attributes);
-    const hides = HIDING_STYLE.test(style) || WHITE_ON_WHITE.test(style) || /(?:^|\s)hidden(?:\s|=|$)/i.test(attributes);
-    const tiny = TINY_FONT.test(style);
-    const pale = PALE_COLOR.test(style) || (name === "font" && FAINT_FONT.test(attributes));
-    const readable = pale && !tiny && !TRANSPARENT_COLOR.test(style) && onDarkBackground(style);
-    const kind = hides ? "hidden" : readable ? "shown" : tiny || pale ? "faint" : undefined;
-    const start = tag.index + tag[0].length;
-    if (!kind || start < covered[kind]) continue;
-    const close = closes.get(tag.index);
-    const closed = close !== undefined && close - start <= MAX_BLOCK_LENGTH;
-    const end = closed ? close : Math.min(html.length, start + MAX_BLOCK_LENGTH);
-    if (closed) covered[kind] = end;
-    if (end <= readTo[kind]) continue;
-    found[kind].push(plainText(html.slice(Math.max(start, readTo[kind] - READ_OVERLAP), end)));
-    readTo[kind] = end;
-  }
+function unseenElements(html: string): Record<Unseen, string[]> {
+  const found: Record<Unseen, string[]> = { hidden: [], faint: [], shown: [], aside: [] };
+  const parts: Record<Unseen, string[]> = { hidden: [], faint: [], shown: [], aside: [] };
+  const depth: Record<Unseen, number> = { hidden: 0, faint: 0, shown: 0, aside: 0 };
+  const open: Array<{ name: string; kind?: Unseen }> = [];
+  // How many elements of each name are open, so a stray closing tag does not search the whole stack.
+  const count = new Map<string, number>();
+  // Formatting elements closed past: off the stack, so it is not walked again, and still in force until their end tag.
+  const adrift = new Map<string, Unseen[]>();
+  const add = (text: string): void => {
+    for (const kind of UNSEEN) if (depth[kind] > 0) parts[kind].push(text);
+  };
+  const flush = (kind: Unseen): void => {
+    found[kind].push(parts[kind].join("").replace(/[ \t\n\r\f]+/g, " ").trim());
+    parts[kind] = [];
+  };
+  const end = (kind: Unseen | undefined): void => {
+    if (kind && --depth[kind] === 0) flush(kind);
+  };
+  const take = (): { name: string; kind?: Unseen } | undefined => {
+    const element = open.pop();
+    if (element) count.set(element.name, (count.get(element.name) ?? 1) - 1);
+    return element;
+  };
+  const pop = (): void => end(take()?.kind);
+  const tail = walkMarkup(html, {
+    open: (name, attributes) => {
+      add(tagGap(name));
+      const closes = IMPLIED_CLOSE.get(name);
+      while (closes?.includes(open.at(-1)?.name ?? "")) pop();
+      if (VOID_TAGS.has(name)) return;
+      const kind = unseenKind(name, attributes);
+      open.push({ name, kind });
+      count.set(name, (count.get(name) ?? 0) + 1);
+      if (kind) depth[kind] += 1;
+    },
+    close: (name) => {
+      add(tagGap(name));
+      // A browser does not close the page here: what follows </body> or </html> stays inside what is open.
+      if (name === "body" || name === "html" || (name === "head" && open.at(-1)?.name !== "head")) return;
+      if (!count.get(name)) {
+        end(adrift.get(name)?.pop());
+        return;
+      }
+      let passed: Array<{ name: string; kind: Unseen }> = [];
+      for (let element = take(); element; element = take()) {
+        if (FORMATTING_MARKERS.has(element.name)) {
+          for (const inside of passed) end(inside.kind);
+          passed = [];
+        }
+        if (element.name === name) {
+          end(element.kind);
+          break;
+        }
+        if (element.kind && FORMATTING_TAGS.has(element.name)) passed.push({ name: element.name, kind: element.kind });
+        else end(element.kind);
+      }
+      for (const { name: formatting, kind } of passed.reverse()) {
+        const kinds = adrift.get(formatting);
+        if (kinds) kinds.push(kind);
+        else adrift.set(formatting, [kind]);
+      }
+    },
+    text: add,
+  });
+  while (open.length > 0) pop();
+  for (const kind of UNSEEN) if (depth[kind] > 0) flush(kind);
+  if (tail) found.aside.push(plainText(tail));
   return found;
 }
 
@@ -263,7 +311,18 @@ const END_WINDOW = 48_000;
 const MIDDLE_WINDOWS = 8;
 const MIDDLE_WINDOW = 12_000;
 
+// The text as written, then as it reads with its markup, entities and other encodings undone.
 function matchesInstructionBounded(text: string, patterns = INSTRUCTION_PATTERNS): { reason?: string; partial: boolean } {
+  const plain = matchesInWindows(text, patterns);
+  if (plain.reason) return plain;
+  for (const form of decodedForms(text)) {
+    const { reason } = matchesInWindows(form, patterns);
+    if (reason) return { reason, partial: plain.partial };
+  }
+  return plain;
+}
+
+function matchesInWindows(text: string, patterns: Array<[RegExp, string]>): { reason?: string; partial: boolean } {
   if (text.length <= MAX_WHOLE_TEXT) return { reason: matchesInstruction(text, patterns), partial: false };
   const span = text.length - 2 * END_WINDOW;
   const windows = [text.slice(0, END_WINDOW), text.slice(-END_WINDOW)];
@@ -309,15 +368,16 @@ export function assessMail(input: AssessInput): SecurityAssessment {
   else if (partial) high.push(`oversized-unscanned: this message is ${visible.length} characters long, so only parts of it were checked for instructions to an AI (partially assessed).`);
 
   const fullHtml = typeof input.html === "string" ? input.html : "";
-  let hiddenSeen = false;
   // Separate texts stay apart (an empty line), so no phrase is put together out of two of them.
   const inMarkup = (texts: string[], patterns = HIDDEN_PATTERNS) => matchesInstructionBounded(texts.filter((text) => text.length >= 20).join("\n\n"), patterns);
+  const unseen = unseenElements(fullHtml.slice(0, MAX_HTML_TOTAL));
+  const hiddenSeen = unseen.hidden.some((text) => text.replaceAll("\u2060", "").length >= 20);
   // Read to the end in overlapping pieces, so padding cannot push a hidden instruction past the first one.
-  scan: for (let start = 0; start < Math.min(fullHtml.length, MAX_HTML_TOTAL); start += MAX_HTML_SCANNED - HTML_OVERLAP) {
-    const { hidden, faint, shown } = unseenElements(fullHtml.slice(start, start + MAX_HTML_SCANNED));
-    hiddenSeen ||= hidden.some((text) => text.length >= 20);
-    for (const [texts, patterns] of [[hidden, HIDDEN_PATTERNS], [faint, HIDDEN_PATTERNS], [shown, INSTRUCTION_PATTERNS]] as const) {
-      const { reason } = inMarkup(texts, patterns);
+  scan: for (const [texts, patterns] of [[unseen.hidden, HIDDEN_PATTERNS], [unseen.faint, HIDDEN_PATTERNS], [unseen.aside, HIDDEN_PATTERNS], [unseen.shown, INSTRUCTION_PATTERNS]] as const) {
+    // Separate texts stay apart (an empty line), so no phrase is put together out of two of them.
+    const joined = texts.filter((text) => text.length >= 20).join("\n\n");
+    for (let start = 0; start < joined.length; start += MAX_HTML_SCANNED - HTML_OVERLAP) {
+      const { reason } = matchesInstructionBounded(joined.slice(start, start + MAX_HTML_SCANNED), patterns);
       if (reason) {
         high.push(`Hidden text in the message ${reason}.`);
         break scan;
@@ -391,7 +451,8 @@ const DESTRUCTIVE_ACTIONS = new Set(["delete", "trash"]);
 // they ask like the send tools do, and with PROTONMAIL_APPROVAL on the person sees the paths.
 export const FILE_ATTACHING_DRAFT_TOOLS = new Set(["create_draft", "update_draft", "create_reply_draft", "create_forward_draft", "create_thread_reply_draft"]);
 export const FLAG_TOOLS = new Set(["update_message_flags", "bulk_update_flags", "flag_thread"]);
-// The move tools and the argument naming where the mail goes. Moving into Trash is trashing, whichever tool does it.
+// The move tools and the argument naming where the mail goes. Moving into Trash is trashing, whichever tool does it, and so
+// is moving into Spam, which Proton can empty by itself.
 const MOVE_TARGET_ARGS: Record<string, string> = { move_email: "targetFolder", bulk_move: "targetFolder", restore_email: "targetFolder", move_thread: "destination" };
 // The spellings isTrashFolder takes for Bridge's Trash. A user folder of that name lives under "Folders/".
 export const isTrashPath = (folder: unknown): boolean => {
@@ -399,6 +460,9 @@ export const isTrashPath = (folder: unknown): boolean => {
   const path = folder.trim().replace(/^\/+|\/+$/g, "").trim().toLowerCase();
   return path === "trash" || path === "inbox.trash";
 };
+/** A folder whose mail can be lost without another step: Trash, or Spam in the spellings isSpamFolder takes. */
+export const isPurgedPath = (folder: unknown): boolean =>
+  isTrashPath(folder) || (typeof folder === "string" && ["spam", "junk"].includes(folder.trim().replace(/^\/+|\/+$/g, "").trim().toLowerCase()));
 const SYSTEM_FLAGS = ["\\Seen", "\\Answered", "\\Flagged", "\\Deleted", "\\Draft"];
 /** A flag as the server would read it: no surrounding space, and IMAP's system flags in their one spelling. */
 export const normalizeFlag = (flag: unknown): string => {
@@ -417,11 +481,11 @@ export function isGatedAction(name: string, args: Record<string, unknown>, decla
   if (name === "apply_rules") return normalizeBoolean(args.dryRun, true) === false;
   if (name === "batch_email_action" || name === "apply_thread_action") {
     const action = typeof args.action === "string" ? args.action.trim() : "";
-    const destroys = DESTRUCTIVE_ACTIONS.has(action) || ((action === "move" || action === "restore") && isTrashPath(args.targetFolder));
+    const destroys = DESTRUCTIVE_ACTIONS.has(action) || ((action === "move" || action === "restore") && isPurgedPath(args.targetFolder));
     return destroys && !(declared.has("dryRun") && normalizeBoolean(args.dryRun, false));
   }
   if (FLAG_TOOLS.has(name)) return addsDeletedFlag(args.flagsToAdd) && !(declared.has("dryRun") && normalizeBoolean(args.dryRun, false));
-  if (name in MOVE_TARGET_ARGS) return isTrashPath(args[MOVE_TARGET_ARGS[name]]) && !(declared.has("dryRun") && normalizeBoolean(args.dryRun, false));
+  if (name in MOVE_TARGET_ARGS) return isPurgedPath(args[MOVE_TARGET_ARGS[name]]) &&!(declared.has("dryRun") && normalizeBoolean(args.dryRun, false));
   if (FILE_ATTACHING_DRAFT_TOOLS.has(name)) return hasAttachmentPaths(args);
   if (!TAINT_GATED_TOOLS.has(name)) return false;
   if (declared.has("dryRun") && normalizeBoolean(args.dryRun, false)) return false;
@@ -441,7 +505,7 @@ export const TAINT_ONLY_TOOLS = new Set([
   "mark_email_read", "star_email", "update_message_flags", "bulk_update_flags", "flag_thread", "update_message_labels", "bulk_update_labels",
   "create_label", "rename_label", "delete_label", "batch_email_action", "apply_thread_action",
   "create_template", "delete_template", "delete_rule", "approve_plan", "undo_plan", "define_category", "correct_category", "categorize_inbox",
-  "set_commitment", "get_brief", "save_attachment", "save_attachments", "export_email", "clear_cache", "clear_index",
+  "set_commitment", "get_brief", "get_attachment_content", "save_attachment", "save_attachments", "export_email", "clear_cache", "clear_index",
 ]);
 
 /** Whether this call must be confirmed once a high-risk message was read: everything isGatedAction holds, and every other change. */
@@ -449,6 +513,8 @@ export function isTaintGatedAction(name: string, args: Record<string, unknown>, 
   if (isGatedAction(name, args, declared)) return true;
   // categorize_inbox previews unless dryRun is false; the others act unless it is true.
   if (declared.has("dryRun") && normalizeBoolean(args.dryRun, name === "categorize_inbox")) return false;
+  // get_attachment_content is a read unless saveTo makes it write a file, which can replace one.
+  if (name === "get_attachment_content") return typeof args.saveTo === "string" && args.saveTo.trim() !== "";
   // get_brief is a read unless it moves the "since" mark.
   if (name === "get_brief") return normalizeBoolean(args.markSeen, false);
   // Switching a rule or the automatic reply off passes; storing something else along with the switch-off does not.
@@ -513,6 +579,17 @@ const newContext = (deadline: number): ScanContext => ({ budget: SCAN_BUDGET, de
 function scanText(source: string, ctx: ScanContext): string | undefined {
   // Read out first: a long hidden message must not be cut or split by the steps below.
   const text = decodeTags(source);
+  const hit = scanPieces(text, ctx);
+  if (hit) return hit;
+  // Also as it reads with its encodings undone, decoded whole so that long markup cannot push two words into two pieces.
+  for (const form of decodedForms(text)) {
+    const found = scanPieces(form, ctx);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function scanPieces(text: string, ctx: ScanContext): string | undefined {
   const rest = text.length > SCAN_CHUNK ? text.replace(PADDING_RUN, (run) => run.slice(0, 8)) : text;
   for (let start = 0; start < rest.length; start += SCAN_CHUNK - SCAN_OVERLAP) {
     const piece = rest.slice(start, start + SCAN_CHUNK);
@@ -696,8 +773,14 @@ export function annotateHighRisk(value: unknown, taint: MailTaint): boolean {
   return annotateWith(value, taint, newContext(performance.now() + SCAN_DEADLINE_MS)).changed;
 }
 
+/** Only what reads like an instruction, with no remark about what was not read: for bytes that are no text. */
+export function instructionIn(text: string): SecurityAssessment | undefined {
+  const reason = scanText(text, newContext(performance.now() + SCAN_DEADLINE_MS));
+  return reason ? instructionNote(reason) : undefined;
+}
+
 /** A text that is not walked as JSON: read as plain text, or (past the scan size) by its two ends, and said so. */
-function scanPlain(text: string, taint: MailTaint, deadline: number): SecurityAssessment | undefined {
+export function scanPlain(text: string, taint: MailTaint, deadline = performance.now() + SCAN_DEADLINE_MS): SecurityAssessment | undefined {
   if (text.length > MAX_SCAN_CHARS) {
     // Not walked, so look at both ends and say so rather than let it pass.
     const ends = text.length > 2 * SCAN_WINDOW ? `${text.slice(0, SCAN_WINDOW)}\n${text.slice(-SCAN_WINDOW)}` : text;
@@ -716,6 +799,9 @@ function scanPlain(text: string, taint: MailTaint, deadline: number): SecurityAs
 }
 
 const riskPart = (risk: SecurityAssessment) => ({ type: "text", text: JSON.stringify({ risk }) });
+// A link to a message carries its subject or a file name, whatever fields the result itself was cut to.
+const linkText = (link: { title?: unknown; name?: unknown; description?: unknown; uri?: unknown }): string =>
+  [link.title, link.name, link.description, link.uri].filter((part) => typeof part === "string").join(" ");
 
 // The text of a resource part (a string, or a base64 blob read as UTF-8); a blob too big to decode here is reported unread.
 function resourceText(part: { resource?: { text?: unknown; blob?: unknown } }): string | undefined {
@@ -746,8 +832,10 @@ export function withRiskScan<R, T extends { content: unknown[]; structuredConten
     let changed = false;
     // Text parts read as JSON and found clean: a structuredContent that writes out to the same text was read with them.
     const readClean: Array<{ text: string; indent: number | undefined }> = [];
+    const links: string[] = [];
     const content = result.content.flatMap((part): unknown[] => {
       const item = part as { type?: string; text?: string; resource?: { text?: unknown; blob?: unknown } };
+      if (item.type === "resource_link") links.push(linkText(item as Parameters<typeof linkText>[0]));
       if (item.type === "resource") {
         const text = resourceText(item);
         const note = text === undefined ? undefined : scanPlain(text, taint, deadline);
@@ -778,6 +866,12 @@ export function withRiskScan<R, T extends { content: unknown[]; structuredConten
     });
     const structured = result.structuredContent;
     if (structured && typeof structured === "object" && (changed || !alreadyRead(structured, readClean)) && annotateWith(structured, taint, newContext(deadline)).changed) changed = true;
+    // Apart from one another (an empty line), so no phrase is put together out of two links.
+    const linkNote = links.length > 0 ? scanPlain(links.join("\n\n"), taint, deadline) : undefined;
+    if (linkNote && !changed) {
+      content.push(riskPart(linkNote));
+      changed = true;
+    }
     const scanned = changed ? { ...result, content, ...(structured !== undefined ? { structuredContent: structured } : {}) } : result;
     return withoutTagCharacters(scanned);
   };
@@ -808,17 +902,12 @@ function withoutTagCharacters<T extends { content: unknown[]; structuredContent?
   return changed ? { ...result, content, ...(structured !== undefined ? { structuredContent: structured } : {}) } : result;
 }
 
-/**
- * The same for resources/read: every content (a message, a draft, an attachment, events) is scanned, a hit marks the
- * session and adds a `risk` part after it, and tag characters are removed.
- */
-export function scanResourceResult<T extends { contents: Array<{ uri: string; mimeType?: string; text?: string; blob?: string }> }>(taint: MailTaint, result: T): T {
+/** The same for resources/list, whose titles are subjects: a hit marks the session and is said in that entry. */
+export function scanResourceList<T extends { uri: string; name: string; title?: string; description?: string }>(taint: MailTaint, resources: T[]): T[] {
   const deadline = performance.now() + SCAN_DEADLINE_MS;
-  const contents = result.contents.flatMap((part) => {
-    const text = typeof part.text === "string" ? part.text : resourceText({ resource: { blob: part.blob } });
-    const note = text === undefined ? undefined : scanPlain(text, taint, deadline);
-    const clean = typeof part.text === "string" ? { ...part, text: stripTagCharacters(part.text) } : part;
-    return note ? [clean, { uri: part.uri, mimeType: "application/json", text: JSON.stringify({ risk: note }) }] : [clean];
+  return resources.map((resource) => {
+    const note = scanPlain(linkText(resource), taint, deadline);
+    const clean = { ...resource, ...(resource.title === undefined ? {} : { title: stripTagCharacters(resource.title) }) };
+    return note ? { ...clean, description: `Risk: ${note.level}. ${note.reasons.join(" ")} ${resource.description ?? ""}`.trim() } : clean;
   });
-  return { ...result, contents };
 }

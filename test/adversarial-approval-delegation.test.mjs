@@ -94,7 +94,7 @@ test("approval: every tool that declares confirmed (and every taint-gated tool) 
   const names = TOOLS.filter((t) => Object.hasOwn(t.inputSchema?.properties ?? {}, "confirmed")).map((t) => t.name);
   const uncovered = names.filter((name) => {
     const declared = new Set(Object.keys(TOOLS.find((t) => t.name === name).inputSchema.properties));
-    const args = { dryRun: false, enabled: true, actions: { forwardTo: ["x@y.example"] }, flagsToAdd: ["\\Deleted"], action: "delete", permanent: true, targetFolder: "Trash", destination: "Trash", attachmentPaths: ["report.pdf"], markSeen: true };
+    const args = { dryRun: false, enabled: true, actions: { forwardTo: ["x@y.example"] }, flagsToAdd: ["\\Deleted"], action: "delete", permanent: true, targetFolder: "Trash", destination: "Trash", attachmentPaths: ["report.pdf"], markSeen: true, saveTo: "report.pdf" };
     // Tools held only after a high-risk message are asked about then, not in a clean session.
     return !needsApproval(name, args, declared, TAINT_ONLY_TOOLS.has(name));
   });

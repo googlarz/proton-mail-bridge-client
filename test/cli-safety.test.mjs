@@ -90,3 +90,16 @@ test("H2 CLI install and update omit the entire environment", () => {
     assert.equal(JSON.parse(result.stdout).serverConfig.env, undefined);
   }
 });
+
+test("rename-folder goes through the rename_folder tool, which needs the move permission", () => {
+  const result = cli(["rename-folder", "Folders/a", "Folders/b"]);
+  assert.match(result.stderr, /called rename_folder/, result.stderr);
+  // For real, without the mock: with "move" left out, the tool refuses before anything connects to Bridge.
+  const refused = cli(["rename-folder", "Folders/a", "Folders/b"], {
+    PROTONMAIL_USERNAME: "owner@example.com", PROTONMAIL_PASSWORD: "x", PROTONMAIL_ALLOWED_ACTIONS: "star",
+    // Nothing listens here: a regression must not reach a Bridge running on this computer.
+    PROTONMAIL_IMAP_PORT: "1", PROTONMAIL_SMTP_PORT: "1",
+  }, "");
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr + refused.stdout, /action move is disabled/);
+});

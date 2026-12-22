@@ -10,11 +10,12 @@ import { DraftStoreService, draftSyncFingerprint } from "../services/draft-store
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { ensureEmailActionAllowed } from "../utils/runtime-policy.js";
 import { type ProtonRuntimeConfig, type DraftRecord, type EmailAction, type CitationSource, type BatchActionEntry, type BatchActionResult } from "../types/index.js";
-type MoveTargetImap = { isTrashFolder(path: string): Promise<boolean | undefined>; isArchiveFolder(path: string): Promise<boolean | undefined> };
+type MoveTargetImap = { isTrashFolder(path: string): Promise<boolean | undefined>; isSpamFolder(path: string): Promise<boolean | undefined>; isArchiveFolder(path: string): Promise<boolean | undefined> };
 
 // Moving a message into the Trash folder is trashing it (trash_email is literally a move there), and moving it into the
 // Archive folder is archiving it. The move tools therefore need that permission as well as "move" for those destinations,
-// or an ALLOWED_ACTIONS list that leaves out "trash" or "archive" could be sidestepped by moving there instead.
+// or an ALLOWED_ACTIONS list that leaves out "trash" or "archive" could be sidestepped by moving there instead. Spam
+// takes the "trash" permission too: Proton can empty it by itself.
 export async function ensureMoveTargetAllowed(
   runtime: ProtonRuntimeConfig,
   imap: MoveTargetImap | MoveTargetImap[],
@@ -25,6 +26,9 @@ export async function ensureMoveTargetAllowed(
   await ensureRoleTargetAllowed(runtime, "trash", "Trash", targetFolder, accounts.map((account) => () => account.isTrashFolder(targetFolder)));
   if (!runtime.allowedActions.includes("archive")) {
     await ensureRoleTargetAllowed(runtime, "archive", "Archive", targetFolder, accounts.map((account) => () => account.isArchiveFolder(targetFolder)));
+  }
+  if (!runtime.allowedActions.includes("trash")) {
+    await ensureRoleTargetAllowed(runtime, "trash", "Spam", targetFolder, accounts.map((account) => () => account.isSpamFolder(targetFolder)));
   }
 }
 

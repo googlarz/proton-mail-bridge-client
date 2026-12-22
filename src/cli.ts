@@ -1589,12 +1589,8 @@ async function runRenameFolder(parsed: ParsedCliArgs): Promise<void> {
   const newPath = parsed.positionals[1] || getStringFlag(parsed.flags, "to") || getStringFlag(parsed.flags, "new-path");
   if (!path) throw new Error("rename-folder requires a source path argument");
   if (!newPath) throw new Error("rename-folder requires a target path as second argument or --to");
-  const wantJson = isTruthyFlag(parsed.flags.json);
-  await withServices(async ({ config, imapService, auditService }) => {
-    ensureMailboxWriteAllowed(config.runtime);
-    const result = await withAudit(auditService, "rename_folder", { path, newPath }, () => imapService.renameFolder(path, newPath));
-    process.stdout.write(wantJson ? json(result) : `Renamed: ${result.path} → ${result.newPath}\n`);
-  });
+  // Through the rename_folder handler: renaming moves every message in the folder, so it takes the "move" permission.
+  await runToolShortcut(parsed, "rename_folder", { path, newPath }, (result) => `Renamed: ${result.path} → ${result.newPath}\n`);
 }
 
 async function runDeleteFolder(parsed: ParsedCliArgs): Promise<void> {

@@ -61,7 +61,8 @@ import { handleStyleTool } from "./tools/style.js";
 import { handleDelegationTool } from "./tools/delegation.js";
 import { cardsForImport, contactPatchFromArgs, handleContactTool, readVcfFile } from "./tools/contacts.js";
 import { recipientHint } from "./tools/recipient-resolver.js";
-import { assessMail, isTaintGatedAction, scanResourceResult, withRiskScan } from "./utils/mail-security.js";
+import { assessMail, isTaintGatedAction, scanResourceList, withRiskScan } from "./utils/mail-security.js";
+import { scanResourceResult, type FileInfo } from "./utils/payload-scan.js";
 import { applyApprovalPolicy, clientCanElicit, contentDigest, type ApprovalLookups } from "./utils/approval.js";
 import { loadAttachmentFiles, parseAttachmentPaths, sizedBase64 } from "./utils/attachment-files.js";
 import { parseVcf } from "./utils/vcard.js";
@@ -424,13 +425,17 @@ export function createServer(
       cursor + pageSize < resources.length ? String(cursor + pageSize) : undefined;
 
     return {
-      resources: resources.slice(cursor, cursor + pageSize),
+      resources: scanResourceList(ctx.taint, resources.slice(cursor, cursor + pageSize)),
       nextCursor,
     };
   });
 
-  server.setRequestHandler(ReadResourceRequestSchema, async (request) => scanResourceResult(ctx.taint, await readResource(request)));
-  async function readResource(request: { params: { uri: string } }): Promise<{ contents: Array<{ uri: string; mimeType?: string; text?: string; blob?: string }> }> {
+  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    const { file, ...result } = await readResource(request);
+    return scanResourceResult(ctx.taint, result, { pdfMaxMb: config.runtime.pdfMaxMb, pdfMaxPages: config.runtime.pdfMaxPages, ...file });
+  });
+  // `file` names the bytes of a blob for the scan; it is not part of the answer.
+  async function readResource(request: { params: { uri: string } }): Promise<{ contents: Array<{ uri: string; mimeType?: string; text?: string; blob?: string }>; file?: FileInfo }> {
     const target = parseResourceUri(request.params.uri);
 
     switch (target.kind) {
@@ -523,6 +528,7 @@ export function createServer(
               blob: attachment.base64 || "",
             },
           ],
+          file: { filename: attachment.attachment.filename, contentType: mimeType },
         };
       }
     }

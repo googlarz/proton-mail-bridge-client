@@ -390,6 +390,8 @@ export interface AttachmentContentResult {
   base64?: string;
   /** Where a save wrote the file (absolute). */
   outputPath?: string;
+  /** Why a saved file, or a part of it, was not checked for instructions to an AI. */
+  scanNote?: string;
   /** Bytes written by a save, and their SHA-256 (hex). */
   bytes?: number;
   sha256?: string;

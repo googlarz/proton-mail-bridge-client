@@ -215,8 +215,8 @@ test("a copy that cannot be confirmed to be the same message is reported as not 
       assert.deepEqual([result.succeeded, result.failed], [0, 1]);
       assert.match(result.results[0].error, /cannot be confirmed/);
     }
+    // Same sender and subject, so a thread action may go on; the guard still refuses the unconfirmed copy.
     const thread = await service.deleteThread({ messageId: SELF, acrossFolders: true });
-    assert.equal(thread.deleted, 0);
     assert.match(thread.errors.join(" "), /cannot be confirmed/);
     survives(bridge);
     assert.equal(bridge.folders.Sent.messages.length, 1);
@@ -264,15 +264,15 @@ test("Trash is read in full once per operation, and kept while nothing is moved 
     await service.bulkDelete({ folder: "INBOX", emailIds: [1, 2, 3].map((uid) => id("INBOX", 7, uid)) });
     assert.equal(bridge.folders.Trash.messages.length, 4);
     assert.equal(fullReads(bridge), 1);
-    // Own moves drop the cache. Another client put a copy of 4 in Trash, so nothing is moved and the listing is kept.
+    // Own moves keep the cache: only what was added since is read. Another client put a copy of 4 in Trash, so nothing is moved and the listing is kept.
     bridge.folders.Trash.messages.push(copyOf(bridge.folders.INBOX.messages[0], { uid: 80 }));
     assert.equal((await service.trashEmail(id("INBOX", 7, 4))).alreadyInTarget, true);
     assert.equal((await service.trashEmail(id("INBOX", 7, 4))).alreadyInTarget, true);
-    assert.equal(fullReads(bridge), 2);
+    assert.equal(fullReads(bridge), 1);
     // Taken out by someone else: read again, so the message can be trashed anew.
     bridge.folders.Trash.messages = bridge.folders.Trash.messages.filter((m) => m.protonId !== "p4");
     assert.equal((await service.trashEmail(id("INBOX", 7, 4))).alreadyInTarget, undefined);
-    assert.equal(fullReads(bridge), 3);
+    assert.equal(fullReads(bridge), 2);
     assert.deepEqual(bridge.state.destroyed, []);
   });
 });
@@ -391,4 +391,200 @@ test("a move-guard lock left for minutes is taken over even if its PID is alive"
   } finally {
     await rm(dataDir, { recursive: true, force: true });
   }
+});
+
+// Anyone can send a mail carrying the Message-ID of one you have; a thread addressed by it would take both.
+const impostor = (where) => {
+  const folders = mailbox();
+  folders.Spam = { uidValidity: 12, specialUse: "\\Junk", messages: [] };
+  const spam = createMessage(9, { subject: "You won", from: "x@evil.example" });
+  folders[where].messages.push({ ...spam, protonId: "spam", messageId: SELF, source: Buffer.from(spam.source.toString().replace(spam.messageId, SELF)) });
+  return folders;
+};
+
+const held = (bridge) => JSON.stringify(Object.values(bridge.folders).map((folder) => folder.messages.map((m) => [m.uid, [...m.flags]])));
+
+for (const where of ["Spam", "INBOX"]) {
+  for (const acrossFolders of [false, true]) {
+    test(`destructive thread actions leave a Message-ID that a mail in ${where} reuses alone (acrossFolders: ${acrossFolders})`, async () => {
+      await withBridge(impostor(where), async ({ service, bridge }) => {
+        const before = held(bridge);
+        const thread = { messageId: SELF, acrossFolders };
+        for (const run of [
+          () => service.deleteThread({ ...thread, permanent: true }),
+          () => service.deleteThread(thread),
+          () => service.deleteThread({ ...thread, dryRun: true }),
+          () => service.moveThread({ ...thread, destination: "Trash" }),
+          () => service.moveThread({ ...thread, destination: "Spam" }),
+          () => service.flagThread({ ...thread, flagsToAdd: ["\\Deleted"] }),
+        ]) {
+          await assert.rejects(run(), /Nothing was changed: 2 different messages carry the Message-ID/);
+        }
+        assert.equal(held(bridge), before);
+        assert.deepEqual(bridge.state.destroyed, []);
+        // What can be undone goes through.
+        assert.equal((await service.flagThread({ ...thread, flagsToAdd: ["\\Seen"] })).notAffected, 0);
+        assert.equal((await service.moveThread({ ...thread, destination: "Archive" })).notMoved, 0);
+      });
+    });
+  }
+}
+
+// A post to a mailing list: the Sent copy, and the list's echo in INBOX with a tag, a footer and a later arrival.
+const listEcho = () => {
+  const folders = mailbox();
+  const echo = createMessage(1, { subject: "[dev] Mail 1", body: "Body of mail 1\r\n-- \r\ndev list\r\n", date: new Date(Date.UTC(2026, 2, 24, 11)) });
+  folders.INBOX.messages = [{ ...echo, protonId: "echo" }];
+  return folders;
+};
+// The same mail delivered directly and through a group alias.
+const aliased = () => {
+  const folders = mailbox();
+  const second = createMessage(1, { headers: { "Delivered-To": "group@example.com" }, date: new Date(Date.UTC(2026, 2, 24, 10, 1, 9)) });
+  folders.INBOX.messages = [{ ...createMessage(1), protonId: "direct" }, { ...second, uid: 4, protonId: "alias" }];
+  folders.Sent.messages = [];
+  return folders;
+};
+
+for (const [name, folders] of [["a mailing-list echo", listEcho], ["a second delivery through an alias", aliased]]) {
+  test(`thread actions act on ${name}`, async () => {
+    await withBridge(folders(), async ({ service, bridge }) => {
+      const thread = { messageId: SELF };
+      assert.equal((await service.deleteThread({ ...thread, dryRun: true })).deleted, 2);
+      assert.equal((await service.flagThread({ ...thread, flagsToAdd: ["\\Seen"] })).affected, 2);
+      assert.equal((await service.moveThread({ ...thread, destination: "Archive" })).moved, 2);
+      const gone = await service.deleteThread({ ...thread, acrossFolders: true, permanent: true });
+      assert.equal(gone.deleted, 2);
+      assert.deepEqual(bridge.state.destroyed, []);
+    });
+  });
+}
+
+test("a thread action that keeps the mail opens only INBOX and Sent", async () => {
+  const folders = mailbox();
+  folders["Folders/Other"] = { uidValidity: 20, messages: [] };
+  await withBridge(folders, async ({ service, bridge }) => {
+    await service.flagThread({ messageId: SELF, flagsToAdd: ["\\Seen"] });
+    await service.moveThread({ messageId: SELF, destination: "Archive", dryRun: true });
+    assert.equal(bridge.state.commands.some((command) => /^(?:SELECT|EXAMINE) .*(?:Trash|Drafts|Folders)/i.test(command)), false);
+    await service.deleteThread({ messageId: SELF, dryRun: true });
+    assert.equal(bridge.state.commands.some((command) => /^(?:SELECT|EXAMINE) .*Folders\/Other/i.test(command)), true);
+  });
+});
+
+test("copies that could not be read to be compared make the search incomplete, not the messages different", async () => {
+  const folders = listEcho();
+  folders.Sent.hideFromFetch = new Set([1]);
+  await withBridge(folders, async ({ service, bridge }) => {
+    const before = held(bridge);
+    for (const run of [
+      () => service.deleteThread({ messageId: SELF }),
+      () => service.deleteThread({ messageId: SELF, permanent: true }),
+      () => service.moveThread({ messageId: SELF, destination: "Trash" }),
+    ]) {
+      const result = await run();
+      assert.equal(result.incomplete, true);
+      assert.match(result.searchErrors[0], /could not all be read and compared/);
+    }
+    assert.equal(held(bridge), before);
+  });
+});
+
+test("a scan that runs out of time after reading both copies compares them", async (t) => {
+  const folders = listEcho();
+  folders.Archive.messages = [];
+  await withBridge(folders, async ({ service }) => {
+    const now = Date.now.bind(Date);
+    let ahead = 0;
+    t.mock.method(Date, "now", () => now() + ahead);
+    const withMailbox = service.withMailbox.bind(service);
+    let opened = 0;
+    service.withMailbox = async (folder, readOnly, action) => {
+      const result = await withMailbox(folder, readOnly, action);
+      if (readOnly && ++opened === 2) ahead = 41_000;
+      return result;
+    };
+    const preview = await service.deleteThread({ messageId: SELF, dryRun: true });
+    assert.equal(preview.incomplete, true);
+    assert.equal(preview.deleted, 2);
+    assert.match(preview.searchErrors[0], /timed out/);
+  });
+});
+
+// Delivered or imported twice: two messages, alike in everything the guard can read.
+const twins = () => {
+  const folders = mailbox();
+  const message = createMessage(3);
+  folders.INBOX.messages = [{ ...copyOf(message), protonId: "a" }, { ...copyOf(message), uid: 4, protonId: "b" }];
+  return folders;
+};
+
+for (const method of ["bulkDelete", "bulkMove"]) {
+  test(`${method} reports the second of two identical messages as not moved, then and afterwards`, async () => {
+    await withBridge(twins(), async ({ service, bridge }) => {
+      const result = await service[method]({ folder: "INBOX", emailIds: [id("INBOX", 7, 3), id("INBOX", 7, 4)], targetFolder: "Trash" });
+      assert.deepEqual([result.succeeded, result.failed], [1, 1]);
+      assert.match(result.results[1].error, /Not moved: it stays in INBOX/);
+      await assert.rejects(service.trashEmail(id("INBOX", 7, 4)), /Not moved: it stays in INBOX/);
+      assert.deepEqual([bridge.folders.INBOX.messages.length, bridge.folders.Trash.messages.length], [1, 1]);
+      assert.deepEqual(bridge.state.destroyed, []);
+    });
+  });
+}
+
+test("delete_thread reports the second of two identical messages as not deleted", async () => {
+  await withBridge(twins(), async ({ service, bridge }) => {
+    const result = await service.deleteThread({ messageId: "<m3@fake.bridge>" });
+    assert.deepEqual([result.deleted, result.notDeleted, result.alreadyInTarget], [1, 1, undefined]);
+    assert.match(result.errors[0], /Not moved: it stays in INBOX/);
+    assert.deepEqual(bridge.state.destroyed, []);
+  });
+});
+
+const five = () => {
+  const folders = mailbox();
+  folders.INBOX.messages = [1, 2, 3, 4, 5].map((uid) => ({ ...createMessage(uid), protonId: `p${uid}` }));
+  folders.Trash.messages = [{ ...createMessage(50), protonId: "old" }];
+  return folders;
+};
+
+test("batch_email_action reads Trash in full once, not once for every message", async () => {
+  await withBridge(five(), async ({ service, bridge }) => {
+    const result = await applyBatchEmailAction(service, [], { emailIds: [1, 2, 3].map((uid) => id("INBOX", 7, uid)), action: "trash", continueOnError: true });
+    assert.equal(result.failed, 0);
+    assert.equal(bridge.folders.Trash.messages.length, 4);
+    assert.equal(fullReads(bridge), 1);
+  });
+});
+
+test("after our own move, a STATUS that lags behind it makes Trash be read again", async () => {
+  await withBridge(mailbox(), async ({ service, bridge }) => {
+    const withMailbox = service.withMailbox.bind(service);
+    let stale;
+    service.withMailbox = (folder, readOnly, action) =>
+      withMailbox(folder, readOnly, async (client) => {
+        const real = client.status.bind(client);
+        client.status = async (path, query) => (path === "Trash" && query.messages ? (stale ??= await real(path, query)) : real(path, query));
+        try {
+          return await action(client);
+        } finally {
+          delete client.status;
+        }
+      });
+    await service.trashEmail(id("INBOX", 7, 1));
+    assert.equal((await service.trashEmail(id("Sent", 8, 1))).alreadyInTarget, true);
+    survives(bridge);
+  });
+});
+
+test("a message we moved into Trash and someone took out again is moved there anew", async () => {
+  await withBridge(five(), async ({ service, bridge }) => {
+    await service.trashEmail(id("INBOX", 7, 1));
+    // Put back in INBOX elsewhere, while something else landed in Trash: the counts add up as if nothing left.
+    bridge.folders.Trash.messages = [bridge.folders.Trash.messages[0], { ...createMessage(60), uid: 90, protonId: "new" }];
+    bridge.folders.INBOX.messages.push({ ...createMessage(1), uid: 30, protonId: "p1" });
+    assert.equal((await service.trashEmail(id("INBOX", 7, 30))).alreadyInTarget, undefined);
+    assert.equal(bridge.folders.Trash.messages.length, 3);
+    assert.deepEqual(bridge.state.destroyed, []);
+  });
 });

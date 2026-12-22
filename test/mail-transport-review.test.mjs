@@ -184,7 +184,9 @@ test("oversized HTML is assessed to the end, and fails closed past the total lim
 
 test("missing COPYUID is a note for successful thread moves and moves to Trash", async () => {
   const fetch = async function* (range) { for (const uid of [7, 8]) yield { uid, ...(range === "1:*" ? {} : { envelope: { messageId: `<${uid}@x>` } }) }; };
-  const svc = service({ search: async () => [7, 8], fetch, messageMove: async () => ({ uidMap: new Map([[8, 42]]) }) });
+  // One message carries the Message-ID; the other only refers to it.
+  const search = async (query) => (query.header?.["Message-ID"] ? [7] : [7, 8]);
+  const svc = service({ search, fetch, messageMove: async () => ({ uidMap: new Map([[8, 42]]) }) });
   svc.getFolders = async () => [{ path: "INBOX" }];
   svc.resolveSpecialFolder = async () => "Trash";
   const input = { messageId: "<test@x.org>", destination: "Archive" };

@@ -379,7 +379,8 @@ const THREAD_WRITE_DEADLINE_MS = 50_000;
 const THREAD_HARD_STOP_MS = 58_000;
 const THREAD_SCAN_TIMEOUT = "Thread search timed out.";
 // Searched first: where a conversation almost always is, so a slow mailbox still finds it.
-const THREAD_FIRST_ROLES = ["\\Inbox", "\\Sent", "\\Archive", "\\Trash"];
+// Spam too: that is where a mail reusing someone's Message-ID sits.
+const THREAD_FIRST_ROLES = ["\\Inbox", "\\Sent", "\\Archive", "\\Trash", "\\Junk"];
 
 interface ThreadMatch {
   folder: string;
@@ -388,10 +389,25 @@ interface ThreadMatch {
   uidValidity?: string;
 }
 
+/** A message whose own Message-ID is the one a thread was asked for by; `message` is what tells it from another, once read. */
+interface ThreadOwner {
+  folder: string;
+  uid: number;
+  message?: string;
+}
+
 interface ThreadReport {
   incomplete?: true;
   searchErrors?: string[];
   note?: string;
+}
+
+// Copies of one message differ in size and arrival time (the Sent copy and a mailing list's echo, a second delivery
+// through an alias), and a list puts its tag in the subject. A mail reusing someone's Message-ID shows another sender or subject.
+function threadIdentity(envelope: { subject?: string; from?: Array<{ address?: string }> }): string {
+  const subject = (envelope.subject ?? "").normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+  const bare = subject.replace(/^(?:\s*(?:(?:re|fwd?|aw|odp) ?:|\[[^[\]]{1,80}\]))+/, "").trim();
+  return JSON.stringify([envelope.from?.[0]?.address?.toLowerCase() ?? "", bare || subject]);
 }
 
 // How long one write may still be waited on: its usual limit, cut to what is left of the client's patience.
@@ -413,6 +429,8 @@ interface MoveGuard {
   target: string;
   /** What the target already holds; absent when a second copy there does no harm. */
   held?: HeldMessages;
+  /** What this operation has since moved there. */
+  sent: HeldMessages;
   /** Keys of the messages this operation sent there without a success. */
   unsure: Set<string>;
   /** The same across operations, for moves whose outcome is not known: they may still complete. */
@@ -437,6 +455,8 @@ const alreadyThereNote = (folder: string): string =>
   `Already in ${folder} (same message), so it was not moved there again: Proton Bridge would delete it for good. Nothing to retry.`;
 const unconfirmedNote = (folder: string): string =>
   `Not moved: ${folder} may already hold this message (same Message-ID, or size and date), but it cannot be confirmed to be the same one. If it is, Proton Bridge would delete it for good on a second move. Compare the two, and move it in a Proton app if needed.`;
+const twinNote = (source: string, folder: string): string =>
+  `Not moved: it stays in ${source}. Another message from ${source} identical to it (same Message-ID, or size and date) went to ${folder}, and Proton Bridge could delete for good what it is given twice. Move it in a Proton app if needed.`;
 const unsureNote = (folder: string): string =>
   `Not moved: an earlier move of the same message into ${folder} did not complete and may still do so. Check ${folder}; if it is not there, try again in a few minutes.`;
 
@@ -885,7 +905,11 @@ export class SimpleIMAPService {
   private readonly lostMoves = new Map<string, Map<string, LostMove>>();
   private readonly closedAt = new WeakMap<ImapFlow, number>();
   private moveLockUnavailable = false;
-  private readonly heldCache = new Map<string, { validity: string; next: number; count: number; held: HeldMessages }>();
+  // What this process moved into Trash or Drafts, by target, source and identity: see moveGuarded.
+  private readonly movedFrom = new Set<string>();
+  // `held` is only what was read from the folder. `arriving` are the UIDs our own moves put there since: the listing is
+  // only kept once a read shows them all, so a STATUS that lags behind a move cannot pass for "nothing changed".
+  private readonly heldCache = new Map<string, { validity: string; next: number; count: number; held: HeldMessages; arriving: number[] }>();
   // The folder list WITHOUT the freshness of its message counts: paths, flags, special-use
   // roles. Every message mutation invalidates folderCache (the counts changed), but not
   // this — see getFolderStructure().
@@ -2468,7 +2492,7 @@ export class SimpleIMAPService {
   // Message-ID must not be given it a second time.
   private async withMoveGuard<T>(target: string, run: (guard: MoveGuard) => Promise<T>, readTimeoutMs = BULK_BATCH_TIMEOUT_MS): Promise<T> {
     const destructive = normalizeFolderPath(target) === "drafts" || (await this.isTrashFolder(target)) === true;
-    if (!destructive) return run({ target, unsure: new Set(), lost: new Map() });
+    if (!destructive) return run({ target, sent: new HeldMessages(), unsure: new Set(), lost: new Map() });
     // One at a time: two calls that both look before either moves would both move.
     const turn = this.guardedMoves.then(async () => {
       this.assertStillWanted();
@@ -2486,7 +2510,7 @@ export class SimpleIMAPService {
           const expired = closed !== undefined && Date.now() - closed > LOST_MOVE_EXPIRY_MS;
           if (expired || held.match(message) === "same") lost.delete(name);
         }
-        return run({ target, held, unsure: new Set(), lost });
+        return run({ target, held, sent: new HeldMessages(), unsure: new Set(), lost });
       };
       // The same for another server process on this data directory.
       if (!this.config.dataDir) return guarded();
@@ -2525,15 +2549,18 @@ export class SimpleIMAPService {
       const cached = this.heldCache.get(key);
       if (cached && validity === cached.validity && next !== undefined && count !== undefined && next >= cached.next) {
         let added = 0;
+        const awaited = new Set(cached.arriving);
         if (next > cached.next) {
           for await (const message of client.fetch(`${cached.next}:*`, query, { uid: true })) {
             if (message.uid < cached.next) continue; // "n:*" names the last message even when it is older than n
             cached.held.add(identityOf(message));
+            awaited.delete(message.uid);
             added += 1;
           }
         }
         // Anything missing from the sum means a message left the folder, and it may be moved there again.
-        if (count === cached.count + added) {
+        if (count === cached.count + added && awaited.size === 0) {
+          cached.arriving = [];
           cached.next = next;
           cached.count = count;
           return cached.held;
@@ -2554,7 +2581,7 @@ export class SimpleIMAPService {
         throw new Error(`Only ${uids.length - unread.size} of ${uids.length} messages in ${target} could be read, so nothing was moved there.`);
       }
       // A STATUS count that lags behind would let a later, equal count pass for "nothing left".
-      if (validity !== undefined && next !== undefined && count === uids.length) this.heldCache.set(key, { validity, next, count, held });
+      if (validity !== undefined && next !== undefined && count === uids.length) this.heldCache.set(key, { validity, next, count, held, arriving: [] });
       return held;
     });
   }
@@ -2575,6 +2602,7 @@ export class SimpleIMAPService {
     const refused = new Map<number, string>();
     const claimed = new Map<string, MoveIdentity>();
     const taken: MoveIdentity[] = [];
+    const from = `${normalizeFolderPath(guard.target)}\n${normalizeFolderPath(source)}\n`;
     let sending = uids;
     if (guard.held) {
       const found = new Map<number, MoveIdentity>();
@@ -2589,9 +2617,14 @@ export class SimpleIMAPService {
           refused.set(uid, `Email not found for uid ${uid}`);
           return false;
         }
-        const match = ontoItself ? "same" : guard.held!.match(message) ?? inThisMove.match(message);
+        const inHeld = ontoItself ? "same" : guard.held!.match(message);
+        const inSent = guard.sent.match(message);
+        const inTarget = inHeld === "same" || inSent === "same" ? "same" : inHeld ?? inSent;
+        const match = inTarget ?? inThisMove.match(message);
         if (match === "same") {
-          skipped.add(uid);
+          // A folder shows a message once, so a second one like it from the same folder is a message of its own.
+          if (!ontoItself && (!inTarget || this.movedFrom.has(from + JSON.stringify(message)))) refused.set(uid, twinNote(source, guard.target));
+          else skipped.add(uid);
           return false;
         }
         const keys = identityKeys(message);
@@ -2611,12 +2644,23 @@ export class SimpleIMAPService {
       guard.unsure.add(key);
       guard.lost.set(key, { message, client });
     }
-    // The cached listing is wrong from here on; the rest of this turn keeps its own moves in guard.held.
-    if (guard.held) this.heldCache.delete(normalizeFolderPath(guard.target));
+    // Out of the cache while the outcome is open: a move that fails part-way leaves the listing wrong.
+    const key = normalizeFolderPath(guard.target);
+    const cached = guard.held ? this.heldCache.get(key) : undefined;
+    if (guard.held) this.heldCache.delete(key);
     const moved = (await client.messageMove(sending.join(","), guard.target, { uid: true })) ?? false;
     if (moved !== false) {
       for (const key of claimed.keys()) guard.unsure.delete(key);
-      for (const message of taken) guard.held?.add(message);
+      for (const message of taken) {
+        guard.sent.add(message);
+        this.movedFrom.add(from + JSON.stringify(message));
+      }
+      // Without the new UIDs there is nothing to check the next read against, so it reads everything.
+      const arrived = sending.map((uid) => moved.uidMap?.get(uid)).filter((uid) => uid !== undefined);
+      if (cached && arrived.length === sending.length && moved.uidValidity?.toString() === cached.validity) {
+        cached.arriving.push(...arrived);
+        this.heldCache.set(key, cached);
+      }
     }
     // `false` on a live connection is the server's answer, so nothing is left running there.
     if (moved !== false || client.usable) for (const key of claimed.keys()) guard.lost.delete(key);
@@ -3806,22 +3850,27 @@ export class SimpleIMAPService {
     searchErrors: string[] = [],
     results: ThreadMatch[] = [],
     pending: string[] = [],
+    // Given for a destructive action only: every folder is then asked who else carries this Message-ID.
+    owners?: ThreadOwner[],
   ): Promise<ThreadMatch[]> {
     messageId = validateThreadMessageId(messageId);
 
     // Finish the read phase before acting on matches from reachable folders.
+    const everywhere = acrossFolders || owners ? await this.resolveThreadFolderPaths() : [];
     let foldersToSearch: string[];
     if (acrossFolders) {
-      foldersToSearch = await this.resolveThreadFolderPaths();
+      foldersToSearch = everywhere;
     } else {
       const allFolders = await this.getFolders();
       foldersToSearch = allFolders
         .filter((entry) => entry.specialUse === "\\Sent" || entry.path === "INBOX")
         .map((entry) => entry.path);
     }
+    const inScope = new Set(foldersToSearch);
+    const searched = [...foldersToSearch, ...everywhere.filter((folder) => !inScope.has(folder))];
 
-    pending.push(...foldersToSearch);
-    for (const folder of foldersToSearch) {
+    pending.push(...searched);
+    for (const folder of searched) {
       if (Date.now() >= deadline) break;
       try {
         let folderUidValidity: string | undefined;
@@ -3829,9 +3878,26 @@ export class SimpleIMAPService {
           folderUidValidity = (client.mailbox || undefined)?.uidValidity?.toString();
           const own = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
           if (Date.now() >= deadline) throw new Error(THREAD_SCAN_TIMEOUT);
-          const refs = await client.search({ header: { "References": messageId } }, { uid: true });
+          const refs = inScope.has(folder) ? await client.search({ header: { "References": messageId } }, { uid: true }) : [];
           if (!own || !refs) throw new Error("Search failed");
-          return [own, refs];
+          if (owners && own.length) {
+            // Listed before they are read, so a carrier that could not be read is not taken for one that agrees.
+            const here = new Map<number, ThreadOwner>(own.map((uid) => [uid, { folder, uid }]));
+            owners.push(...here.values());
+            // Read here, so a scan that runs out of time later has what it needs to compare them. A read that fails
+            // leaves the carrier unread, which only matters when there is more than one.
+            try {
+              if (Date.now() < deadline) {
+                for await (const message of client.fetch(own.join(","), { uid: true, envelope: true }, { uid: true })) {
+                  const owner = here.get(message.uid);
+                  if (owner && message.envelope) owner.message = threadIdentity(message.envelope);
+                }
+              }
+            } catch {
+              // Unread.
+            }
+          }
+          return [inScope.has(folder) ? own : [], refs];
         });
         const seen = new Set<number>();
         for (const uid of [...byMsgId, ...byRefs]) {
@@ -3858,7 +3924,7 @@ export class SimpleIMAPService {
     return results;
   }
 
-  private async scanThread(messageId: string, acrossFolders: boolean) {
+  private async scanThread(messageId: string, acrossFolders: boolean, destructive: boolean) {
     const start = Date.now();
     const deadline = start + THREAD_SCAN_BUDGET_MS;
     const writeDeadline = start + THREAD_WRITE_DEADLINE_MS;
@@ -3866,7 +3932,8 @@ export class SimpleIMAPService {
     const report: ThreadReport = {};
     const found: ThreadMatch[] = [];
     const pending: string[] = [];
-    const scan = this.resolveThreadUids(messageId, acrossFolders, deadline, searchErrors, found, pending);
+    const owners: ThreadOwner[] | undefined = destructive ? [] : undefined;
+    const scan = this.resolveThreadUids(messageId, acrossFolders, deadline, searchErrors, found, pending, owners);
     let timer: ReturnType<typeof setTimeout> | undefined;
     let completed: ThreadMatch[] | undefined;
     try {
@@ -3888,12 +3955,21 @@ export class SimpleIMAPService {
     } finally {
       clearTimeout(timer);
     }
+    // Anyone can send a mail carrying another message's Message-ID: deleting by it would take the real conversation along.
+    const carriers = [...(owners ?? [])];
+    const where = `${carriers.slice(0, 10).map((owner) => `${owner.folder} uid ${owner.uid}`).join(", ")}${carriers.length > 10 ? ", ..." : ""}`;
+    const different = new Set(carriers.flatMap((owner) => owner.message ?? [])).size;
+    if (different > 1) {
+      throw new Error(`Nothing was changed: ${different} different messages carry the Message-ID ${messageId} (${where}), so the thread cannot be told apart from another one. Act on the messages one at a time, by their ids.`);
+    }
+    const unread = carriers.length > 1 && carriers.some((owner) => owner.message === undefined);
     // A copy: a search still running after a timeout must not add to what is acted on.
-    const matches = [...(completed ?? found)];
+    const matches = unread ? [] : [...(completed ?? found)];
     if (!completed || pending.length) {
       const names = pending.length ? ` ${pending.length} folder(s) were not searched: ${pending.slice(0, 5).join(", ")}${pending.length > 5 ? ", ..." : ""}` : "";
       if (pending.length || !searchErrors.length) searchErrors.unshift(`${THREAD_SCAN_TIMEOUT}${names}`);
     }
+    if (unread) searchErrors.unshift(`Nothing was changed: the messages carrying this Message-ID (${where}) could not all be read and compared.`);
     if (searchErrors.length) {
       report.incomplete = true;
       report.searchErrors = searchErrors.slice(0, 10);
@@ -3908,7 +3984,9 @@ export class SimpleIMAPService {
     dryRun?: boolean;
     maxBatchSize?: number;
   }): Promise<ThreadReport & { messageId: string; destination: string; moved: number; notMoved: number; dryRun: boolean; errors?: string[]; alreadyInTarget?: number; note?: string }> {
-    const { matches, report, writeDeadline } = await this.scanThread(input.messageId, input.acrossFolders ?? false);
+    // An unreadable folder list leaves the role unknown, which counts as destructive.
+    const discards = (await this.isTrashFolder(input.destination)) !== false || (await this.isSpamFolder(input.destination)) !== false;
+    const { matches, report, writeDeadline } = await this.scanThread(input.messageId, input.acrossFolders ?? false, discards);
 
     if (input.dryRun) {
       return { ...report, messageId: input.messageId, destination: input.destination, moved: matches.length, notMoved: 0, dryRun: true };
@@ -3980,7 +4058,7 @@ export class SimpleIMAPService {
     dryRun?: boolean;
     maxBatchSize?: number;
   }): Promise<ThreadReport & { messageId: string; deleted: number; notDeleted: number; dryRun: boolean; errors?: string[]; alreadyInTarget?: number; note?: string }> {
-    const { matches, report, writeDeadline } = await this.scanThread(input.messageId, input.acrossFolders ?? false);
+    const { matches, report, writeDeadline } = await this.scanThread(input.messageId, input.acrossFolders ?? false, true);
 
     if (input.dryRun) {
       return { ...report, messageId: input.messageId, deleted: matches.length, notDeleted: 0, dryRun: true };
@@ -4070,7 +4148,8 @@ export class SimpleIMAPService {
     dryRun?: boolean;
     maxBatchSize?: number;
   }): Promise<ThreadReport & { messageId: string; affected: number; notAffected: number; notApplied: string[]; dryRun: boolean; errors?: string[] }> {
-    const { matches, report, writeDeadline } = await this.scanThread(input.messageId, input.acrossFolders ?? false);
+    const marksDeleted = (input.flagsToAdd ?? []).some((flag) => flag.toLowerCase() === "\\deleted");
+    const { matches, report, writeDeadline } = await this.scanThread(input.messageId, input.acrossFolders ?? false, marksDeleted);
 
     if (input.dryRun) {
       return { ...report, messageId: input.messageId, affected: matches.length, notAffected: 0, notApplied: [], dryRun: true };
@@ -4742,6 +4821,11 @@ export class SimpleIMAPService {
     }
   }
 
+  // Spam can be emptied by itself, so a move there is held to the same rules as a move into Trash.
+  async isSpamFolder(path: string): Promise<boolean | undefined> {
+    return this.isRoleFolder(path, "\\Junk", ["spam", "junk"]);
+  }
+
   // Moving a message into the Archive folder is archiving it; same idea as isTrashFolder.
   async isArchiveFolder(path: string): Promise<boolean | undefined> {
     return this.isRoleFolder(path, "\\Archive", ["archive", "inbox.archive"]);
@@ -4749,7 +4833,7 @@ export class SimpleIMAPService {
 
   // The folders restore_email may take a message out of under the "restore" permission alone: Trash, Spam and Archive.
   async isRestoreSourceFolder(path: string): Promise<boolean> {
-    return (await this.isTrashFolder(path)) === true || (await this.isArchiveFolder(path)) === true || (await this.isRoleFolder(path, "\\Junk", ["spam", "junk"])) === true;
+    return (await this.isTrashFolder(path)) === true || (await this.isArchiveFolder(path)) === true || (await this.isSpamFolder(path)) === true;
   }
 
   private async isRoleFolder(path: string, specialUse: string, standardNames: string[]): Promise<boolean | undefined> {
