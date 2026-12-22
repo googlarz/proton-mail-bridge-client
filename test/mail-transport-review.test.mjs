@@ -200,7 +200,7 @@ test("thread scan deadline covers all folders and prevents late mutations", asyn
     let writes = 0;
     const mutate = async () => { writes++; return {}; };
     const svc = service({ messageMove: mutate, messageDelete: mutate, messageFlagsAdd: mutate,
-      search: async () => { t.mock.timers.tick(16_000); return [7]; } });
+      search: async () => { t.mock.timers.tick(26_000); return [7]; } });
     svc.getFolders = async () => [{ path: "INBOX" }, { path: "Other" }];
     svc.verifyFlags = async () => [];
     const result = await svc[method]({ messageId: "<test@x.org>", acrossFolders: true, destination: "Archive", permanent: true, flagsToAdd: ["\\Seen"] });
@@ -222,7 +222,7 @@ test("thread scan times out on a pending search and a late result cannot move ma
   svc.getFolders = async () => [{ path: "INBOX" }];
   const pending = svc.moveThread({ messageId: "<test@x.org>", destination: "Archive", acrossFolders: true });
   await entered.promise;
-  t.mock.timers.tick(30_000);
+  t.mock.timers.tick(40_000);
   const result = await Promise.race([pending, new Promise(resolve => setImmediate(() => resolve(null)))]);
   slow.resolve([7]);
   assert.ok(result, "the operation must finish before the delayed search returns");
@@ -245,4 +245,50 @@ test("thread scan cannot start a move after waiting too long for the write lock"
   assert.equal(writes, 0);
   assert.equal(result.notMoved, 1);
   assert.match(result.errors[0], /timed out/i);
+});
+
+test("a thread scan that runs out of time still acts on what it found, priority folders first", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  let writes = 0;
+  const searched = [];
+  const svc = service();
+  svc.getFolders = async () => [
+    { path: "All Mail", specialUse: "\\All" }, { path: "Labels/x" }, { path: "Folders/a" }, { path: "Folders/b" }, { path: "INBOX" },
+  ];
+  svc.withMailbox = async (folder, readOnly, act) => {
+    if (readOnly) searched.push(folder);
+    return act({
+      search: async () => { if (folder === "Folders/a") t.mock.timers.tick(21_000); return folder === "INBOX" ? [7] : []; },
+      messageMove: async () => { writes++; return { uidMap: new Map([[7, 1]]) }; },
+    });
+  };
+  const result = await svc.moveThread({ messageId: "<test@x.org>", destination: "Archive", acrossFolders: true });
+  assert.deepEqual(searched, ["INBOX", "Folders/a"]);
+  assert.equal(writes, 1);
+  assert.equal(result.moved, 1);
+  assert.equal(result.incomplete, true);
+  assert.match(result.searchErrors.join(" "), /Folders\/b/);
+});
+
+test("a search that hangs is cut off without waiting for logout, and what was found is still moved", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const hanging = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  let writes = 0, closed = 0;
+  const svc = service();
+  svc.client = { usable: true, close: () => { closed++; }, logout: () => new Promise(() => {}) };
+  svc.getFolders = async () => [{ path: "Folders/slow" }, { path: "INBOX" }];
+  svc.withMailbox = async (folder, _readOnly, act) => act({
+    search: async () => { if (folder === "INBOX") return [7]; entered.resolve(); return hanging.promise; },
+    messageMove: async () => { writes++; return { uidMap: new Map([[7, 1]]) }; },
+  });
+  const pending = svc.moveThread({ messageId: "<test@x.org>", destination: "Archive", acrossFolders: true });
+  await entered.promise;
+  t.mock.timers.tick(40_000);
+  const result = await pending;
+  hanging.resolve([]);
+  assert.equal(closed, 1);
+  assert.equal(writes, 1);
+  assert.equal(result.moved, 1);
+  assert.match(result.searchErrors[0], /timed out.*Folders\/slow/i);
 });

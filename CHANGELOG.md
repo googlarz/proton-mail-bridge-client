@@ -4,6 +4,12 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [2.24.2] — 2026-12-22
+
+### Fixed
+
+- **`move_thread`, `delete_thread` and `flag_thread` with `acrossFolders` work on large mailboxes again.** Since 2.24.0 a search that ran past its time budget discarded what it had found, so nothing happened. Now INBOX, Sent, Archive and Trash are searched first, the All Mail, Starred and label views are skipped, the budget is 40 seconds, and the folders that were not reached are named.
+
 ## [2.24.1] — 2026-12-22
 
 ### Changed

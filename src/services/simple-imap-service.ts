@@ -356,8 +356,13 @@ export function validateThreadMessageId(value: string): string {
 
 // Reserve time for writes. Only the read-only scan races the timer: a late
 // resolution must never continue into a mutation after the request returned.
-const THREAD_SCAN_BUDGET_MS = 20_000;
-const THREAD_SCAN_TIMEOUT = "Thread search timed out. Nothing was changed.";
+// An MCP client usually waits 60 s: no write starts after 50 s, and each write's own wait ends by 58 s (the reconnect after a stall can add a little).
+const THREAD_SCAN_BUDGET_MS = 40_000;
+const THREAD_WRITE_DEADLINE_MS = 50_000;
+const THREAD_HARD_STOP_MS = 58_000;
+const THREAD_SCAN_TIMEOUT = "Thread search timed out.";
+// Searched first: where a conversation almost always is, so a slow mailbox still finds it.
+const THREAD_FIRST_ROLES = ["\\Inbox", "\\Sent", "\\Archive", "\\Trash"];
 
 interface ThreadMatch {
   folder: string;
@@ -370,6 +375,12 @@ interface ThreadReport {
   incomplete?: true;
   searchErrors?: string[];
   note?: string;
+}
+
+// How long one write may still be waited on: its usual limit, cut to what is left of the client's patience.
+function threadWriteTimeout(writeDeadline: number): number {
+  const hardStop = writeDeadline + THREAD_HARD_STOP_MS - THREAD_WRITE_DEADLINE_MS;
+  return Math.max(1, Math.min(BULK_ITEM_TIMEOUT_MS, hardStop - Date.now()));
 }
 
 function checkThreadDeadline(deadline: number): void {
@@ -3509,14 +3520,15 @@ export class SimpleIMAPService {
     acrossFolders = true,
     deadline = Infinity,
     searchErrors: string[] = [],
+    results: ThreadMatch[] = [],
+    pending: string[] = [],
   ): Promise<ThreadMatch[]> {
     messageId = validateThreadMessageId(messageId);
-    const results: ThreadMatch[] = [];
 
     // Finish the read phase before acting on matches from reachable folders.
     let foldersToSearch: string[];
     if (acrossFolders) {
-      foldersToSearch = await this.resolveSelectableFolderPaths();
+      foldersToSearch = await this.resolveThreadFolderPaths();
     } else {
       const allFolders = await this.getFolders();
       foldersToSearch = allFolders
@@ -3524,8 +3536,9 @@ export class SimpleIMAPService {
         .map((entry) => entry.path);
     }
 
+    pending.push(...foldersToSearch);
     for (const folder of foldersToSearch) {
-      if (Date.now() >= deadline) throw new Error(THREAD_SCAN_TIMEOUT);
+      if (Date.now() >= deadline) break;
       try {
         let folderUidValidity: string | undefined;
         const [byMsgId, byRefs] = await this.withMailbox(folder, true, async (client) => {
@@ -3551,8 +3564,11 @@ export class SimpleIMAPService {
           }
         }
       } catch (error) {
+        // Cut off by the time limit: it stays in `pending` and is named with the rest.
+        if (Date.now() >= deadline) break;
         searchErrors.push(`Incomplete thread search in ${folder}: ${error instanceof Error ? error.message : String(error)}`);
       }
+      pending.shift();
     }
 
     return results;
@@ -3561,22 +3577,38 @@ export class SimpleIMAPService {
   private async scanThread(messageId: string, acrossFolders: boolean) {
     const start = Date.now();
     const deadline = start + THREAD_SCAN_BUDGET_MS;
-    const writeDeadline = start + BULK_ITEM_TIMEOUT_MS;
+    const writeDeadline = start + THREAD_WRITE_DEADLINE_MS;
     const searchErrors: string[] = [];
     const report: ThreadReport = {};
-    let matches: ThreadMatch[] = [];
+    const found: ThreadMatch[] = [];
+    const pending: string[] = [];
+    const scan = this.resolveThreadUids(messageId, acrossFolders, deadline, searchErrors, found, pending);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let completed: ThreadMatch[] | undefined;
     try {
-      const found = await this.withTimeout(
-        this.resolveThreadUids(messageId, acrossFolders, deadline, searchErrors),
-        THREAD_SCAN_BUDGET_MS,
-        THREAD_SCAN_TIMEOUT,
-      );
-      // A busy event loop can let the final search finish before the timer callback runs.
-      if (Date.now() >= deadline) throw new Error(THREAD_SCAN_TIMEOUT);
-      matches = found;
+      completed = await Promise.race([
+        scan,
+        new Promise<undefined>((done) => {
+          timer = setTimeout(() => done(undefined), THREAD_SCAN_BUDGET_MS);
+        }),
+      ]);
+      if (!completed) {
+        // Closed, not logged out: a logout waits behind the search still running and would use up the time for writes.
+        this.client?.close?.();
+        this.client = undefined;
+        scan.catch(() => {});
+      }
     } catch (error) {
       if (error instanceof InvalidArgumentError) throw error;
       searchErrors.unshift(error instanceof Error ? error.message : String(error));
+    } finally {
+      clearTimeout(timer);
+    }
+    // A copy: a search still running after a timeout must not add to what is acted on.
+    const matches = [...(completed ?? found)];
+    if (!completed || pending.length) {
+      const names = pending.length ? ` ${pending.length} folder(s) were not searched: ${pending.slice(0, 5).join(", ")}${pending.length > 5 ? ", ..." : ""}` : "";
+      if (pending.length || !searchErrors.length) searchErrors.unshift(`${THREAD_SCAN_TIMEOUT}${names}`);
     }
     if (searchErrors.length) {
       report.incomplete = true;
@@ -3621,8 +3653,8 @@ export class SimpleIMAPService {
             if (result === false) throw new Error(`Server did not move uid ${uid}`);
             if (!result.uidMap?.has(uid)) unmapped++;
           }),
-          BULK_ITEM_TIMEOUT_MS,
-          `Timed out after ${BULK_ITEM_TIMEOUT_MS}ms moving uid ${uid} for thread ${input.messageId} The outcome is unknown: the server may have completed the move, so check the folders before retrying.`,
+          threadWriteTimeout(writeDeadline),
+          `Timed out moving uid ${uid} for thread ${input.messageId} The outcome is unknown: the server may have completed the move, so check the folders before retrying.`,
         );
         this.messageCache.delete(emailId);
         moved++;
@@ -3694,8 +3726,8 @@ export class SimpleIMAPService {
             });
         await this.withTimeout(
           action,
-          BULK_ITEM_TIMEOUT_MS,
-          `Timed out after ${BULK_ITEM_TIMEOUT_MS}ms deleting uid ${uid} for thread ${input.messageId}`,
+          threadWriteTimeout(writeDeadline),
+          `Timed out deleting uid ${uid} for thread ${input.messageId}`,
         );
         this.messageCache.delete(emailId);
         deleted++;
@@ -3759,8 +3791,8 @@ export class SimpleIMAPService {
               : [];
             allNotApplied.push(...notAppliedAdds, ...notAppliedRemoves);
           }),
-          BULK_ITEM_TIMEOUT_MS,
-          `Timed out after ${BULK_ITEM_TIMEOUT_MS}ms flagging uid ${uid} for thread ${input.messageId}`,
+          threadWriteTimeout(writeDeadline),
+          `Timed out flagging uid ${uid} for thread ${input.messageId}`,
         );
         affected++;
       } catch (error) {
@@ -4323,6 +4355,20 @@ export class SimpleIMAPService {
       }))
       .map((entry) => entry.path)
       .slice(0, maxFolders);
+  }
+
+  // The views are skipped (see isVirtualMailView): they are the largest folders, and the real copy is enough.
+  private async resolveThreadFolderPaths(): Promise<string[]> {
+    const selectable = new Set(await this.resolveSelectableFolderPaths());
+    const entries = (await this.getFolderStructure()).filter(
+      (entry) => selectable.has(entry.path) && !isVirtualMailView(entry),
+    );
+    const rank = (entry: { path: string; specialUse?: string }) => {
+      const role = entry.path === "INBOX" ? "\\Inbox" : entry.specialUse;
+      const at = THREAD_FIRST_ROLES.indexOf(role ?? "");
+      return at === -1 ? THREAD_FIRST_ROLES.length : at;
+    };
+    return entries.sort((a, b) => rank(a) - rank(b)).map((entry) => entry.path);
   }
 
   private async resolveFolders(folder?: string): Promise<string[]> {
