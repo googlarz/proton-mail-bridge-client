@@ -49,7 +49,8 @@ export async function handleFolderTool(name: string, args: Record<string, unknow
     }
 
     case "rename_folder": {
-      ensureMailboxWriteAllowed(config.runtime);
+      // Renaming moves every message in the folder somewhere else.
+      ensureEmailActionAllowed(config.runtime, "move");
       const { bundle: folderBundle, paths: [fromPath, toPath] } = resolveFolderTarget(args, requireString(args, "path"), requireString(args, "newPath"));
       return createTextResult(
         await withAudit(folderBundle.auditService, name, args, async () =>
@@ -81,7 +82,7 @@ export async function handleFolderTool(name: string, args: Record<string, unknow
     }
 
     case "rename_label": {
-      ensureMailboxWriteAllowed(config.runtime);
+      ensureEmailActionAllowed(config.runtime, "move");
       const rawName = requireString(args, "name");
       const rawNewName = requireString(args, "newName");
       if (!rawName.trim()) throw new McpError(ErrorCode.InvalidParams, "Label name cannot be empty.");

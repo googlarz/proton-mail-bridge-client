@@ -3,6 +3,7 @@
 import { logger } from "../utils/logger.js";
 import { AuditService } from "../services/audit-service.js";
 import { asObject } from "./args.js";
+import { TOOLS } from "./definitions.js";
 // Bounded on purpose. The audited `result` of a handler can contain arbitrary objects —
 // found live: list_scheduled_sends/list_snoozed returned `{ bundle, items }` per account
 // from inside withAudit, and once an account had an open IMAP connection the recursive
@@ -89,6 +90,13 @@ export function sanitizeAuditValue(value: unknown, depth = 0, seen: WeakSet<obje
   }
 }
 
+// Only what the tool declares is logged: anything else a caller adds is ignored by the handler and must not be able
+// to fill the log. A name that is no tool (a script's own entry) is logged as given.
+function declaredOnly(tool: string, input: Record<string, unknown>): Record<string, unknown> {
+  const properties = (TOOLS.find((entry) => entry.name === tool)?.inputSchema as { properties?: Record<string, unknown> } | undefined)?.properties;
+  return properties ? Object.fromEntries(Object.entries(input).filter(([key]) => Object.hasOwn(properties, key))) : input;
+}
+
 export async function withAudit<T>(
   auditService: AuditService,
   tool: string,
@@ -115,7 +123,7 @@ export async function withAudit<T>(
       tool,
       status: "error",
       durationMs: Date.now() - startedAt,
-      input: sanitizeAuditValue(input),
+      input: sanitizeAuditValue(declaredOnly(tool, input)),
       error: error instanceof Error ? error.message : String(error),
     });
     throw error;
@@ -125,7 +133,7 @@ export async function withAudit<T>(
     tool,
     status: "success",
     durationMs: Date.now() - startedAt,
-    input: sanitizeAuditValue(input),
+    input: sanitizeAuditValue(declaredOnly(tool, input)),
     result: sanitizeAuditValue(result),
   });
   return result;

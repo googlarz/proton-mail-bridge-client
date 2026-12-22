@@ -1,6 +1,6 @@
 // Outgoing attachments read from files on disk (attachmentPaths), and the size policy for everything attached to a message.
 // Files are read only from inside PROTONMAIL_ALLOW_ATTACH_DIR: no path that leaves it (lexically or through a link), no
-// symbolic link anywhere below it, only regular files, never the server's own data directory. Sizes are checked on the opened
+// symbolic link anywhere below it, only regular files with no other hard link, never the server's own data directory. Sizes are checked on the opened
 // file BEFORE a byte is read, so a huge file is refused without loading it.
 
 import { constants, realpathSync, type Stats } from "node:fs";
@@ -213,6 +213,8 @@ async function openAttachmentFile(spec: AttachmentFileSpec, allowDir: string, se
   try {
     const info = await handle.stat();
     if (!info.isFile()) throw notAllowed(spec, "is not a regular file.");
+    // A second name for a file may belong to one outside the folder, and nothing on the file says which.
+    if (info.nlink > 1) throw notAllowed(spec, "has more than one hard link, so it may be a file from outside PROTONMAIL_ALLOW_ATTACH_DIR; attach a copy of it instead.");
     // Windows file ids are not reliable enough to compare; the walk above and the real path check below still apply there.
     if (process.platform !== "win32" && (info.dev !== linked.dev || info.ino !== linked.ino)) throw notAllowed(spec, "changed while it was being opened.");
     const after = await realpath(current).catch(() => undefined);

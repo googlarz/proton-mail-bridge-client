@@ -219,6 +219,10 @@ export interface EmailSummary {
   isAutomated?: boolean;
   /** Assessment of the full parsed message. Missing on old rows and metadata-only fetches. */
   securityLevel?: import("../utils/mail-security.js").SecurityLevel;
+  /** Set when DMARC failed, or SPF failed and DKIM did not pass: nothing is sent in answer to it. Parsed messages only. */
+  authFailed?: boolean;
+  /** Set for a bounce or other mail with an empty Return-Path: it is never answered. Parsed messages only. */
+  nullReturnPath?: boolean;
   // Which of the account's own addresses/aliases this message was actually delivered to
   // (from the Delivered-To header), for accounts with more than one address on the same
   // Proton Bridge login — all of which land in the same IMAP mailbox with no other way

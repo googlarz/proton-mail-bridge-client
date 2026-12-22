@@ -1,8 +1,10 @@
 // Writing a reply or a forward (quoted text and HTML, recipients, subject prefixes), and reading what a message says about itself (security headers, unsubscribe links).
 
+import { cleanContactText } from "../utils/contact-text.js";
 import { plainTextToHtml } from "../services/smtp-service.js";
 import { foldQuotedHistory, isValidEmail, lowerCaseAddress, isSelfAddress } from "../utils/helpers.js";
 import { type EmailDetail, type EmailAddress } from "../types/index.js";
+import { authVerdict } from "../utils/mail-security.js";
 // Shared by get_email_by_id and get_emails_by_ids: applies body preference/
 // truncation and strips the full raw header map by default (needless token
 // bloat — get_email_by_id re-adds it when showHeaders is explicitly true).
@@ -111,17 +113,58 @@ export function parseUnsubscribeMailto(value: string): { address: string; subjec
   return { address, subject: text("subject", 200, false), body: text("body", 2000, true) };
 }
 
-export function extractUnsubscribeInfo(detail: EmailDetail): { mailto?: string; mailtoSubject?: string; mailtoBody?: string; url?: string } {
-  const list = detail.headers?.list as Record<string, unknown> | undefined;
-  const unsubscribe = list?.unsubscribe as Record<string, unknown> | undefined;
-  const mail = typeof unsubscribe?.mail === "string" ? parseUnsubscribeMailto(unsubscribe.mail) : undefined;
-  const url = typeof unsubscribe?.url === "string" ? unsubscribe.url : undefined;
+// RFC 2369: "<uri>" entries separated by commas, with comments allowed around them. Anything else, or more than one
+// mailto address, is undefined: an address must never be guessed out of a header.
+function parseListUnsubscribe(header: string): { mail?: ReturnType<typeof parseUnsubscribeMailto>; url?: string } | undefined {
+  const entry = /\s*(?:\([^()<>]*\)\s*)*<([^<>]*)>\s*(?:\([^()<>]*\)\s*)*(?:,|$)/y;
+  const uris: string[] = [];
+  const value = header.trimEnd();
+  while (entry.lastIndex < value.length) {
+    const uri = entry.exec(value)?.[1].replace(/\r?\n[ \t]+/g, "").trim();
+    if (!uri || !/^(?:mailto|https?):\S+$/i.test(uri)) return undefined;
+    uris.push(uri);
+  }
+  const mailtos = uris.filter((uri) => /^mailto:/i.test(uri));
+  const mail = mailtos.length === 1 ? parseUnsubscribeMailto(mailtos[0]) : undefined;
+  if (uris.length === 0 || mailtos.length > 1 || (mailtos.length === 1 && !mail)) return undefined;
+  return { mail, url: uris.find((uri) => /^https?:/i.test(uri)) };
+}
+
+/** `unclear` is the header as written, for the user to act on, when it cannot be read for certain. */
+export function extractUnsubscribeInfo(detail: EmailDetail): { mailto?: string; mailtoSubject?: string; mailtoBody?: string; url?: string; unclear?: string } {
+  const written = detail.headers?.["list-unsubscribe"];
+  let mail: ReturnType<typeof parseUnsubscribeMailto>;
+  let url: string | undefined;
+  if (Array.isArray(written)) {
+    const parsed = written.length === 1 ? parseListUnsubscribe(String(written[0])) : undefined;
+    if (!parsed) return { unclear: cleanContactText(written.join(", "), 500) };
+    ({ mail, url } = parsed);
+  } else {
+    // Headers built by hand (no message source): only mailparser's merged shape is there.
+    const list = detail.headers?.list as Record<string, unknown> | undefined;
+    const unsubscribe = list?.unsubscribe as Record<string, unknown> | undefined;
+    mail = typeof unsubscribe?.mail === "string" ? parseUnsubscribeMailto(unsubscribe.mail) : undefined;
+    url = typeof unsubscribe?.url === "string" ? unsubscribe.url : undefined;
+  }
   return {
     mailto: mail?.address,
     ...(mail?.subject ? { mailtoSubject: mail.subject } : {}),
     ...(mail?.body ? { mailtoBody: mail.body } : {}),
     url,
   };
+}
+
+/** What unsubscribe_sender mails for a mailto target: the header's own subject and body, else "unsubscribe". */
+export function unsubscribeMail(info: { mailtoSubject?: string; mailtoBody?: string }): { subject: string; body: string } {
+  return { subject: info.mailtoSubject ?? "unsubscribe", body: info.mailtoBody ?? "unsubscribe" };
+}
+
+/** A header can name any address: said when it is at another domain than the message came from. */
+export function unsubscribeWarning(detail: Pick<EmailDetail, "from">, mailto: string): string | undefined {
+  const domain = (address: string) => address.split("@").pop()?.toLowerCase() ?? "";
+  const senders = addressValues(detail.from ?? []).map(domain);
+  if (senders.includes(domain(mailto))) return undefined;
+  return `the unsubscribe address is at ${domain(mailto)}, not at the sender's domain (${senders.join(", ") || "unknown"}).`;
 }
 
 export function uniqueAddresses(addresses: string[]): string[] {
@@ -296,11 +339,31 @@ export function escapeHtmlForQuote(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
+const isTrustedSender = (detail: EmailDetail): boolean => /^(?:inbox[./])?sent$/i.test(detail.folder ?? "") || authVerdict(detail.headers).passed;
+
+/**
+ * getReplyRecipients for a message as read from the mailbox. Own sent mail opened from All Mail or a label has neither
+ * mark of trust, so Sent is asked whether it holds it; a lookup that fails leaves it untrusted.
+ */
+export async function replyRecipients(
+  imapService: { hasSentCopy(detail: EmailDetail): Promise<boolean> },
+  detail: EmailDetail,
+  ownerEmail: string,
+  replyAll: boolean,
+  otherSelfAddresses: string[] = [],
+): Promise<{ to: string[]; cc: string[] }> {
+  const own = [ownerEmail, ...otherSelfAddresses];
+  const claimsSelf = detail.from.length > 0 && addressValues(detail.from).every((address) => own.some((self) => isSelfAddress(address, self)));
+  const inSent = claimsSelf && !isTrustedSender(detail) && await imapService.hasSentCopy(detail).catch(() => false);
+  return getReplyRecipients(detail, ownerEmail, replyAll, otherSelfAddresses, inSent);
+}
+
 export function getReplyRecipients(
   detail: EmailDetail,
   ownerEmail: string,
   replyAll: boolean,
   otherSelfAddresses: string[] = [],
+  inSent = false,
 ): { to: string[]; cc: string[] } {
   // "Self" = the owner (incl. +tag aliases) or any other configured account.
   const isSelf = (address: string): boolean =>
@@ -309,7 +372,10 @@ export function getReplyRecipients(
   // On a message we sent ourselves, Reply-To is OUR own header (e.g. an alias we set), not where the
   // recipients want answers — it must not redirect the reply to ourselves or a third party.
   const fromAddresses = addressValues(detail.from);
-  const sentBySelf = fromAddresses.length > 0 && fromAddresses.every(isSelf);
+  // From can be forged: our own address counts only in Sent or when the message passed authentication. Otherwise the
+  // reply is inferred as for any other mail, and never goes to whoever a forged message names in To.
+  const trusted = inSent || isTrustedSender(detail);
+  const sentBySelf = trusted && fromAddresses.length > 0 && fromAddresses.every(isSelf);
   const primary = !sentBySelf && addressValues(detail.replyTo).length > 0 ? detail.replyTo : detail.from;
   const primaryAddresses = addressValues(primary);
   const strippedTo = notSelf(primaryAddresses);

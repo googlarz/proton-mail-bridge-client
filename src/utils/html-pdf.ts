@@ -8,6 +8,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, posix, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
+import { childProcessEnv } from "./child-env.js";
 
 // Below the 60 seconds an MCP client waits for a tool by default.
 export const PDF_RENDER_TIMEOUT_MS = 45_000;
@@ -96,7 +97,7 @@ function runBrowser(browser: string, args: string[], deps: PdfRenderDeps): Promi
   const group = process.platform !== "win32";
   return new Promise((resolve, reject) => {
     // stdout is never inherited: the MCP protocol runs over this process's stdout.
-    const child = start(browser, args, { stdio: ["ignore", "ignore", "pipe"], detached: group, windowsHide: true });
+    const child = start(browser, args, { stdio: ["ignore", "ignore", "pipe"], detached: group, windowsHide: true, env: childProcessEnv() });
     let stderr = "";
     let timedOut = false;
     child.stderr?.on("data", (chunk: Buffer) => {

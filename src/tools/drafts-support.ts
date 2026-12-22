@@ -132,7 +132,8 @@ export function dryRunSendResult(payload: SendEmailInput) {
 // created here are owner-only (0700) and the file is 0600, existing files included.
 // A download directory that contains the server's own data directory ($HOME) is no licence to write there:
 // with `serverState` given, such a destination is refused too (by real path, before anything is created).
-export async function writeAttachmentToDownloadDir(downloadDir: string, saveTo: string, data: Buffer, serverState?: ServerStateConfig): Promise<string> {
+// With `exclusive`, a file already at the target is kept and the data goes to a numbered name next to it.
+export async function writeAttachmentToDownloadDir(downloadDir: string, saveTo: string, data: Buffer, serverState?: ServerStateConfig, exclusive = false): Promise<string> {
   const { resolve: pathResolve, join: pathJoin, dirname, basename, relative, sep } = await import("node:path");
   const { realpathSync, existsSync } = await import("node:fs");
   const { mkdir: mkd } = await import("node:fs/promises");
@@ -178,7 +179,8 @@ export async function writeAttachmentToDownloadDir(downloadDir: string, saveTo: 
   }
   if (isInsideServerState(realTarget, serverState)) throw serverStateError();
   // Not wf(absTarget): that would write through a symlink planted at the target (a dangling one passes the checks above).
-  const { writeFileNoFollow } = await import("../utils/safe-write.js");
+  const { writeFileNoFollow, writeFileUnique } = await import("../utils/safe-write.js");
+  if (exclusive) return writeFileUnique(dirname(absTarget), basename(absTarget), data);
   await writeFileNoFollow(absTarget, data);
   return absTarget;
 }

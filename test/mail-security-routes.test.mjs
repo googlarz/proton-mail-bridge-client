@@ -25,7 +25,7 @@ test("a message-like node in any result is marked, an ordinary one is not, and t
   assert.ok(taint.current(), "the session is tainted");
 });
 
-test("withRiskScan rewrites the text and structured content of a result, and leaves errors and plain text alone", async () => {
+test("withRiskScan rewrites the text and structured content of a result, and reads errors too and leaves plain text alone", async () => {
   const taint = new MailTaint();
   const payload = { emailId: "INBOX::1::2::b", text: INJECTION };
   const scan = withRiskScan(taint, async () => ({ content: [{ type: "text", text: JSON.stringify(payload, null, 2) }, { type: "text", text: "Note: plain" }], structuredContent: JSON.parse(JSON.stringify(payload)) }));
@@ -34,7 +34,9 @@ test("withRiskScan rewrites the text and structured content of a result, and lea
   assert.equal(out.content[1].text, "Note: plain");
   assert.equal(out.structuredContent.risk.level, "high");
   const failing = withRiskScan(new MailTaint(), async () => ({ isError: true, content: [{ type: "text", text: JSON.stringify(payload) }] }));
-  assert.equal(JSON.parse((await failing({})).content[0].text).risk, undefined);
+  const failed = await failing({});
+  assert.equal(failed.isError, true);
+  assert.equal(JSON.parse(failed.content[0].text).risk.level, "high");
 });
 
 const certificate = makeCertificate();

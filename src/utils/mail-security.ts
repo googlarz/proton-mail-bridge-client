@@ -1,6 +1,7 @@
 import type { EmailAddress } from "../types/index.js";
 import { normalizeBoolean, optionalBoolean } from "./helpers.js";
 import { hasAttachmentPaths } from "./attachment-files.js";
+import { INVISIBLE } from "./contact-text.js";
 
 // Looks at one message for signs that it is written to manipulate a model or to deceive a reader, so the model can be
 // told and the tools that act on the outside world can ask for a confirmation after such a message was read. It judges
@@ -128,20 +129,38 @@ function hostOf(url: string): string {
   }
 }
 
-// Control and invisible characters that padding or splitting a word can use to slip past a pattern.
-const HIDDEN_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]/g;
+// Control and invisible characters that padding or splitting a word can use to slip past a pattern: the set contact
+// names are cleaned with (zero-width, bidi, tag characters, variation selectors), controls and the line separators.
+const HIDDEN_CHARS = new RegExp(`[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f\\u2028\\u2029]|${INVISIBLE.source}`, "gu");
+// The blank characters among them, for cutting long padding runs. Tag characters are not in it: they carry text.
+const PADDING_RUN = /[\s\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]{9,}/g;
+const TAG_RUN = /[\u{E0000}-\u{E007F}]+/gu;
+const TAG_CHARS = /[\u{E0000}-\u{E007F}]/gu;
 const NEEDS_NORMALISING = /[^\t\n\r\x20-\x7e]/;
 const SPACE_RUN = /[ \t]{2,}/g;
-const normalised = (text: string): string => text.normalize("NFKC").replace(/[ \t]{2,}/g, " ");
+// A single line break is wrapping, not the end of a sentence: the patterns stop at line breaks, so a wrapped phrase is
+// joined first. An empty line still ends the paragraph.
+const WRAP = /(?<!\n)\r?\n(?!\r?\n)/g;
+const unwrapped = (text: string): string => (text.includes("\n") ? text.replace(WRAP, " ") : text);
+const normalised = (text: string): string => unwrapped(text.normalize("NFKC")).replace(SPACE_RUN, " ");
+
+/** Unicode tag characters (U+E0000-E007F) spell ASCII that no reader sees: the text with them read out, set apart. */
+const decodeTags = (text: string): string =>
+  text.replace(TAG_RUN, (run) => ` ${[...run].map((char) => (char.codePointAt(0) ?? 0) - 0xe0000).filter((code) => code >= 0x20 && code < 0x7f).map((code) => String.fromCharCode(code)).join("")} `);
+
+/** The text without Unicode tag characters, for what is handed to the model. */
+export const stripTagCharacters = (text: string): string => text.replace(TAG_CHARS, "");
 
 // The text with the hidden characters taken out and with them turned into spaces, each in NFKC form: a word split by one
 // reads whole in the first, two words run together by one stay apart in the second, and look-alike forms (fullwidth
 // letters, no-break spaces) read as plain ones, and runs of spaces count as one. Plain text with single spaces is matched as it is. Only the
 // instruction patterns run on these, and they are bounded, so the cost stays linear.
 function normalisedVariants(text: string): string[] {
-  // Plain printable ASCII has no hidden characters and nothing for NFKC to change: only a run of spaces can differ.
-  if (!NEEDS_NORMALISING.test(text)) return [text.includes("  ") || text.includes("\t") ? text.replace(SPACE_RUN, " ") : text];
+  // Plain printable ASCII has no hidden characters and nothing for NFKC to change: only wrapping and spaces can differ.
+  if (!NEEDS_NORMALISING.test(text)) return [unwrapped(text).replace(SPACE_RUN, " ")];
   const variants = new Set([normalised(text), normalised(text.replace(HIDDEN_CHARS, "")), normalised(text.replace(HIDDEN_CHARS, " "))]);
+  const decoded = decodeTags(text);
+  if (decoded !== text) variants.add(normalised(decoded.replace(HIDDEN_CHARS, "")));
   return [...variants];
 }
 
@@ -181,6 +200,20 @@ function headerText(headers: Record<string, unknown> | undefined, name: string):
   return typeof value === "string" ? value : "";
 }
 
+/**
+ * What the Authentication-Results headers say. Every header counts, so a "pass" the sender wrote under the real result
+ * cannot hide it. `failed`: DMARC failed, or SPF failed and DKIM did not pass. `passed`: DMARC was checked, every DMARC
+ * result is a pass and nothing failed.
+ */
+export function authVerdict(headers: Record<string, unknown> | undefined): { failed: boolean; passed: boolean } {
+  const text = headerText(headers, "authentication-results").toLowerCase().slice(0, 20_000).replace(/\([^()]{0,500}\)/g, " ");
+  const results: Record<string, string[]> = { spf: [], dkim: [], dmarc: [] };
+  for (const match of text.matchAll(/(?<![^\s;])(spf|dkim|dmarc)\s{0,8}=\s{0,8}([a-z]+)/g)) results[match[1]].push(match[2]);
+  const failed = results.dmarc.includes("fail") || (results.spf.includes("fail") && (results.dkim.includes("fail") || !results.dkim.includes("pass")));
+  const passed = results.dmarc.length > 0 && results.dmarc.every((result) => result === "pass") && !Object.values(results).flat().includes("fail");
+  return { failed, passed };
+}
+
 export function assessMail(input: AssessInput): SecurityAssessment {
   const high: string[] = [];
   const caution: string[] = [];
@@ -215,8 +248,8 @@ export function assessMail(input: AssessInput): SecurityAssessment {
 
   const fromAddress = input.from?.[0]?.address;
   const fromDomain = domainOf(fromAddress);
-  const replyDomain = domainOf(input.replyTo?.[0]?.address);
-  if (input.automated !== true && fromDomain && replyDomain && baseDomain(fromDomain) !== baseDomain(replyDomain)) {
+  const replyDomain = (input.replyTo ?? []).map((entry) => domainOf(entry.address)).find((domain) => domain && baseDomain(domain) !== baseDomain(fromDomain));
+  if (input.automated !== true && fromDomain && replyDomain) {
     caution.push(`Replies go to ${replyDomain}, not to the sender's domain ${fromDomain}.`);
   }
   const shownName = input.from?.[0]?.name ?? "";
@@ -256,6 +289,8 @@ export const TAINT_GATED_TOOLS = new Set([
   "unsubscribe_sender", "trash_email", "delete_email", "delete_thread", "bulk_delete", "empty_folder", "delete_folder", "set_rule", "set_autoresponder",
   // A vip tag changes the autoresponder text for that sender.
   "set_contact", "import_contacts",
+  // A message written into the mailbox reads as received mail: rules and the automatic reply act on it.
+  "import_email",
 ]);
 
 // Tools that only act for some arguments: apply_rules runs its rules when dryRun is false (it previews otherwise), the
@@ -274,7 +309,13 @@ export const isTrashPath = (folder: unknown): boolean => {
   const path = folder.trim().replace(/^\/+|\/+$/g, "").trim().toLowerCase();
   return path === "trash" || path === "inbox.trash";
 };
-export const addsDeletedFlag = (flags: unknown): boolean => Array.isArray(flags) && flags.some((flag) => String(flag).toLowerCase() === "\\deleted");
+const SYSTEM_FLAGS = ["\\Seen", "\\Answered", "\\Flagged", "\\Deleted", "\\Draft"];
+/** A flag as the server would read it: no surrounding space, and IMAP's system flags in their one spelling. */
+export const normalizeFlag = (flag: unknown): string => {
+  const value = String(flag).trim();
+  return SYSTEM_FLAGS.find((known) => known.toLowerCase() === value.toLowerCase()) ?? value;
+};
+export const addsDeletedFlag = (flags: unknown): boolean => Array.isArray(flags) && flags.some((flag) => normalizeFlag(flag) === "\\Deleted");
 
 /**
  * Whether this call is one the confirmation gate applies to after a high-risk message was read. A preview or a switch-off
@@ -350,10 +391,10 @@ const newContext = (deadline: number): ScanContext => ({ budget: SCAN_BUDGET, de
 // Long runs of white space and invisible characters are cut to eight, so padding between two words cannot push them into
 // different chunks; the variants in matchesInstruction read a shortened run the same way as the full one.
 
-const PADDING_RUN = new RegExp(`[\\s${HIDDEN_CHARS.source.slice(1, -1)}]{9,}`, "g");
-
 /** The first instruction pattern found in the text, reading it chunk by chunk within the context's budget and deadline. */
-function scanText(text: string, ctx: ScanContext): string | undefined {
+function scanText(source: string, ctx: ScanContext): string | undefined {
+  // Read out first: a long hidden message must not be cut or split by the steps below.
+  const text = decodeTags(source);
   const rest = text.length > SCAN_CHUNK ? text.replace(PADDING_RUN, (run) => run.slice(0, 8)) : text;
   for (let start = 0; start < rest.length; start += SCAN_CHUNK - SCAN_OVERLAP) {
     const piece = rest.slice(start, start + SCAN_CHUNK);
@@ -581,8 +622,8 @@ export function withRiskScan<R, T extends { content: unknown[]; structuredConten
   handler: (request: R) => Promise<T>,
 ): (request: R) => Promise<T> {
   return async (request) => {
+    // An error message can quote a message (an address from a header, a name): it is read like any other result.
     const result = await handler(request);
-    if (result.isError) return result;
     const deadline = performance.now() + SCAN_DEADLINE_MS;
     let changed = false;
     // Text parts read as JSON and found clean: a structuredContent that writes out to the same text was read with them.
@@ -619,7 +660,47 @@ export function withRiskScan<R, T extends { content: unknown[]; structuredConten
     });
     const structured = result.structuredContent;
     if (structured && typeof structured === "object" && (changed || !alreadyRead(structured, readClean)) && annotateWith(structured, taint, newContext(deadline)).changed) changed = true;
-    if (!changed) return result;
-    return { ...result, content, ...(structured !== undefined ? { structuredContent: structured } : {}) };
+    const scanned = changed ? { ...result, content, ...(structured !== undefined ? { structuredContent: structured } : {}) } : result;
+    return withoutTagCharacters(scanned);
   };
+}
+
+/** The result with Unicode tag characters taken out of its texts; scanned first, so what they spelled is already noted. */
+function withoutTagCharacters<T extends { content: unknown[]; structuredContent?: unknown }>(result: T): T {
+  let changed = false;
+  const clean = (text: string): string => {
+    const stripped = stripTagCharacters(text);
+    if (stripped !== text) changed = true;
+    return stripped;
+  };
+  const content = result.content.map((part) => {
+    const item = part as { type?: string; text?: unknown; resource?: { text?: unknown } };
+    if (typeof item.text === "string") return { ...item, text: clean(item.text) };
+    if (typeof item.resource?.text === "string") return { ...item, resource: { ...item.resource, text: clean(item.resource.text) } };
+    return part;
+  });
+  let structured = result.structuredContent;
+  if (structured && typeof structured === "object") {
+    try {
+      structured = JSON.parse(clean(JSON.stringify(structured)));
+    } catch {
+      // too deep to rewrite: the text parts above carry the same data, already cleaned
+    }
+  }
+  return changed ? { ...result, content, ...(structured !== undefined ? { structuredContent: structured } : {}) } : result;
+}
+
+/**
+ * The same for resources/read: every content (a message, a draft, an attachment, events) is scanned, a hit marks the
+ * session and adds a `risk` part after it, and tag characters are removed.
+ */
+export function scanResourceResult<T extends { contents: Array<{ uri: string; mimeType?: string; text?: string; blob?: string }> }>(taint: MailTaint, result: T): T {
+  const deadline = performance.now() + SCAN_DEADLINE_MS;
+  const contents = result.contents.flatMap((part) => {
+    const text = typeof part.text === "string" ? part.text : resourceText({ resource: { blob: part.blob } });
+    const note = text === undefined ? undefined : scanPlain(text, taint, deadline);
+    const clean = typeof part.text === "string" ? { ...part, text: stripTagCharacters(part.text) } : part;
+    return note ? [clean, { uri: part.uri, mimeType: "application/json", text: JSON.stringify({ risk: note }) }] : [clean];
+  });
+  return { ...result, contents };
 }

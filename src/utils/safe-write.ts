@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { open, rename, rm } from "node:fs/promises";
+import { join } from "node:path";
 import { setTimeout as sleepFor } from "node:timers/promises";
 
 // Windows refuses to replace a file another program has open (even with write sharing), and antivirus scanners and search
@@ -46,6 +47,28 @@ export async function writeFileNoFollow(path: string, data: Buffer, deps: WriteF
       if (!retry || !locked) throw error;
       // Names the destination, not the temp file, and keeps the system error as the cause.
       throw Object.assign(new Error(`Could not replace ${path}: it may be open in another program, read-only, or a directory (${code}). The existing file was left unchanged; close the program using it and try again.`, { cause: error }), { code });
+    }
+  }
+}
+
+// Writes `content` under dirPath as `filename` without ever replacing a file: each candidate is created exclusively
+// ("wx", which also refuses a symbolic link), and a taken name gets a number before the extension
+// (report.txt, report (1).txt, report (2).txt, ...). Returns the path written.
+export async function writeFileUnique(dirPath: string, filename: string, content: Buffer): Promise<string> {
+  const ext = filename.includes(".") ? filename.slice(filename.lastIndexOf(".")) : "";
+  const stem = filename.slice(0, filename.length - ext.length);
+  for (let counter = 0; ; counter += 1) {
+    const candidatePath = join(dirPath, counter === 0 ? filename : `${stem} (${counter})${ext}`);
+    try {
+      const handle = await open(candidatePath, "wx", 0o600);
+      try {
+        await handle.writeFile(content);
+      } finally {
+        await handle.close();
+      }
+      return candidatePath;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== "EEXIST") throw error;
     }
   }
 }

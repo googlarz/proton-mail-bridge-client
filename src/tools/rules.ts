@@ -3,7 +3,7 @@ import type { AccountBundle } from "../services/account-manager.js";
 import { planChanges, type MailRule, type PlannedChange, type RulePatch, type RuleProposal } from "../services/rules-service.js";
 import { exportSieve } from "../services/sieve-export.js";
 import type { EmailSummary } from "../types/index.js";
-import { ensureDestructiveConfirmed, ensureMailboxWriteAllowed, ensureOutboundRecipientsAllowed, ensureSendAllowed } from "../utils/runtime-policy.js";
+import { ensureDestructiveConfirmed, ensureEmailActionAllowed, ensureMailboxWriteAllowed, ensureOutboundRecipientsAllowed, ensureSendAllowed } from "../utils/runtime-policy.js";
 import { assertApprovedContentUnchanged, contentDigest, ruleApprovalDigest } from "../utils/approval.js";
 import { normalizeBoolean, optionalBoolean, optionalInteger } from "../utils/helpers.js";
 import { optionalString, requireString } from "./args.js";
@@ -98,7 +98,11 @@ export async function handleRuleTool(name: string, args: Record<string, unknown>
       const rule = await withAudit(target.auditService, name, args, async () => target.rulesService.set(patch, Date.now(), (effective) => {
         assertApprovedContentUnchanged(args, "rule", ruleApprovalDigest(effective), name);
         const recipients = (effective.actions as MailRule["actions"] | undefined)?.forwardTo;
-        if (!effective.enabled || !recipients?.length) return;
+        if (!effective.enabled) return;
+        // Such a rule moves new mail by itself from then on, so saving it takes the right to move.
+        const actions = effective.actions as MailRule["actions"] | undefined;
+        if (actions?.archive || actions?.moveTo) ensureEmailActionAllowed(runtime, "move");
+        if (!recipients?.length) return;
         // Forwarding to an address of the same account would feed the copy back into the rule.
         const own = new Set(target.ownAddresses.map((address) => address.trim().toLowerCase()));
         const loop = recipients.find((address) => own.has(address.trim().toLowerCase()));

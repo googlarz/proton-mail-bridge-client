@@ -215,6 +215,13 @@ export async function startFakeBridge(options) {
           folders[name] = { uidValidity: 100 + Object.keys(folders).length, messages: [] };
           return write(`${tag} OK CREATE completed\r\n`);
         }
+        case "RENAME": {
+          const [from, to] = [...rest.matchAll(/"((?:[^"\\]|\\.)*)"|(\S+)/g)].map((m) => m[1] ?? m[2]);
+          if (!folder(from)) return write(`${tag} NO [NONEXISTENT] Mailbox does not exist\r\n`);
+          folders[to] = folders[from];
+          delete folders[from];
+          return write(`${tag} OK RENAME completed\r\n`);
+        }
         case "EXPUNGE": {
           if (!selected) return write(`${tag} BAD No mailbox selected\r\n`);
           return write(`${expunge(selected, (m) => m.flags.has("\\Deleted"))}${tag} OK EXPUNGE completed\r\n`);

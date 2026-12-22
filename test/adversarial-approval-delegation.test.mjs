@@ -151,8 +151,12 @@ test("approval: a 10 MB argument does not stall the prompt or exceed its size", 
   const huge = "a".repeat(10 * 1024 * 1024);
   await withServer({ approval: "require", answer: "decline" }, async ({ call, asked }) => {
     const started = Date.now();
-    await call("send_email", { to: huge, subject: huge, body: "x", cc: [huge, huge], from: huge });
+    const refused = await call("send_email", { to: huge, subject: huge, body: "x", cc: [huge, huge], from: huge });
+    await call("send_email", { to: "a@example.com", subject: huge, body: huge, from: huge });
     assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
+    // An address that cannot be shown in full refuses the call; a long subject or text is shown cut.
+    assert.match(JSON.stringify(refused), /recipient address is longer/);
+    assert.equal(asked.length, 1);
     assert.ok(asked[0].length <= 1500);
   });
 });

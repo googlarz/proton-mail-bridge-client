@@ -6,3 +6,8 @@ test
 .local-v3-smoke
 README.md.bak*
 npm-debug.log*
+
+# Secrets and local tool settings
+**/secrets/
+**/.env*
+**/.claude

@@ -97,6 +97,8 @@ function allowed(bundle: AccountBundle, action: ReturnType<typeof requiredAction
 /** Forwards one message to `to`, with its attachments, the way forward_email does. */
 export async function forwardMessage(bundle: AccountBundle, emailId: string, to: string[], note?: string): Promise<void> {
   const { detail, attachments } = await bundle.imapService.getMailForForward(emailId);
+  // A run by hand plans from the index, which does not keep this.
+  if (detail.authFailed) throw new Error("Not forwarded: the message failed sender authentication (SPF, DKIM or DMARC).");
   const payload: SendEmailInput = {
     to,
     subject: prefixedSubject(detail.subject, "Fwd:"),

@@ -23,6 +23,8 @@ const MESSAGES = {
   "INBOX::2": { ...base, id: "INBOX::2" },
   "INBOX::3": { ...base, id: "INBOX::3", replyTo: [person("ANN@example.com")] },
   "INBOX::4": { ...base, id: "INBOX::4", replyTo: [person("one@elsewhere.example"), person("two@elsewhere.example")] },
+  // The owner's own sent mail, opened from All Mail: neither the Sent folder nor authentication results mark it as theirs.
+  "All Mail::5": { ...base, id: "All Mail::5", folder: "All Mail", from: [person(ADDRESS)], to: [person("ann@example.com")], cc: [] },
 };
 
 async function withServer(fn) {
@@ -40,6 +42,7 @@ async function withServer(fn) {
     if (!MESSAGES[id]) throw new Error(`Email not found for id ${id}`);
     return { ...MESSAGES[id] };
   };
+  bundle.imapService.hasSentCopy = async () => true;
   const client = new Client({ name: "t", version: "0" }, { capabilities: { elicitation: {} } });
   const asked = [];
   client.setRequestHandler(ElicitRequestSchema, async (request) => { asked.push(request.params.message); return { action: "decline" }; });
@@ -118,12 +121,12 @@ test("several Reply-To addresses are all listed", async () => {
   });
 });
 
-test("a message that cannot be read: the question says the recipients are unknown instead of leaving them out", async () => {
+test("a message that cannot be read: the recipients cannot be shown, so the call is refused and nobody is asked", async () => {
   await withServer(async ({ call, asked }) => {
-    await call("reply_to_email", { emailId: "INBOX::99", body: "x", cc: "extra@example.com" });
-    assert.equal(asked.length, 1);
-    assert.match(line(asked[0], "To"), /^To: unknown/);
-    assert.match(asked[0], /extra@example\.com/);
+    const result = await call("reply_to_email", { emailId: "INBOX::99", body: "x", cc: "extra@example.com" });
+    assert.ok(result.isError);
+    assert.match(result.content[0].text, /recipients of this reply could not be worked out/);
+    assert.deepEqual(asked, []);
   });
 });
 
@@ -148,5 +151,18 @@ test("forward_email: every address of a comma list is shown, and the sending add
     assert.equal(line(asked[0], "Bcc"), `Bcc: ${quotedList(bcc)}`);
     assert.equal(line(asked[0], "Send as"), `Send as: "${ADDRESS}"`);
     assert.match(line(asked[0], "Forwarding"), /INBOX::2.*Quarterly numbers/);
+  });
+});
+
+test("replying to own sent mail opened from All Mail: the question names the recipient the send uses, not the owner", async () => {
+  await withServer(async ({ call, asked }) => {
+    for (const name of ["reply_to_email", "reply_all_email"]) {
+      const args = { emailId: "All Mail::5", body: "Following up" };
+      asked.length = 0;
+      await call(name, args);
+      const { to } = await preview(call, name, args);
+      assert.deepEqual(to, ["ann@example.com"]);
+      assert.equal(line(asked[0], "To"), `To: ${quotedList(to)}`, name);
+    }
   });
 });

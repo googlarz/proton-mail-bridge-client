@@ -49,7 +49,7 @@ function stringList(values: string[]): string {
 const ATTACHED = 'exists "X-Attached"';
 // The same headers as detectAutomatedFromHeaders, which decides `automated` for the local rules.
 const AUTOMATED =
-  'anyof (exists "list-unsubscribe", exists "list-id", exists "x-auto-response-suppress", header :is "precedence" ["bulk", "list", "junk"], allof (exists "auto-submitted", not header :is "auto-submitted" "no"))';
+  'anyof (exists "list-unsubscribe", exists "list-id", exists "x-auto-response-suppress", exists "x-autoreply", exists "x-loop", header :is "precedence" ["bulk", "list", "junk", "auto_reply"], allof (exists "auto-submitted", not header :is "auto-submitted" "no"))';
 
 const TRASH_REASON = "A rule that moves to Trash only runs when asked, after a preview (apply_rules); on Proton it would run by itself on every new message.";
 

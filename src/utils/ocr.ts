@@ -3,6 +3,7 @@ import { statSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { childProcessEnv } from "./child-env.js";
 
 // Optional OCR through an external program (PROTONMAIL_OCR_COMMAND, e.g. tesseract), off unless that is set. The
 // program is started with execFile and an argument array, never through a shell, as `<command> <image file> stdout`
@@ -112,7 +113,7 @@ export async function runOcr(
     return await new Promise((resolve, reject) => {
       // cwd is the empty temp dir: tesseract reads an undecodable TIFF as a list of file names relative to it.
       // SIGKILL: a program that ignores SIGTERM must not keep the call hanging.
-      execFile(program, [...programArgs, file, "stdout"], { cwd: dir, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer, encoding: "utf8", windowsHide: true }, (error, stdout, stderr) => {
+      execFile(program, [...programArgs, file, "stdout"], { cwd: dir, env: childProcessEnv(), timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer, encoding: "utf8", windowsHide: true }, (error, stdout, stderr) => {
         if (!error) return resolve({ text: stdout.trim(), truncated: false });
         const code = (error as { code?: unknown }).code;
         // Past the output cap the program is stopped; what it printed so far is kept.

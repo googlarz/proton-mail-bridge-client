@@ -16,8 +16,9 @@ import { contactPreviewDigest, importPreviewDigest, type ContactImportOutcome, t
 import { CONTACT_NAME_MAX, CONTACT_NOTES_MAX } from "./vcard.js";
 import type { AutoresponderRule } from "../services/autoresponder-service.js";
 import { cleanContactText, wellFormed } from "./contact-text.js";
-import { normalizeBoolean } from "./helpers.js";
+import { normalizeBoolean, parseEmails } from "./helpers.js";
 import { FLAG_TOOLS, addsDeletedFlag, isGatedAction } from "./mail-security.js";
+import type { SearchEmailsInput } from "../types/index.js";
 
 export type ApprovalMode = "off" | "elicit" | "require";
 
@@ -46,8 +47,6 @@ export function needsApproval(name: string, args: Record<string, unknown>, decla
   if (name === "set_contact" && (args.aliases !== undefined || args.displayName !== undefined || (typeof args.mergeWith === "string" && args.mergeWith.trim() !== ""))) return true;
   if (FLAG_TOOLS.has(name)) return addsDeletedFlag(strings(args.flagsToAdd));
   if (!isGatedAction(name, args, declared)) return false;
-  // A rule only sends mail when it forwards. With actions given they decide; without, they come from a proposal or the stored rule.
-  if (name === "set_rule" && isRecord(args.actions)) return strings(args.actions.forwardTo).length > 0;
   return true;
 }
 
@@ -59,6 +58,8 @@ export function cleanForPrompt(value: unknown, max = 120): string {
 }
 
 const quoted = (value: unknown, max?: number) => JSON.stringify(cleanForPrompt(value, max));
+// Addresses as the handlers read them: a text is a comma- or semicolon-separated list.
+const addresses = (value: unknown) => strings(value).flatMap((entry) => parseEmails(entry));
 const addressSet = (values: string[]) => [...new Set(values.map((value) => value.trim().toLowerCase()))].sort().join("\n");
 const NAME_SOURCE = { imported: "imported from a vCard file", you: "set by you" } as const;
 const CHANGED = " (what was given was changed before it is stored: cleaned or duplicates removed; shown as stored)";
@@ -139,6 +140,8 @@ export interface SendTarget {
 
 export interface ApprovalLookups {
   account(args: Record<string, unknown>): string;
+  /** The account a call that sends mail really sends through; `draftFrom` is the stored draft's own `from`. */
+  sender?(name: string, args: Record<string, unknown>, draftFrom?: string): string;
   subject(id: string): Promise<string | undefined>;
   target(name: string, args: Record<string, unknown>): Promise<SendTarget | undefined>;
   /** What a set_contact call would store (names with their source, aliases, addresses, or why it is refused), from the contact service's own dry run. */
@@ -153,12 +156,16 @@ export interface ApprovalLookups {
   rule(args: Record<string, unknown>): Promise<{ effective: EffectiveRule; from?: { kind: "proposal" | "existing rule"; id: string } } | undefined>;
   /** What a real apply_rules would touch, counted per rule by a dry run of the planning step. */
   applyPlan(args: Record<string, unknown>): Promise<{ rules: Array<{ name: string; actions: unknown; matches: number }>; total: number; limit: number; digest: string } | undefined>;
+  /** A bulk call's `match` read by the parser the handler uses; throws what the handler would refuse. */
+  filter?(match: Record<string, unknown>, folder: string): SearchEmailsInput;
   /** Messages in the folder that match the call's filter, from the local index; no count when the index has nothing for the folder. */
   matches(name: string, args: Record<string, unknown>): Promise<{ count?: number; subjects: string[] } | undefined>;
   /** The files attachmentPaths names, checked by the same guards as the call itself but not read: real path, name and size, or why they are refused. */
   attachmentFiles?(args: Record<string, unknown>): Promise<{ files: Array<{ path: string; filename: string; size: number }>; error?: string } | undefined>;
-  unsubscribe(emailId: string): Promise<{ mailto?: string; host?: string } | undefined>;
-  invite(emailId: string): Promise<{ organizer?: string; summary?: string } | undefined>;
+  unsubscribe(emailId: string): Promise<{ mailto?: string; host?: string; subject?: string; body?: string; warning?: string; unclear?: boolean } | undefined>;
+  /** The headers of the message import_email would write into the mailbox. */
+  imported?(args: Record<string, unknown>): Promise<{ folder: string; from?: string; to?: string; subject?: string; bytes: number } | undefined>;
+  invite(emailId: string): Promise<{ organizer?: string; summary?: string; mismatch?: boolean } | undefined>;
 }
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -212,8 +219,20 @@ async function within<T>(work: () => Promise<T>): Promise<T | undefined> {
 
 const SHOWN_MESSAGES = 3;
 const MAX_MESSAGE_CHARS = 1500;
+// A question about mail that goes out names every recipient: it is never cut, and a call that does not fit is refused.
+const SENDS = new Set(["send_email", "send_test_email", "reply_to_email", "reply_all_email", "forward_email", "send_draft", "schedule_draft"]);
+const MAX_SEND_MESSAGE_CHARS = 4000;
+const BODY_SHOWN = 300;
+const RULE_BODY_SHOWN = 200;
+// Questions that name every target: a part left off the end is a change the person did not see, so these are refused rather than cut.
+const COMPLETE_QUESTIONS: Record<string, { cap: number; tooLong: string }> = {
+  set_autoresponder: { cap: 16000, tooLong: "the automatic reply and its rules are too long to show the person in full. Use fewer or shorter rules." },
+  approve_plan: { cap: 16000, tooLong: "the plan has too many changes to show the person in full. Approve it in parts with `items`." },
+  unsubscribe_sender: { cap: 8000, tooLong: "the unsubscribe mail the message asks for is too long to show the person in full." },
+  apply_rules: { cap: 8000, tooLong: "too many rules to show the person in full. Run one rule at a time with `ruleId`." },
+};
 // These carry a block (the reply text, a rule's conditions and actions) that the person needs to read in full.
-const LONG_QUESTIONS = new Set(["set_autoresponder", "set_rule", "apply_rules"]);
+const LONG_QUESTIONS = new Set(["set_rule", "respond_to_invite", "bulk_move", "bulk_delete", "bulk_update_flags"]);
 const MAX_LONG_MESSAGE_CHARS = 2500;
 // A question that lists files read from disk: every path must be on screen, so it is never cut; if it does not fit the call is refused.
 const MAX_FILES_MESSAGE_CHARS = 4000;
@@ -270,19 +289,19 @@ function answersStrangers(rule: AutoresponderRule): string {
   return "yes";
 }
 
-function matchText(match: unknown): string {
-  if (!isRecord(match)) return "none";
+// The filter of a bulk call as the handler's own parser read it (lookups.filter).
+function matchText(input: SearchEmailsInput): string {
   const parts: string[] = [];
-  if (match.from !== undefined) parts.push(`from ${quoted(match.from, 60)}`);
-  if (match.subject !== undefined) parts.push(`subject contains ${quoted(match.subject, 60)}`);
-  if (match.text !== undefined) parts.push(`text contains ${quoted(match.text, 60)}`);
-  if (match.since !== undefined) parts.push(`since ${quoted(match.since, 40)}`);
-  if (match.before !== undefined) parts.push(`before ${quoted(match.before, 40)}`);
-  if (match.isRead !== undefined) parts.push(normalizeBoolean(match.isRead, false) ? "read" : "unread");
-  if (match.isStarred !== undefined) parts.push(normalizeBoolean(match.isStarred, false) ? "starred" : "not starred");
-  if (match.sizeLarger !== undefined) parts.push(`larger than ${quoted(match.sizeLarger, 12)} bytes`);
-  if (match.sizeSmaller !== undefined) parts.push(`smaller than ${quoted(match.sizeSmaller, 12)} bytes`);
-  return parts.length ? parts.join("; ") : "none (every message in the folder)";
+  if (input.from !== undefined) parts.push(`from ${quoted(input.from, 100)}`);
+  if (input.subject !== undefined) parts.push(`subject contains ${quoted(input.subject, 100)}`);
+  if (input.query !== undefined) parts.push(`text contains ${quoted(input.query, 100)}`);
+  if (input.dateFrom !== undefined) parts.push(`since ${quoted(input.dateFrom, 40)}`);
+  if (input.dateTo !== undefined) parts.push(`before ${quoted(input.dateTo, 40)}`);
+  if (input.isRead !== undefined) parts.push(input.isRead ? "read" : "unread");
+  if (input.isStarred !== undefined) parts.push(input.isStarred ? "starred" : "not starred");
+  if (input.sizeLarger !== undefined) parts.push(`larger than ${input.sizeLarger} bytes`);
+  if (input.sizeSmaller !== undefined) parts.push(`smaller than ${input.sizeSmaller} bytes`);
+  return parts.join("; ");
 }
 
 /** The text the person sees. Every dynamic piece is a quoted, cleaned, single-line value after a fixed label. */
@@ -296,7 +315,7 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
   let refusedCap = MAX_REFUSAL_CHARS;
   const lines: string[] = [`Approve ${name}?`, `Account: ${quoted(lookups.account(args))}`];
   const add = (label: string, text: string | undefined) => { if (text) lines.push(`${label}: ${text}`); };
-  const recipients = (label: string, values: unknown) => { const list = strings(values); if (list.length) add(label, listed(list)); };
+  const recipients = (label: string, values: unknown) => { const list = addresses(values); if (list.length) add(label, listed(list)); };
   const message = async (label: string, id: unknown) => {
     if (typeof id !== "string" || !id) return;
     const subject = await within(() => lookups.subject(id));
@@ -309,11 +328,24 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
   // Files that attachmentPaths reads from disk: where they really are, under what name, how big. Shown in full or not at all:
   // a value too long to show whole (it could hide the real file name) refuses the call, and so does a lookup that did not finish.
   let filesShown = false;
-  const whole = (value: string, width: number): string => {
+  const whole = (value: string, width: number, tooLong = `a file path or name is longer than ${width} characters, too long to show the person in full (a long path can hide the real file name). Use a shorter path or name.`): string => {
     const cleaned = cleanForPrompt(value, Number.MAX_SAFE_INTEGER);
-    if ([...cleaned].length > width) refused ??= `a file path or name is longer than ${width} characters, too long to show the person in full (a long path can hide the real file name). Use a shorter path or name.`;
+    if ([...cleaned].length > width) refused ??= tooLong;
     return JSON.stringify(cleaned);
   };
+  // Every recipient of mail that goes out, each in full.
+  const everyone = (label: string, list: string[]) => {
+    if (list.length) add(label, list.map((address) => whole(address, ADDRESS_WIDTH, `a recipient address is longer than ${ADDRESS_WIDTH} characters.`)).join(", "));
+  };
+  // The address the mail goes out from, and under which name.
+  const sending = (from: unknown, draftFrom?: string) => {
+    lines[1] = `Account: ${quoted(lookups.sender?.(name, args, draftFrom) ?? lookups.account(args), ADDRESS_WIDTH)}`;
+    add("Send as", typeof from === "string" && from.trim() ? quoted(from, ADDRESS_WIDTH) : undefined);
+    add("From name", typeof args.fromName === "string" && args.fromName.trim() ? quoted(args.fromName) : undefined);
+  };
+  // The start of the text that goes out, with its length so that the person knows how much more there is.
+  const excerpt = (value: unknown) => add("Text", typeof value === "string" && value ? `${quoted(value, BODY_SHOWN)} (${[...value].length} characters)` : "none");
+  const written = () => (typeof args.markdownBody === "string" && args.markdownBody.trim() ? args.markdownBody : args.body);
   const files = async () => {
     if (!Array.isArray(args.attachmentPaths) || args.attachmentPaths.length === 0) return;
     filesShown = true;
@@ -337,38 +369,60 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
     if (found?.subjects.length) add("First subjects (untrusted mail text)", found.subjects.map((subject) => quoted(subject, 60)).join(", "));
   };
 
+  // What a bulk call acts on: the ids, or the folder, the filter and how many it covers.
+  const bulkTargets = async () => {
+    const ids = [...new Set(strings(args.emailIds))];
+    if (ids.length) { await messages(ids); return; }
+    if (!isRecord(args.match)) { add("Messages", "chosen by a filter"); return; }
+    const folder = typeof args.folder === "string" && args.folder.trim() ? args.folder : "INBOX";
+    add("Folder", quoted(folder, 200));
+    try {
+      add("Filter", matchText(lookups.filter?.(args.match, folder) ?? (args.match as SearchEmailsInput)));
+    } catch (error) {
+      refused ??= error instanceof Error ? error.message : String(error);
+      return;
+    }
+    await counted();
+  };
+  const moveTo = (folder: unknown, fallback?: string) => add("Move to", typeof folder === "string" && folder.trim() ? quoted(folder, 200) : fallback);
+
   switch (name) {
     case "send_email":
-      recipients("To", args.to); recipients("Cc", args.cc); recipients("Bcc", args.bcc);
-      add("Subject", quoted(args.subject)); add("Send as", typeof args.from === "string" ? quoted(args.from, 80) : undefined);
+      everyone("To", addresses(args.to)); everyone("Cc", addresses(args.cc)); everyone("Bcc", addresses(args.bcc));
+      everyone("Reply-To", addresses(args.replyTo));
+      sending(args.from);
+      add("Subject", quoted(args.subject));
       if (Array.isArray(args.attachments) && args.attachments.length) add("Attachments", String(args.attachments.length));
       await files();
+      excerpt(written());
       break;
     case "send_test_email":
-      recipients("To", args.to); add("Send as", typeof args.from === "string" ? quoted(args.from, 80) : undefined);
-      if (typeof args.customMessage === "string" && args.customMessage) add("Message", quoted(args.customMessage, 100));
+      everyone("To", addresses(args.to)); sending(args.from);
+      if (typeof args.customMessage === "string" && args.customMessage) add("Message", quoted(args.customMessage, BODY_SHOWN));
       break;
     case "reply_to_email":
     case "reply_all_email": {
       await message("Replying to", args.emailId);
       const target = await within(() => lookups.target(name, args));
       if (target) {
-        recipients("To", target.to); recipients("Cc", target.cc); recipients("Bcc", target.bcc);
+        everyone("To", target.to); everyone("Cc", target.cc); everyone("Bcc", target.bcc);
         // Where answers go can be somewhere else than where the mail came from.
         if (target.replyTo?.length && addressSet(target.replyTo) !== addressSet(target.from ?? [])) add("Reply-To differs from sender", `Reply-To ${listed(target.replyTo)}, sender ${listed(target.from ?? [])}`);
       } else {
-        add("To", "unknown (the message could not be read)"); recipients("Extra Cc", args.cc); recipients("Extra Bcc", args.bcc);
+        refused = "the recipients of this reply could not be worked out (the message could not be read in time), so the person could not be shown who it would go to.";
       }
-      add("Send as", typeof args.from === "string" ? quoted(args.from, 80) : undefined);
+      sending(args.from);
       await files();
+      excerpt(written());
       break;
     }
     case "forward_email": {
       await message("Forwarding", args.emailId);
       const target = await within(() => lookups.target(name, args));
-      recipients("To", target ? target.to : args.to); recipients("Cc", target ? target.cc : args.cc); recipients("Bcc", target ? target.bcc : args.bcc);
-      add("Send as", typeof args.from === "string" ? quoted(args.from, 80) : undefined);
+      everyone("To", target ? target.to : addresses(args.to)); everyone("Cc", target ? target.cc : addresses(args.cc)); everyone("Bcc", target ? target.bcc : addresses(args.bcc));
+      sending(args.from);
       await files();
+      excerpt(written());
       break;
     }
     case "create_draft":
@@ -394,25 +448,43 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
       add("Draft", quoted(draftId, 80));
       // Before the attachment lines, so the length cap can never cut it off.
       if (name === "schedule_draft") add("Send at", quoted(args.sendAt, 40));
-      if (draft) { recipients("To", draft.to); recipients("Cc", draft.cc); recipients("Bcc", draft.bcc); add("Subject", quoted(draft.subject)); }
-      // Deleting is not sending: the files are not listed, so a draft that cannot be shown whole can still be deleted.
-      if (draft && name !== "delete_draft") draftAttachments(draft.attachments);
+      // Deleting is not sending: neither every recipient nor the files are listed, so a draft that cannot be shown whole
+      // can still be deleted.
+      if (draft && name === "delete_draft") { recipients("To", draft.to); recipients("Cc", draft.cc); recipients("Bcc", draft.bcc); add("Subject", quoted(draft.subject)); }
+      else if (draft) {
+        everyone("To", draft.to); everyone("Cc", draft.cc); everyone("Bcc", draft.bcc);
+        everyone("Reply-To", addresses(draft.replyTo));
+        sending(draft.from, draft.from);
+        add("Subject", quoted(draft.subject));
+        draftAttachments(draft.attachments);
+        excerpt(draft.body);
+      }
       break;
     }
     case "respond_to_invite": {
       await message("Invitation", args.emailId); add("Response", quoted(args.response, 40));
       const invite = typeof args.emailId === "string" ? await within(() => lookups.invite(args.emailId as string)) : undefined;
-      if (invite) { add("Organiser (from the invitation, untrusted)", invite.organizer ? quoted(invite.organizer, 80) : "unknown"); add("Event (from the invitation, untrusted)", invite.summary ? quoted(invite.summary, 80) : undefined); }
-      else add("Organiser", "unknown (the invitation could not be read)");
+      if (invite) {
+        add("Organiser (from the invitation, untrusted)", invite.organizer ? quoted(invite.organizer, ADDRESS_WIDTH) : "unknown");
+        if (invite.mismatch) add("Warning", "the organiser is not at the domain this message came from; the answer goes to the organiser");
+        add("Event (from the invitation, untrusted)", invite.summary ? quoted(invite.summary, 80) : undefined);
+      } else add("Organiser", "unknown (the invitation could not be read)");
+      if (typeof args.comment === "string" && args.comment.trim()) add("Comment sent with it", quoted(args.comment, 1000));
       break;
     }
     case "unsubscribe_sender": {
       await message("Message", args.emailId);
       const info = typeof args.emailId === "string" ? await within(() => lookups.unsubscribe(args.emailId as string)) : undefined;
       add("Unsubscribe by", !info ? "unknown (the message could not be read)"
-        : info.mailto ? `mail to ${quoted(info.mailto, 80)} (from the message, untrusted)`
+        : info.mailto ? `mail to ${quoted(info.mailto, ADDRESS_WIDTH)} (from the message, untrusted)`
         : info.host ? `a link on ${quoted(info.host, 80)}, which this server does not open (from the message, untrusted)`
+        : info.unclear ? "nothing: the List-Unsubscribe header is not one clean mailto address"
         : "nothing: the message has no List-Unsubscribe header");
+      if (info?.mailto) {
+        add("Warning", info.warning);
+        add("Subject sent (from the message, untrusted)", quoted(info.subject, 200));
+        add("Text sent (from the message, untrusted)", quoted(info.body, 2000));
+      }
       break;
     }
     case "trash_email":
@@ -422,17 +494,34 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
     case "delete_thread":
       await message("Thread of", args.messageId); add("Permanently", normalizeBoolean(args.permanent, false) ? "yes" : "no");
       break;
+    case "move_email":
+    case "restore_email":
+      moveTo(args.targetFolder, name === "restore_email" ? "where it came from, else INBOX" : undefined);
+      await message("Message", args.emailId);
+      break;
+    case "move_thread":
+      moveTo(args.destination);
+      await message("Thread of", args.messageId);
+      break;
+    case "bulk_move":
+      moveTo(args.targetFolder);
+      await bulkTargets();
+      break;
     case "bulk_delete":
+      add("Permanently", normalizeBoolean(args.permanent, false) ? "yes" : "no");
+      await bulkTargets();
+      break;
     case "batch_email_action": {
-      const ids = strings(args.emailIds);
-      if (ids.length) await messages(ids);
-      else if (name === "bulk_delete" && isRecord(args.match)) { add("Folder", quoted(args.folder, 80)); add("Filter", matchText(args.match)); await counted(); }
-      else add("Messages", "chosen by a filter");
-      if (name === "batch_email_action") add("Action", quoted(args.action, 40)); else add("Permanently", normalizeBoolean(args.permanent, false) ? "yes" : "no");
+      const action = typeof args.action === "string" ? args.action.trim() : "";
+      add("Action", quoted(action, 40));
+      if (action === "move" || action === "restore") moveTo(args.targetFolder);
+      await messages([...new Set(strings(args.emailIds))]);
       break;
     }
     case "apply_thread_action":
-      await message("Thread of", args.threadId); add("Action", quoted(args.action, 40));
+      add("Action", quoted(args.action, 40));
+      moveTo(args.targetFolder);
+      await message("Thread of", args.threadId);
       break;
     case "empty_folder":
       add("Empty folder", quoted(args.folder, 80)); await counted();
@@ -469,18 +558,23 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
       add("Automatic reply", rule.enabled ? "on" : "off"); add("Mode", rule.mode ?? "send");
       add("Answers people outside your contacts", answersStrangers(rule));
       add("Reply subject", quoted(rule.subject, 120)); add("Reply text", rule.body ? quoted(rule.body, 300) : "none");
-      for (const [language, text] of Object.entries(rule.bodies ?? {}).slice(0, 5)) add(`Text in ${cleanForPrompt(language, 10)}`, quoted(text, 100));
+      for (const [language, text] of Object.entries(rule.subjects ?? {})) add(`Subject in ${cleanForPrompt(language, 10)}`, quoted(text, 120));
+      for (const [language, text] of Object.entries(rule.bodies ?? {})) add(`Text in ${cleanForPrompt(language, 10)}`, quoted(text, 100));
       if (rule.startsAt || rule.endsAt) add("Window", `from ${rule.startsAt ? quoted(rule.startsAt, 40) : "now"} to ${rule.endsAt ? quoted(rule.endsAt, 40) : "no end"}${rule.timezone ? ` (${quoted(rule.timezone, 40)})` : ""}`);
       if (rule.outsideHours) add("Only outside hours", `days ${strings(rule.outsideHours.days).join(",")}, ${quoted(rule.outsideHours.from, 10)} to ${quoted(rule.outsideHours.to, 10)}`);
       add("Limits", `each sender at most once in ${rule.replyEveryDays} days; at most ${rule.dailyLimit ?? 50} a day`);
       if (rule.outgoingNote) add("Note added to every mail sent", quoted(rule.outgoingNote, 100));
       const matchRules = rule.rules ?? [];
       if (matchRules.length) add("Rules", String(matchRules.length));
-      matchRules.slice(0, 5).forEach((candidate, index) => {
+      matchRules.forEach((candidate, index) => {
         const parts: string[] = [candidate.action];
         if (candidate.from?.length) parts.push(`from ${listed(candidate.from, 3)}`);
         if (candidate.subjectContains?.length) parts.push(`subject contains ${listed(candidate.subjectContains, 3)}`);
         if (candidate.known) parts.push(candidate.known === "yes" ? "people you have written to" : "people you have not written to");
+        if (candidate.action !== "skip") {
+          parts.push(candidate.subject === undefined ? "with the reply subject above" : `subject ${quoted(candidate.subject, 120)}`);
+          parts.push(candidate.body ? `text ${quoted(candidate.body, RULE_BODY_SHOWN)} (${[...candidate.body].length} characters)` : "with the reply text above");
+        }
         add(`Rule ${index + 1}`, `${quoted(candidate.name ?? "", 40)} ${parts.join(", ")}`);
       });
       break;
@@ -492,7 +586,18 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
       bound = { kind: "plan", digest: plan.digest };
       add("Messages matched", String(plan.total));
       if (plan.total > plan.limit) add("This run covers", `the first ${plan.limit}`);
-      for (const [index, rule] of plan.rules.slice(0, 5).entries()) add(`Rule ${index + 1}`, `${quoted(rule.name, 40)} matches ${rule.matches} messages: ${actionsText(rule.actions)}`);
+      for (const [index, rule] of plan.rules.entries()) add(`Rule ${index + 1}`, `${quoted(rule.name, 40)} matches ${rule.matches} messages: ${actionsText(rule.actions)}`);
+      break;
+    }
+    case "import_email": {
+      const found = await within(async () => lookups.imported?.(args));
+      if (!found) { refused = "the message to import could not be read, so the person could not be shown what would be written into the mailbox."; break; }
+      add("Into folder", quoted(found.folder, 200));
+      add("Effect", "writes a message that will look like received mail; rules and the automatic reply can act on it");
+      add("From (as written in the message)", quoted(found.from, ADDRESS_WIDTH));
+      add("To (as written in the message)", quoted(found.to, ADDRESS_WIDTH));
+      add("Subject", quoted(found.subject));
+      add("Size", `${found.bytes} bytes`);
       break;
     }
     case "set_contact": {
@@ -613,16 +718,17 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
       bound = { kind: "plan", digest: items ? planApprovalDigest(items) : undefined };
       if (items) {
         add("Changes", String(items.length));
-        for (const item of items.slice(0, SHOWN_MESSAGES)) add("Change", `${quoted(item.action, 40)} ${quoted(item.subject)}`);
+        for (const item of items) add("Change", `${quoted(item.action, 40)}${item.target ? ` to ${quoted(item.target, 100)}` : ""} ${quoted(item.subject, 60)}`);
       }
       break;
     }
     default: {
       // update_message_flags, bulk_update_flags, flag_thread: only reached when \Deleted is added.
       add("Flags to add", listed(strings(args.flagsToAdd)));
-      if (typeof args.emailId === "string") await message("Message", args.emailId);
+      add("Flags to remove", listed(strings(args.flagsToRemove)));
+      if (name === "bulk_update_flags") await bulkTargets();
+      else if (typeof args.emailId === "string") await message("Message", args.emailId);
       else if (typeof args.messageId === "string") await message("Thread of", args.messageId);
-      else if (strings(args.emailIds).length) await messages(strings(args.emailIds));
     }
   }
   const text = lines.join("\n");
@@ -632,7 +738,12 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
       ? "this draft's attachments (names and the files they were read from) are too long to show the person in full, so it cannot be approved for sending. Remove some attachments or re-attach with shorter paths (update_draft), then try again."
       : "the attached file paths are too long to show the person in full. Attach fewer files, or use shorter paths.";
   }
-  const cap = listsFiles ? MAX_FILES_MESSAGE_CHARS : name === "import_contacts" ? MAX_IMPORT_MESSAGE_CHARS : name === "set_contact" ? MAX_CONTACT_MESSAGE_CHARS : LONG_QUESTIONS.has(name) ? MAX_LONG_MESSAGE_CHARS : MAX_MESSAGE_CHARS;
+  if (SENDS.has(name) && !refused && text.length > MAX_SEND_MESSAGE_CHARS) {
+    refused = "the recipients are too many to show the person in full, so the call cannot be approved. Send to fewer recipients at a time.";
+  }
+  const complete = COMPLETE_QUESTIONS[name];
+  if (complete && !refused && text.length > complete.cap) refused = complete.tooLong;
+  const cap = complete ? complete.cap : listsFiles || SENDS.has(name) ? MAX_FILES_MESSAGE_CHARS : name === "import_contacts" ? MAX_IMPORT_MESSAGE_CHARS : name === "set_contact" ? MAX_CONTACT_MESSAGE_CHARS : LONG_QUESTIONS.has(name) ? MAX_LONG_MESSAGE_CHARS : MAX_MESSAGE_CHARS;
   return { message: text.length > cap ? `${text.slice(0, cap - 1)}…` : text, bound, refused, refusedCap };
 }
 

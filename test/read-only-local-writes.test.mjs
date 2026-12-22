@@ -112,3 +112,13 @@ test("create_thread_reply_draft rejects with a read-only error when PROTONMAIL_R
     );
   });
 });
+
+test("clear_cache and clear_index are written to the audit log", async () => {
+  await withServer(false, async ({ call }) => {
+    await call("clear_cache", {});
+    await call("clear_index", {});
+    const logs = (await call("get_audit_logs", {})).content[0].text;
+    assert.match(logs, /"tool": ?"clear_cache"/);
+    assert.match(logs, /"tool": ?"clear_index"/);
+  });
+});

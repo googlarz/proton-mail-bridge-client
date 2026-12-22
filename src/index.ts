@@ -16,11 +16,13 @@ import {
   SubscribeRequestSchema,
   UnsubscribeRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import { simpleParser } from "mailparser";
 import { isMainModule } from "./is-main.js";
 import { CORE_TOOL_NAMES, TOOLS, isToolListed, listedTools, resolveToolset } from "./tools/definitions.js";
 import { listedPrompts } from "./utils/mail-prompts.js";
-import { describeImapError, isLikelyAuthenticationError, isLikelyCertificateError, isLikelyConnectionError, isLikelyTlsMismatchError } from "./services/simple-imap-service.js";
+import { normalizeBulkMatch, describeImapError, isLikelyAuthenticationError, isLikelyCertificateError, isLikelyConnectionError, isLikelyTlsMismatchError } from "./services/simple-imap-service.js";
 import type {
+  BulkMatchCriteria,
   ProtonMailConfig,
 } from "./types/index.js";
 import {
@@ -46,10 +48,10 @@ import { handleMessageActionTool } from "./tools/message-actions.js";
 import { autoresponderPatch, handleTemplateAndReminderTool } from "./tools/templates-and-reminders.js";
 import { logger } from "./utils/logger.js";
 import { ToolResult, createTextResult } from "./tools/results.js";
-import { withIgnoredArgumentsNote, asObject, optionalAddressList, optionalAttachmentList, requireAddressList, requireString } from "./tools/args.js";
-import { addressValues, extractUnsubscribeInfo, getReplyRecipients, uniqueAddresses } from "./tools/compose.js";
+import { withIgnoredArgumentsNote, asObject, parseToolArguments, optionalString, optionalAddressList, optionalAttachmentList, requireAddressList, requireString } from "./tools/args.js";
+import { addressValues, extractUnsubscribeInfo, replyRecipients, uniqueAddresses, unsubscribeMail, unsubscribeWarning } from "./tools/compose.js";
 import { effectiveRule } from "./services/rules-service.js";
-import { parseInvite } from "./utils/ical-reply.js";
+import { organizerIsNotSender, parseInvite } from "./utils/ical-reply.js";
 import { handleBriefTool } from "./tools/brief.js";
 import { handleTriageTool } from "./tools/triage.js";
 import { handleCategoryTool } from "./tools/categories.js";
@@ -59,7 +61,7 @@ import { handleStyleTool } from "./tools/style.js";
 import { handleDelegationTool } from "./tools/delegation.js";
 import { cardsForImport, contactPatchFromArgs, handleContactTool, readVcfFile } from "./tools/contacts.js";
 import { recipientHint } from "./tools/recipient-resolver.js";
-import { assessMail, isGatedAction, withRiskScan } from "./utils/mail-security.js";
+import { assessMail, isGatedAction, scanResourceResult, withRiskScan } from "./utils/mail-security.js";
 import { applyApprovalPolicy, clientCanElicit, contentDigest, type ApprovalLookups } from "./utils/approval.js";
 import { loadAttachmentFiles, parseAttachmentPaths, sizedBase64 } from "./utils/attachment-files.js";
 import { parseVcf } from "./utils/vcard.js";
@@ -73,7 +75,8 @@ export { getBulkMaxBatchSize, ensureBulkBatchSize, getBulkNotFoundEmailIds, with
 export { headerString, parseAuthenticationResults, buildSecurityInfo, parseUnsubscribeMailto, extractUnsubscribeInfo, formatQuoteDate, stripUnshippableImages, buildReplyText, buildForwardText, buildReplyHtml, buildForwardHtml, getReplyRecipients } from "./tools/compose.js";
 export { withSources } from "./tools/results.js";
 export { ignoredArguments, optionalClearableString } from "./tools/args.js";
-export { withAudit } from "./tools/audit.js";
+import { withAudit } from "./tools/audit.js";
+export { withAudit };
 
 
 // Shown to the model by clients that support server instructions: how to start, how ids and accounts work, what is safe.
@@ -98,18 +101,24 @@ function approvalLookups(ctx: ReturnType<typeof createToolContext>): ApprovalLoo
       const id = [args.emailId, args.draftId, args.messageId, args.threadId, args.folder, args.path, Array.isArray(args.emailIds) ? args.emailIds[0] : undefined].find((value): value is string => typeof value === "string" && value !== "");
       return (ctx.resolveAccountArg(args) ?? (id ? ctx.resolveAccountForEmailId(id).bundle : ctx.primaryBundle)).account.address;
     },
+    sender: (name, args, draftFrom) => {
+      const from = name === "send_draft" || name === "schedule_draft" ? draftFrom : typeof args.from === "string" ? args.from.trim() : undefined;
+      const matched = from ? ctx.accountManager.byAddress(from) : undefined;
+      const id = [args.emailId, args.draftId].find((value): value is string => typeof value === "string" && value !== "");
+      return (matched ?? (id ? ctx.resolveAccountForEmailId(id).bundle : ctx.primaryBundle)).account.address;
+    },
     subject: async (id) => {
       const { bundle, rest } = ctx.resolveAccountForEmailId(id);
       return (await bundle.imapService.getEmailById(rest)).subject;
     },
-    // The same steps the handlers take (getReplyRecipients, the extra Cc, uniqueAddresses), so the question and a dryRun agree.
+    // The same steps the handlers take (replyRecipients, the extra Cc, uniqueAddresses), so the question and a dryRun agree.
     target: async (name, args) => {
       if (name === "forward_email") {
         return { to: parseEmails(requireAddressList(args, "to")), cc: parseEmails(optionalAddressList(args, "cc")), bcc: parseEmails(optionalAddressList(args, "bcc")) };
       }
       const { bundle, rest } = ctx.resolveAccountForEmailId(requireString(args, "emailId"));
       const detail = await bundle.imapService.getEmailById(rest);
-      const recipients = getReplyRecipients(detail, bundle.config.smtp.username, name === "reply_all_email" || normalizeBoolean(args.replyAll, false), ctx.allAccountAddresses());
+      const recipients = await replyRecipients(bundle.imapService, detail, bundle.config.smtp.username, name === "reply_all_email" || normalizeBoolean(args.replyAll, false), ctx.allAccountAddresses());
       return {
         to: uniqueAddresses(recipients.to),
         cc: uniqueAddresses([...recipients.cc, ...parseEmails(optionalAddressList(args, "cc"))]),
@@ -187,26 +196,39 @@ function approvalLookups(ctx: ReturnType<typeof createToolContext>): ApprovalLoo
         limit,
       };
     },
+    filter: (match, folder) => normalizeBulkMatch(match as BulkMatchCriteria, folder),
     matches: async (name, args) => {
-      const { bundle, paths: [folder] } = ctx.resolveFolderTarget(args, requireString(args, name === "delete_folder" ? "path" : "folder"));
+      const { bundle, paths: [folder] } = ctx.resolveFolderTarget(args, name === "delete_folder" ? requireString(args, "path") : optionalString(args, "folder") ?? "INBOX");
       // Only a folder the index has synced has a count worth showing; an unknown folder is not "0 messages".
       if (!(folder in (await bundle.localIndexService.getSyncCheckpointMap()))) return { subjects: [] };
-      const match: Record<string, unknown> = name === "bulk_delete" && args.match && typeof args.match === "object" ? (args.match as Record<string, unknown>) : {};
-      const text = (value: unknown) => (typeof value === "string" && value ? value : undefined);
-      const flag = (value: unknown) => (value === undefined || value === null ? undefined : normalizeBoolean(value, false));
-      const number = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
-      const found = await bundle.localIndexService.search({
-        folder, limit: 1000, from: text(match.from), subject: text(match.subject), query: text(match.text), dateFrom: text(match.since), dateTo: text(match.before),
-        isRead: flag(match.isRead), isStarred: flag(match.isStarred), sizeLarger: number(match.sizeLarger), sizeSmaller: number(match.sizeSmaller),
-      });
+      // The filter as the handler reads it.
+      const bulk = name === "bulk_move" || name === "bulk_delete" || name === "bulk_update_flags";
+      const criteria = bulk && args.match && typeof args.match === "object" ? normalizeBulkMatch(args.match as BulkMatchCriteria, folder) : {};
+      const found = await bundle.localIndexService.search({ ...criteria, folder, limit: 1000 });
       return { count: found.total, subjects: found.emails.slice(0, 3).map((email) => email.subject) };
     },
     unsubscribe: async (emailId) => {
       const { bundle, rest } = ctx.resolveAccountForEmailId(emailId);
-      const info = extractUnsubscribeInfo(await bundle.imapService.getEmailById(rest));
+      const detail = await bundle.imapService.getEmailById(rest);
+      const info = extractUnsubscribeInfo(detail);
       let host: string | undefined;
       try { host = info.url ? new URL(info.url).host : undefined; } catch { /* not a URL: no host to show */ }
-      return { mailto: info.mailto, host };
+      return { mailto: info.mailto, host, unclear: info.unclear !== undefined, ...(info.mailto ? { ...unsubscribeMail(info), warning: unsubscribeWarning(detail, info.mailto) } : {}) };
+    },
+    imported: async (args) => {
+      const text = optionalString(args, "raw");
+      const encoded = optionalString(args, "rawBase64");
+      if (!text === !encoded) return undefined;
+      const raw = encoded ? Buffer.from(encoded, "base64") : Buffer.from(text as string, "utf8");
+      // Only the header block is parsed: the question needs no more, and a large body must not stall it.
+      const end = raw.indexOf("\r\n\r\n") >= 0 ? raw.indexOf("\r\n\r\n") : raw.indexOf("\n\n");
+      const head = await simpleParser(raw.subarray(0, Math.min(end >= 0 ? end + 4 : raw.length, 65_536)));
+      // The address before the name: a long name must not push the address off the line.
+      const list = (value: typeof head.to) => (Array.isArray(value) ? value : value ? [value] : [])
+        .flatMap((group) => group.value)
+        .map((entry) => (entry.name ? `${entry.address ?? "no address"} (${entry.name})` : entry.address ?? "no address"))
+        .join(", ");
+      return { folder: optionalString(args, "targetFolder") ?? "INBOX", from: list(head.from), to: list(head.to), subject: head.subject, bytes: raw.length };
     },
     invite: async (emailId) => {
       const { bundle, rest } = ctx.resolveAccountForEmailId(emailId);
@@ -215,7 +237,7 @@ function approvalLookups(ctx: ReturnType<typeof createToolContext>): ApprovalLoo
         const content = await bundle.imapService.getAttachmentContent(rest, attachment.id as string, { includeBase64: true });
         try {
           const invite = parseInvite(Buffer.from(content.base64 ?? "", "base64").toString("utf8"));
-          return { organizer: invite.organizer.address, summary: invite.summary };
+          return { organizer: invite.organizer.address, summary: invite.summary, mismatch: organizerIsNotSender(invite.organizer.address, detail.from) };
         } catch { /* the next attachment */ }
       }
       return undefined;
@@ -407,7 +429,8 @@ export function createServer(
     };
   });
 
-  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+  server.setRequestHandler(ReadResourceRequestSchema, async (request) => scanResourceResult(ctx.taint, await readResource(request)));
+  async function readResource(request: { params: { uri: string } }): Promise<{ contents: Array<{ uri: string; mimeType?: string; text?: string; blob?: string }> }> {
     const target = parseResourceUri(request.params.uri);
 
     switch (target.kind) {
@@ -503,7 +526,7 @@ export function createServer(
         };
       }
     }
-  });
+  }
 
   // Only protonmail://events can be subscribed to. Nothing is listened to or sent until a client does.
   const eventsNotifier = new EventsNotifier(accountManager.all(), (uri) => server.sendResourceUpdated({ uri }), options.eventNotifications);
@@ -520,7 +543,7 @@ export function createServer(
 
   server.setRequestHandler(CallToolRequestSchema, withIgnoredArgumentsNote(withRiskScan(ctx.taint, async (request) => {
     const name = request.params.name;
-    const args = asObject(request.params.arguments);
+    let args = asObject(request.params.arguments);
     logger.debug("Handling tool call", "MCPServer", { name, argKeys: Object.keys(args || {}) });
 
     try {
@@ -528,19 +551,28 @@ export function createServer(
       if (!isToolListed(name)) {
         throw new McpError(ErrorCode.MethodNotFound, `Tool "${name}" is not available: PROTONMAIL_TOOLSET=${resolveToolset()} does not expose it. Set PROTONMAIL_TOOLSET=full to call it.`);
       }
+      args = parseToolArguments(name, args);
       // PROTONMAIL_DELEGATION=on: a grant that covers every recipient of this send stands in for the person's answer.
       const delegated = await ctx.delegation.approve(name, args, { declared: declaredArguments(name), approval: config.runtime.approval ?? "off", canElicit: clientCanElicit(server) });
       // PROTONMAIL_APPROVAL: the person is asked through the client, and `confirmed` from the model counts for nothing.
       if (!delegated) {
-        await applyApprovalPolicy({
-          mode: config.runtime.approval ?? "off",
-          server,
-          name,
-          args,
-          declared: declaredArguments(name),
-          lookups: approvalLookups(ctx),
-          timeoutSeconds: config.runtime.approvalTimeoutSeconds,
-        });
+        try {
+          await applyApprovalPolicy({
+            mode: config.runtime.approval ?? "off",
+            server,
+            name,
+            args,
+            declared: declaredArguments(name),
+            lookups: approvalLookups(ctx),
+            timeoutSeconds: config.runtime.approvalTimeoutSeconds,
+          });
+        } catch (error) {
+          // A refused approval is part of the record too; withAudit writes it and rethrows the same error.
+          if (error instanceof McpError && error.message.includes("Not approved:")) {
+            await withAudit(auditService, name, args, () => Promise.reject(error));
+          }
+          throw error;
+        }
       }
       // After a high-risk message was read, tools that reach outside ask for an explicit confirmation, whatever the
       // confirmation setting says; a preview or a switch-off changes nothing and passes.
@@ -743,7 +775,7 @@ export function createServer(
       }
       // A recipient that is not an address: the one shared place where suggestions are added, for every tool that takes one.
       if (error instanceof InvalidRecipientError) {
-        return failed(error.message + (await recipientHint(ctx, args, error.invalid)));
+        return failed(error.message + (await recipientHint(ctx, asObject(request.params.arguments), error.invalid)));
       }
       logger.error("Tool call failed", "MCPServer", { name, error });
       if (isLikelyAuthenticationError(error)) {

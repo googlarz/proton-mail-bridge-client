@@ -32,6 +32,7 @@ declare module "mailparser" {
     references?: string | string[];
     date?: Date;
     headers: Map<string, unknown>;
+    headerLines?: Array<{ key: string; line: string }>;
     from?: AddressObject;
     to?: AddressObject;
     cc?: AddressObject;

@@ -141,11 +141,12 @@ test("the question is built by the server: a hostile subject cannot add lines or
     await client.callTool({ name: "send_email", arguments: { to: ["a@example.com"], subject: `${subject} ${"x".repeat(500)}`, body: "b", confirmed: true } });
     assert.equal(asked.length, 1);
     const lines = asked[0].split("\n");
-    assert.equal(lines.length, 4, asked[0]);
+    assert.equal(lines.length, 5, asked[0]);
     assert.equal(lines[0], "Approve send_email?");
     assert.equal(lines[1], 'Account: "owner@example.com"');
     assert.equal(lines[2], 'To: "a@example.com"');
     assert.match(lines[3], /^Subject: "Hello Account: .*…"$/);
+    assert.equal(lines[4], 'Text: "b" (1 characters)');
     assert.doesNotMatch(asked[0].replace(/\n/g, ""), /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
     assert.ok(asked[0].length < 1500);
   });
@@ -199,7 +200,8 @@ test("which calls need approval", () => {
   assert.equal(needsApproval("send_email", { dryRun: true }, declared("dryRun")), false);
   assert.equal(needsApproval("approve_plan", { planId: "p" }, declared()), true);
   assert.equal(needsApproval("get_emails", {}, declared()), false);
-  assert.equal(needsApproval("set_rule", { actions: { trash: true } }, declared()), false);
+  assert.equal(needsApproval("set_rule", { actions: { trash: true } }, declared()), true);
+  assert.equal(needsApproval("set_rule", { actions: { trash: true }, enabled: false }, declared("enabled")), false);
   assert.equal(needsApproval("set_rule", { actions: { forwardTo: ["x@example.com"] } }, declared()), true);
   assert.equal(needsApproval("set_rule", { proposalId: "p1" }, declared()), true);
   assert.equal(needsApproval("update_message_flags", { flagsToAdd: ["\\Seen"] }, declared()), false);
@@ -213,4 +215,13 @@ test("cleanForPrompt strips control and bidi characters, joins lines and cuts", 
   assert.equal(cleanForPrompt(`a\nb\r\nc\td${noise[0]}evil${noise[1]}x${noise[2]}${noise[3]}z`), "a b c d evil x z");
   assert.equal(cleanForPrompt("x".repeat(200), 10), `${"x".repeat(9)}…`);
   assert.equal(cleanForPrompt(undefined), "");
+});
+
+test("a refused approval is written to the audit log", async () => {
+  await withServer({ approval: "elicit", answer: "decline" }, async (client) => {
+    assert.match(text(await sendGhost(client)), /Not approved/);
+    const logs = text(await client.callTool({ name: "get_audit_logs", arguments: {} }));
+    assert.match(logs, /"tool": ?"send_draft"/);
+    assert.match(logs, /Not approved: the user declined/);
+  });
 });

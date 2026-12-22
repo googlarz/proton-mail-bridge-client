@@ -4,6 +4,38 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [2.25.0] — 2026-12-22
+
+### Security
+
+- **Tool arguments are checked against the declared schema before anything reads them**, so the approval question, the gates and the call see the same values. Undeclared arguments are dropped, wrong types refused, and a `null` counts as not given unless the schema allows it. A `\Deleted` flag in any case or with spaces around it is gated like the plain one.
+- **Approval questions** name the sending account, every recipient, Reply-To, From name, the start of the text, move targets, counts, every autoresponder rule and every `approve_plan` change.
+- `unsubscribe_sender` shows what it will mail and warns when the address is at another domain. A subject or text that tries to steer an AI needs `confirmed: true` and holds the session.
+- `respond_to_invite` no longer signs with the name from the invitation, and warns about an organiser at another domain.
+- Scheduled brief and digest output is owner-only (reinstall an existing job), `brief --notify` keeps senders and subjects out of process arguments, and the PDF browser and OCR command no longer inherit the server's environment.
+- A failing password command no longer echoes the command or its stderr; `.gitignore` and `.dockerignore` exclude `secrets/`, `.env*` and `.claude`; the CLI restricts the data directory to 0700.
+- `attachmentPaths` refuses a file with more than one hard link, which could be a file from outside the attachment folder under a second name.
+- `unsubscribe_sender` sends only when `List-Unsubscribe` reads as one clean `mailto` address; otherwise nothing is sent and the header is returned to act on by hand.
+
+### Changed behaviour
+
+- `rename_folder`, `rename_label`, `import_email` and a `set_rule` that archives or moves need the `move` action, so `PROTONMAIL_MODE=drafts` refuses them. A folder cannot be renamed to or under a system folder.
+- `import_email` asks for `confirmed: true` after a high-risk message was read and is put to you under `PROTONMAIL_APPROVAL`; `set_rule` asks there for every rule that is not switched off.
+- A reply to mail with your own address in From treats it as sent by you only when it is in Sent (also when opened from All Mail or a label) or passed DMARC, so a forged From cannot pick the recipients.
+- The autoresponder skips mail that failed authentication, bounces and mail marked `Precedence: auto_reply`, `X-Autoreply` or `X-Loop`; it treats `+tag` addresses as one sender and removes links from the subject and name it repeats. Forwarding rules skip mail that failed authentication.
+- Mail placed by `import_email` never triggers the autoresponder, a rule or a new-mail event.
+- Saving an attachment into a folder never replaces a file (" (1)" is added); saved names lose bidirectional overrides and a leading dot.
+- Errors and `resources/read` results are checked for instructions to an AI like other results.
+- The audit log records declared arguments only, caps each entry, and now records refused approvals, `clear_index` and `clear_cache`.
+
+### Fixed
+
+- A message that cannot be parsed no longer stops indexing and listing.
+- HTML that is slow to convert no longer blocks the server, and a long run of brackets no longer slows link shortening.
+- Instructions to an AI are found across single line breaks and in invisible Unicode tag characters; every Reply-To address is checked.
+- A FIFO in place of a lock or state file no longer hangs the server.
+- `schedule --system systemd` printed `${job}` literally in its on and off commands.
+
 ## [2.24.2] — 2026-12-22
 
 ### Fixed

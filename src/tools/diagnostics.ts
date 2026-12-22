@@ -11,6 +11,7 @@ import { healthProblems } from "../utils/health.js";
 import { embeddingsFor } from "../services/embedding-service.js";
 import { fileURLToPath } from "node:url";
 import { createTextResult } from "./results.js";
+import { withAudit } from "./audit.js";
 import { CERTIFICATE_HINT, tlsModeFor } from "../utils/tls.js";
 import type { ToolContext } from "./context.js";
 import type { ToolResult } from "./results.js";
@@ -399,19 +400,18 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
       // Zero policy gate: this mutates local cache state, but nothing here
       // ever checked read-only mode.
       ensureMailboxWriteAllowed(config.runtime);
-      analyticsService.clearCache();
-      return createTextResult({
-        clearedAt: new Date().toISOString(),
-        ...imapService.clearCache(),
-      });
+      return createTextResult(await withAudit(auditService, name, args, async () => {
+        analyticsService.clearCache();
+        return { clearedAt: new Date().toISOString(), ...imapService.clearCache() };
+      }));
 
     case "clear_index":
       // Zero policy gate — same gap as clear_cache, see its comment.
       ensureMailboxWriteAllowed(config.runtime);
-      return createTextResult({
+      return createTextResult(await withAudit(auditService, name, args, async () => ({
         clearedAt: new Date().toISOString(),
         ...(await localIndexService.clear()),
-      });
+      })));
 
     case "get_logs":
     {

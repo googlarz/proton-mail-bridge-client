@@ -1,3 +1,5 @@
+import { posix } from "node:path";
+
 // Definitions for running `digest` (or `brief`) every day from the operating system's own scheduler. This only builds text: the
 // `schedule` command prints it, with the commands to switch it on, and installs nothing by itself.
 
@@ -60,6 +62,9 @@ export function buildSchedule(options: ScheduleOptions): ScheduleOutput {
   const LABEL = `com.proton-mail-bridge-client.${job}`;
   const time = `${pad(hour)}:${pad(minute)}`;
 
+  // The scheduler opens the output file itself and does not create its directory.
+  const makeOutputDir = `mkdir -p -m 700 ${shellQuote(posix.dirname(output))}`;
+
   if (system === "launchd") {
     const path = `~/Library/LaunchAgents/${LABEL}.plist`;
     const content = `<?xml version="1.0" encoding="UTF-8"?>
@@ -83,6 +88,7 @@ export function buildSchedule(options: ScheduleOptions): ScheduleOutput {
     <key>Hour</key><integer>${hour}</integer>
     <key>Minute</key><integer>${minute}</integer>
   </dict>
+  <key>Umask</key><integer>63</integer>
   <key>StandardOutPath</key><string>${xml(output)}</string>
   <key>StandardErrorPath</key><string>${xml(output)}</string>
 </dict>
@@ -91,7 +97,7 @@ export function buildSchedule(options: ScheduleOptions): ScheduleOutput {
     return {
       file: { path, content },
       body: `A launchd job that writes the ${job} to ${output} every day at ${time}.`,
-      enable: [`launchctl bootstrap gui/$(id -u) ${path}`],
+      enable: [makeOutputDir, `launchctl bootstrap gui/$(id -u) ${path}`],
       disable: [`launchctl bootout gui/$(id -u)/${LABEL}`, `rm ${path}`],
     };
   }
@@ -103,6 +109,7 @@ Description=Proton Mail ${job}
 
 [Service]
 Type=oneshot
+UMask=0077
 Environment=PROTONMAIL_USERNAME=${username}
 Environment=PROTONMAIL_PASSWORD_FILE=${passwordFile}
 ExecStart=${node} ${script} ${jobArgs.join(" ")}
@@ -122,18 +129,18 @@ WantedBy=timers.target
     return {
       file: { path: `${dir}/proton-mail-${job}.timer`, content: timer },
       body: `A systemd user timer (proton-mail-${job}.timer, shown below) that runs this service every day at ${time}.\nAlso create ${dir}/proton-mail-${job}.service:\n\n${service}`,
-      enable: ["systemctl --user daemon-reload", "systemctl --user enable --now proton-mail-${job}.timer"],
-      disable: ["systemctl --user disable --now proton-mail-${job}.timer"],
+      enable: [makeOutputDir, "systemctl --user daemon-reload", `systemctl --user enable --now proton-mail-${job}.timer`],
+      disable: [`systemctl --user disable --now proton-mail-${job}.timer`],
     };
   }
 
   if (system === "cron") {
     const line =
-      `${minute} ${hour} * * * PROTONMAIL_USERNAME=${shellQuote(username)} PROTONMAIL_PASSWORD_FILE=${shellQuote(passwordFile)} ` +
+      `${minute} ${hour} * * * umask 077; PROTONMAIL_USERNAME=${shellQuote(username)} PROTONMAIL_PASSWORD_FILE=${shellQuote(passwordFile)} ` +
       `${shellQuote(node)} ${shellQuote(script)} ${jobArgs.join(" ")} >> ${shellQuote(output)} 2>&1`;
     return {
       body: `A crontab line that appends the ${job} to ${output} every day at ${time}:\n\n${line}`,
-      enable: ["crontab -e   # add the line above"],
+      enable: [makeOutputDir, "crontab -e   # add the line above"],
       disable: ["crontab -e   # remove the line"],
     };
   }

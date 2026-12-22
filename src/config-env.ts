@@ -41,6 +41,17 @@ export const ALL_EMAIL_ACTIONS: EmailAction[] = [
   "delete",
 ];
 
+// execSync's own error repeats the whole command line and its stderr, either of which can hold a secret: only the
+// variable name and the exit status are reported.
+function runSecretCommand(command: string, variable: string): string {
+  try {
+    return execSync(command, { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] });
+  } catch (error) {
+    const failure = error as { status?: number | null; signal?: string | null; code?: string };
+    throw new Error(`${variable} failed (${typeof failure.status === "number" ? `exit code ${failure.status}` : (failure.signal ?? failure.code ?? "error")}).`);
+  }
+}
+
 export function readEnvValue(name: string): string | undefined {
   const direct = process.env[name]?.trim();
   if (direct) {
@@ -50,7 +61,7 @@ export function readEnvValue(name: string): string | undefined {
   const command = process.env[`${name}_COMMAND`]?.trim();
   if (command) {
     // The platform shell: /bin/sh on macOS and Linux (as before), cmd.exe on Windows, which has no /bin/sh.
-    return execSync(command, { encoding: "utf-8" }).trim();
+    return runSecretCommand(command, `${name}_COMMAND`).trim();
   }
 
   const filePath = process.env[`${name}_FILE`]?.trim();
@@ -341,7 +352,7 @@ export function readAccountPassword(value: Record<string, unknown>, index: numbe
   let password = inline;
   try {
     if (file) password = readFileSync(file, "utf8").trim();
-    else if (command) password = execSync(command, { encoding: "utf-8" }).trim();
+    else if (command) password = runSecretCommand(command, "passwordCommand").trim();
   } catch (error) {
     throw new Error(`${where}: could not read the password from ${file ? "passwordFile" : "passwordCommand"}: ${error instanceof Error ? error.message : String(error)}`);
   }

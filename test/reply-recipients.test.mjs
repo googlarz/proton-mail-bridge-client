@@ -2,10 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { getReplyRecipients } from "../dist/index.js";
 
-function detailWithFrom(fromAddresses, { to = [], cc = [], replyTo = [] } = {}) {
+function detailWithFrom(fromAddresses, { to = [], cc = [], replyTo = [], folder = "INBOX" } = {}) {
   return {
     id: "INBOX::1",
-    folder: "INBOX",
+    folder,
     uid: 1,
     seq: 1,
     subject: "Test",
@@ -47,7 +47,7 @@ test("getReplyRecipients replyAll still excludes the owner from cc when self-add
 });
 
 test("getReplyRecipients on a message the owner SENT replies to the original To, not to self", () => {
-  const detail = detailWithFrom(["owner@example.com"], { to: ["alice@example.com"], cc: ["bob@example.com"] });
+  const detail = detailWithFrom(["owner@example.com"], { to: ["alice@example.com"], cc: ["bob@example.com"], folder: "Sent" });
   const single = getReplyRecipients(detail, "owner@example.com", false);
   assert.deepEqual(single.to, ["alice@example.com"]);
   assert.deepEqual(single.cc, []);
@@ -57,14 +57,14 @@ test("getReplyRecipients on a message the owner SENT replies to the original To,
 });
 
 test("getReplyRecipients treats a +tag alias of the owner as self on a sent message", () => {
-  const detail = detailWithFrom(["owner+news@example.com"], { to: ["alice@example.com", "owner@example.com"] });
+  const detail = detailWithFrom(["owner+news@example.com"], { to: ["alice@example.com", "owner@example.com"], folder: "Sent" });
   const recipients = getReplyRecipients(detail, "owner@example.com", true);
   assert.deepEqual(recipients.to, ["alice@example.com"]);
   assert.deepEqual(recipients.cc, []);
 });
 
 test("getReplyRecipients treats other configured accounts as self", () => {
-  const detail = detailWithFrom(["work@example.com"], { to: ["alice@example.com", "owner@example.com"] });
+  const detail = detailWithFrom(["work@example.com"], { to: ["alice@example.com", "owner@example.com"], folder: "Sent" });
   const recipients = getReplyRecipients(detail, "owner@example.com", true, ["work@example.com", "owner@example.com"]);
   assert.deepEqual(recipients.to, ["alice@example.com"]);
   assert.deepEqual(recipients.cc, []);
@@ -78,6 +78,7 @@ test("getReplyRecipients keeps replying to self for a note-to-self even with oth
 
 test("a reply to a message we sent ignores our own Reply-To and goes to the original recipients", () => {
   const detail = {
+    folder: "Sent",
     from: [{ address: "me@example.com" }],
     replyTo: [{ address: "alias@elsewhere.test" }],
     to: [{ address: "bob@example.org" }],

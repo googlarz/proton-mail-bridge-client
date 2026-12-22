@@ -1,7 +1,9 @@
-import { type ParsedInvite, parseInvite, InviteError, findMyAttendee, buildInviteReply } from "../utils/ical-reply.js";
+import { type ParsedInvite, parseInvite, InviteError, findMyAttendee, buildInviteReply, organizerIsNotSender } from "../utils/ical-reply.js";
+import { cleanContactText } from "../utils/contact-text.js";
+import { assessMail } from "../utils/mail-security.js";
 import { emailSource } from "./resources.js";
 import { applySignature } from "../services/smtp-service.js";
-import { extractUnsubscribeInfo, getReplyRecipients, uniqueAddresses, buildReplyHtml, buildReplyText, prefixedSubject, replyReferences, buildForwardHtml, buildForwardText } from "./compose.js";
+import { extractUnsubscribeInfo, unsubscribeMail, unsubscribeWarning, replyRecipients, uniqueAddresses, buildReplyHtml, buildReplyText, prefixedSubject, replyReferences, buildForwardHtml, buildForwardText } from "./compose.js";
 import { dryRunSendResult, redactQueueRecordAttachments } from "./drafts-support.js";
 import { sortByDateDesc } from "./merge.js";
 import { verifySentCopy } from "./actions.js";
@@ -20,11 +22,6 @@ import type { ToolResult } from "./results.js";
 // Sending mail: new messages, replies, forwards, answering an invitation, unsubscribing, the test mail, and cancelling or listing scheduled sends.
 
 // Triage and statistics tools cover every configured account unless told which one.
-// Calendar providers that route replies through their own gateway: the organizer in an iCloud invitation is an
-// address at Apple's iMIP relay, while the message comes from noreply@email.apple.com. A reply to such an address
-// goes to the provider itself, so the organizer/sender mismatch warning is not raised for it.
-const CALENDAR_RELAY_DOMAINS = new Set(["imip.me.com"]);
-
 export async function handleSendingTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
   const { config, accountManager, primaryBundle, smtpService, imapService, auditService, selectedBundles, allAccountAddresses, resolveAccountForEmailId, prefixedIdFor, resolveAccountForQueueId, responseSlug, resolveUndoWindowSeconds, queueUndoSend } = ctx;
   switch (name) {
@@ -217,6 +214,12 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       const detail = await bundle.imapService.getEmailById(emailId);
       const info = extractUnsubscribeInfo(detail);
       if (!info.mailto) {
+        if (info.unclear !== undefined) {
+          throw new McpError(
+            ErrorCode.InvalidParams,
+            `Nothing was sent: this message's List-Unsubscribe header is not one clean mailto address, so no address is taken from it. If you trust the sender, unsubscribe by hand. The header, as written (untrusted): ${JSON.stringify(info.unclear)}`,
+          );
+        }
         if (info.url) {
           throw new McpError(
             ErrorCode.InvalidParams,
@@ -226,7 +229,20 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
         throw new McpError(ErrorCode.InvalidParams, "This message has no List-Unsubscribe header — nothing to unsubscribe from.");
       }
 
-      ensureDestructiveConfirmed(config.runtime, normalizeBoolean(args.confirmed, false), `Send unsubscribe email to ${info.mailto} for message "${detail.subject}"`);
+      const mail = unsubscribeMail(info);
+      const warning = unsubscribeWarning(detail, info.mailto);
+      // The header's subject and text reach us percent-encoded, so reading the message need not have scanned them: check
+      // what would be mailed, before it is, and hold the session as after any hostile message.
+      const risk = assessMail({ from: [], subject: mail.subject, text: mail.body });
+      if (risk.level === "high") {
+        ctx.taint.mark(prefixedIdFor(bundle, detail.id), risk);
+        if (!normalizeBoolean(args.confirmed, false)) {
+          throw new McpError(ErrorCode.InvalidRequest, `Confirmation required: the unsubscribe mail this message asks for looks like an attempt to steer an AI: ${risk.reasons.join(" ")} Ask the user, then call unsubscribe_sender again with confirmed: true.`);
+        }
+      }
+      // Everything quoted here comes from the message: one clean line each.
+      const shown = (value: string, max: number) => JSON.stringify(cleanContactText(value, max));
+      ensureDestructiveConfirmed(config.runtime, normalizeBoolean(args.confirmed, false), `Send unsubscribe email to ${info.mailto} with subject ${shown(mail.subject, 200)} and body ${shown(mail.body, 2000)} for message ${shown(detail.subject, 200)}.${warning ? ` Warning: ${warning}` : ""}`);
       ensureSendAllowed(config.runtime);
       // info.mailto comes from an untrusted inbound header — subject to the
       // same outbound restriction as every other send path.
@@ -235,8 +251,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       const result = await withAudit(bundle.auditService, name, args, () =>
         bundle.smtpService.sendEmail({
           to: [info.mailto as string],
-          subject: info.mailtoSubject ?? "unsubscribe",
-          body: info.mailtoBody ?? "unsubscribe",
+          ...mail,
           isHtml: false,
         }),
       );
@@ -244,6 +259,8 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       return createTextResult({
         emailId: prefixedIdFor(bundle, detail.id),
         unsubscribedVia: info.mailto,
+        ...mail,
+        ...(warning ? { warning } : {}),
         messageId: result.messageId,
         accepted: result.accepted,
         rejected: result.rejected,
@@ -307,7 +324,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       const attachments = await collectAttachments(args, config);
       const extraCc = parseEmails(optionalAddressList(args, "cc"));
       const extraBcc = parseEmails(optionalAddressList(args, "bcc"));
-      const recipients = getReplyRecipients(detail, readBundleReply.config.smtp.username, replyAll, allAccountAddresses());
+      const recipients = await replyRecipients(readBundleReply.imapService, detail, readBundleReply.config.smtp.username, replyAll, allAccountAddresses());
       const cc = uniqueAddresses([...recipients.cc, ...extraCc]);
       const to = uniqueAddresses(recipients.to);
 
@@ -414,7 +431,7 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       const attachmentsRa = await collectAttachments(args, config);
       const extraCcRa = parseEmails(optionalAddressList(args, "cc"));
       const extraBccRa = parseEmails(optionalAddressList(args, "bcc"));
-      const recipientsRa = getReplyRecipients(detailRa, readBundleRa.config.smtp.username, true, allAccountAddresses());
+      const recipientsRa = await replyRecipients(readBundleRa.imapService, detailRa, readBundleRa.config.smtp.username, true, allAccountAddresses());
       const ccRa = uniqueAddresses([...recipientsRa.cc, ...extraCcRa]);
       const toRa = uniqueAddresses(recipientsRa.to);
 
@@ -536,18 +553,17 @@ export async function handleSendingTool(name: string, args: Record<string, unkno
       // Never another account: a hostile invitation could otherwise make a different mailbox answer it.
       const inviteSendBundle = inviteBundle;
       const answeringAs = inviteSendBundle.config.smtp.username;
+      // No attendeeName: the invitation's CN for us is whatever its sender wrote and would go out as our own words, and
+      // no display name is configured for an account. The answer names the account's address.
       const inviteReply = buildInviteReply(invite, {
         attendeeAddress: answeringAs,
-        attendeeName: myAttendee?.name,
         response: responseArg,
         comment: inviteComment,
       });
       const inviteTo = [inviteReply.to];
       ensureValidEmails(inviteTo, "to");
       ensureOutboundRecipientsAllowed(config.runtime, inviteSendBundle.config.smtp.username, inviteTo);
-      const senderDomains = (inviteDetail.from ?? []).map((entry) => (entry.address ?? "").split("@").pop()?.toLowerCase());
-      const organizerDomain = invite.organizer.address.split("@").pop()?.toLowerCase();
-      const organizerMismatch = !senderDomains.includes(organizerDomain) && !CALENDAR_RELAY_DOMAINS.has(organizerDomain ?? "");
+      const organizerMismatch = organizerIsNotSender(invite.organizer.address, inviteDetail.from);
       const inviteSummary = {
         event: invite.summary ?? "(no title)",
         ...(organizerMismatch

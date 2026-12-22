@@ -80,7 +80,7 @@ test("import_email refuses a message larger than the limit", async () => {
   const { server, imapService } = createServer({
     smtp, imap, dataDir, debug: false, cacheEnabled: true, analyticsEnabled: true, autoSync: false, syncInterval: 5,
     accounts: [{ address: "owner@example.com", slug: "owner-example-com", imap, smtp, dataDir }],
-    runtime: { readOnly: false, allowSend: true, allowRemoteDraftSync: true, allowedActions: [], startupSync: false, autoSyncFolder: "INBOX", autoSyncFull: false,
+    runtime: { readOnly: false, allowSend: true, allowRemoteDraftSync: true, allowedActions: ["move"], startupSync: false, autoSyncFolder: "INBOX", autoSyncFull: false,
       autoSyncLimitPerFolder: 25, idleWatchEnabled: false, idleMaxSeconds: 30, confirmDestructive: false, allowEmptyFolder: false, restrictOutboundToSelf: false,
       maxInlineBytes: 40960, opDelayMs: 0, sendDelaySeconds: 0 },
   }, { startBackgroundSync: false });

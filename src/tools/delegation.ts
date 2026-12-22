@@ -10,7 +10,7 @@ import { type MailTaint, isGatedAction } from "../utils/mail-security.js";
 import { hasAttachmentPaths } from "../utils/attachment-files.js";
 import { optionalAddressList, optionalString } from "./args.js";
 import { sanitizeAuditValue } from "./audit.js";
-import { getReplyRecipients, uniqueAddresses } from "./compose.js";
+import { replyRecipients, uniqueAddresses } from "./compose.js";
 import { type ToolResult, createTextResult } from "./results.js";
 import type { ToolContext } from "./context.js";
 
@@ -136,7 +136,7 @@ export class Delegation {
         const { bundle: read, rest } = this.deps.resolveAccountForEmailId(emailId);
         const detail = await read.imapService.getEmailById(rest);
         const replyAll = name === "reply_all_email" || normalizeBoolean(args.replyAll, false);
-        const base = getReplyRecipients(detail, read.config.smtp.username, replyAll, this.deps.allAccountAddresses());
+        const base = await replyRecipients(read.imapService, detail, read.config.smtp.username, replyAll, this.deps.allAccountAddresses());
         const sending = sendingAs(optionalString(args, "from"), read);
         // A reply may quote the original: only a message of the grant's own account may be answered under it.
         if (sending.account.slug !== read.account.slug) return undefined;

@@ -27,7 +27,7 @@ async function withServer(addresses, fn) {
   const config = {
     smtp: accounts[0].smtp, imap: accounts[0].imap, dataDir: dirs[0], debug: false, cacheEnabled: true,
     analyticsEnabled: true, autoSync: false, syncInterval: 5,
-    runtime: { readOnly: false, allowSend: true, allowRemoteDraftSync: true, allowedActions: ["delete"], startupSync: false,
+    runtime: { readOnly: false, allowSend: true, allowRemoteDraftSync: true, allowedActions: ["delete", "move"], startupSync: false,
       autoSyncFolder: "INBOX", autoSyncFull: false, autoSyncLimitPerFolder: 25, idleWatchEnabled: false, idleMaxSeconds: 30,
       confirmDestructive: false, allowEmptyFolder: true, restrictOutboundToSelf: false, maxInlineBytes: 40960, opDelayMs: 0 },
     accounts,

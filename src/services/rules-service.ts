@@ -186,7 +186,8 @@ export function planChanges(
       if (rule.actions.forwardTo?.length) {
         const since = rule.forwardingActivatedAt ?? rule.activatedAt;
         const fresh = since && Date.parse(email.internalDate ?? "") >= Date.parse(since);
-        if (fresh && (rule.when.automated === true || email.isAutomated === false)) {
+        // Mail that failed authentication is not forwarded: it would go on in this account's name.
+        if (fresh && !email.authFailed && (rule.when.automated === true || email.isAutomated === false)) {
           change.forwardTo.push({ to: rule.actions.forwardTo, note: rule.actions.forwardNote, ruleId: rule.id });
         }
       }

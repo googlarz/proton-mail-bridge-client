@@ -16,9 +16,10 @@ function recordingAudit() {
   return { entries, record: async (entry) => { entries.push(entry); } };
 }
 
+// A name that is no tool, so every key is kept and its redaction is what is under test.
 const run = async (input, result = { ok: true }) => {
   const audit = recordingAudit();
-  await withAudit(audit, "send_email", input, async () => result);
+  await withAudit(audit, "some_operation", input, async () => result);
   return audit.entries[0];
 };
 

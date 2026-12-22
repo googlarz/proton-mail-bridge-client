@@ -12,6 +12,9 @@ const MAX_AUDIT_BYTES = 5 * 1024 * 1024;
 const MAX_AUDIT_LINES = 10000;
 const MAX_HEAD_BYTES = 64 * 1024;
 const GENESIS_HASH = "0".repeat(64);
+// Per entry: without a cap, a few calls with huge arguments or results rotate all earlier history away.
+const MAX_FIELD_BYTES = 2048;
+const MAX_ERROR_CHARS = 1000;
 
 export type AuditBreakReason = "edited" | "deleted" | "reordered" | "head-unreadable";
 
@@ -31,6 +34,30 @@ export interface AuditVerification {
 type AuditWarning = { reason: AuditBreakReason; brokenSeq: number };
 type ChainHead = { seq: number; hash: string; warning?: AuditWarning };
 type RecordedHead = ChainHead | "invalid" | "unreadable" | undefined;
+
+function shrink(value: unknown, items: number, chars: number): unknown {
+  if (typeof value === "string") return value.length > chars ? `${value.slice(0, chars)}[+${value.length - chars} chars]` : value;
+  if (Array.isArray(value)) {
+    const kept = value.slice(0, items).map((item) => shrink(item, items, chars));
+    return value.length > items ? [...kept, `[+${value.length - items} more]`] : kept;
+  }
+  if (!value || typeof value !== "object") return value;
+  const entries = Object.entries(value);
+  const keys = Math.max(items, 12);
+  const kept = entries.slice(0, keys).map(([key, entry]) => [key.slice(0, chars), shrink(entry, items, chars)]);
+  return Object.fromEntries(entries.length > keys ? [...kept, ["truncatedKeys", entries.length - keys]] : kept);
+}
+
+function capField(value: unknown): unknown {
+  const json = JSON.stringify(value);
+  if (json === undefined || Buffer.byteLength(json) <= MAX_FIELD_BYTES) return value;
+  const parsed: unknown = JSON.parse(json);
+  for (const [items, chars] of [[20, 120], [5, 80], [1, 40]]) {
+    const smaller = shrink(parsed, items, chars);
+    if (Buffer.byteLength(JSON.stringify(smaller)) <= MAX_FIELD_BYTES) return smaller;
+  }
+  return { truncated: true, bytes: Buffer.byteLength(json) };
+}
 
 // Key order is not stable across writers, so the hash covers keys sorted at every level. The value goes through a
 // JSON round trip first so it hashes exactly what is read back from disk (undefined dropped, Dates as strings).
@@ -134,8 +161,10 @@ export class AuditService {
     const persistedEntry: AuditEntry = {
       ...fields,
       durationMs: entry.durationMs ?? 0,
-      error: entry.error ? this.scrubError(entry.error) : entry.error,
+      error: entry.error ? this.scrubError(entry.error).slice(0, MAX_ERROR_CHARS) : entry.error,
     };
+    if (persistedEntry.input !== undefined) persistedEntry.input = capField(persistedEntry.input) as AuditEntry["input"];
+    if (persistedEntry.result !== undefined) persistedEntry.result = capField(persistedEntry.result) as AuditEntry["result"];
     // The file lock keeps a second server process on the same dataDir from reading the same head and
     // forking the chain; the in-process chain only saves this process from polling its own lock file.
     await this.withRotateLock(() =>

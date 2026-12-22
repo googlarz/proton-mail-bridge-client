@@ -123,6 +123,8 @@ export type AutoresponderSkipReason =
   | "no-sender"
   | "own-address"
   | "no-reply-sender"
+  | "failed-auth"
+  | "bounce"
   | "not-addressed-to-us"
   | "already-handled"
   | "replied-recently"
@@ -135,7 +137,7 @@ export type AutoresponderSkipReason =
 
 // Skips that will not change on a later sync: the message is marked dealt with, so it is neither judged nor logged again.
 const PERMANENT_SKIPS = new Set<string>([
-  "not-human", "no-sender", "own-address", "no-reply-sender", "not-addressed-to-us", "replied-recently",
+  "not-human", "no-sender", "own-address", "no-reply-sender", "not-addressed-to-us", "replied-recently", "failed-auth", "bounce",
   "rule-skip", "answered-already", "no-text", "cannot-send-or-draft",
 ]);
 
@@ -199,6 +201,14 @@ export interface AutoresponderChecks {
   ignoreActivation?: boolean;
 }
 
+/** An address in lower case without its +tag: "a+x@b" and "a@b" are one mailbox. */
+function mailbox(address: string): string {
+  const lower = address.trim().toLowerCase();
+  const at = lower.lastIndexOf("@");
+  const plus = lower.indexOf("+");
+  return plus > 0 && plus < at ? lower.slice(0, plus) + lower.slice(at) : lower;
+}
+
 /** Why a message must not get a reply, or undefined when it may. Pure: nothing is recorded here. */
 export function skipReason(
   email: EmailSummary,
@@ -223,12 +233,15 @@ export function skipReason(
   const sender = email.from[0]?.address?.trim().toLowerCase();
   if (!sender?.includes("@")) return "no-sender";
   const own = new Set(ownAddresses.map((address) => address.trim().toLowerCase()));
-  if (own.has(sender)) return "own-address";
+  if (ownAddresses.some((address) => mailbox(address) === mailbox(sender))) return "own-address";
   if (NO_REPLY_SENDER.test(sender)) return "no-reply-sender";
+  // A bounce has no one to answer, and a forged From would send the reply to a stranger (backscatter).
+  if (email.nullReturnPath) return "bounce";
+  if (email.authFailed) return "failed-auth";
   const direct = [...email.to, ...email.cc].some((entry) => entry.address && own.has(entry.address.trim().toLowerCase()));
   const delivered = email.deliveredTo ? own.has(email.deliveredTo.trim().toLowerCase()) : false;
   if (!direct && !delivered) return "not-addressed-to-us";
-  const last = state.replies[sender];
+  const last = state.replies[mailbox(sender)] ?? state.replies[sender];
   if (last && now - Date.parse(last) < rule.replyEveryDays * 24 * 60 * 60 * 1000) return "replied-recently";
   if (usedToday(state.daily, now, rule.timezone) >= (rule.dailyLimit ?? AUTORESPONDER_MAX_PER_DAY)) return "daily-limit";
   return undefined;
@@ -241,6 +254,14 @@ function matchesAddress(pattern: string, address: string, tags: string[] = []): 
   if (p.startsWith("*@") || p.startsWith("@")) return address.endsWith(p.slice(p.indexOf("@")));
   return address === p;
 }
+
+// Links in text the sender chose (subject, display name) would go out again from this address. Scheme and "www." links,
+// host/path forms and bare hosts under common endings are taken out. A host form starts only at a word boundary in any
+// alphabet (an ASCII one made every non-ASCII letter a start, quadratic in the length), and the text is cut first.
+const LINK = /(?<![\w@.-])(?:(?:https?|ftp):\/\/\S*|mailto:\S*|www\.\S+)|(?<![\p{L}\p{N}_@.-])(?:(?:[\p{L}\p{N}-]+\.)+(?:\p{L}{2,24}\/\S*|(?:com|net|org|info|biz|io|co|me|ru|cn|xyz|top|app|dev|link|click|online|site|shop|pl|de|uk|eu|example)(?![\p{L}\p{N}.-]|@)(?::\d+)?))/giu;
+// An RFC 5322 line is at most 998 characters; nothing longer is worth repeating.
+const MAX_LINK_SCAN = 1000;
+const withoutLinks = (value: string): string => value.slice(0, MAX_LINK_SCAN).replace(LINK, "").replace(/\s{2,}/g, " ").trim();
 
 function firstName(display: string | undefined, address: string): string {
   const name = (display ?? "").replace(/["<>]/g, "").trim();
@@ -267,10 +288,10 @@ function formatDate(iso: string | undefined, timezone?: string, language?: strin
  */
 export function renderText(template: string, rule: AutoresponderRule, email: EmailSummary, language?: string): string {
   const address = email.from[0]?.address ?? "";
-  const display = email.from[0]?.name;
+  const display = withoutLinks(email.from[0]?.name ?? "") || undefined;
   const returnDate = rule.returnDate ?? "";
   const values: Record<string, string> = {
-    subject: email.subject.replace(/^(re|aw|odp)\s*:\s*/i, "").trim() || "(no subject)",
+    subject: withoutLinks(email.subject.replace(/^(re|aw|odp)\s*:\s*/i, "")) || "(no subject)",
     senderName: (display ?? "").replace(/["<>]/g, "").trim() || address,
     senderFirstName: firstName(display, address),
     senderAddress: address,
@@ -285,7 +306,7 @@ export function renderText(template: string, rule: AutoresponderRule, email: Ema
 
 export function replySubject(rule: AutoresponderRule, original: string, email?: EmailSummary, language?: string): string {
   const template = rule.subject || DEFAULT_SUBJECT;
-  const stripped = original.replace(/^(re|aw|odp)\s*:\s*/i, "").trim() || "(no subject)";
+  const stripped = withoutLinks(original.replace(/^(re|aw|odp)\s*:\s*/i, "")) || "(no subject)";
   const subject = email ? renderText(template, rule, { ...email, subject: original }, language) : template.replace(/\{subject\}/g, () => stripped);
   return subject.replace(/[\r\n]+/g, " ").slice(0, 200);
 }
@@ -421,7 +442,7 @@ export async function decide(
     const profile = await deps.styleProfile().catch(() => undefined);
     if (profile) {
       const { greeting, closing } = greetingAndClosing(profile, sender, replyLanguage);
-      const open = greeting && !hasGreeting(body) ? `${greeting.replace("{name}", () => firstName(email.from[0]?.name, email.from[0]?.address ?? sender))}\n\n` : "";
+      const open = greeting && !hasGreeting(body) ? `${greeting.replace("{name}", () => firstName(withoutLinks(email.from[0]?.name ?? ""), email.from[0]?.address ?? sender))}\n\n` : "";
       const close = closing && !hasClosing(body) ? `\n\n${closing}` : "";
       if (open || close) [body, styled] = [`${open}${body}${close}`, true];
     }
@@ -793,7 +814,7 @@ export class AutoresponderService {
           return undefined;
         }
         const reply = verdict.reply as AutoresponderReply;
-        state.replies[verdict.from] = new Date(now).toISOString();
+        state.replies[mailbox(verdict.from)] = new Date(now).toISOString();
         markHandled();
         state.daily = addToday(state.daily, 1, now, state.rule?.timezone);
         if (verdict.outcome === "reply") state.sentTotal += 1;

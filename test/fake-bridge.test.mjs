@@ -280,6 +280,10 @@ test("reading opens a folder read-only (EXAMINE), and only a change opens it rea
 async function withNotifyChild(bridge, dir, run, { password = "wrong" } = {}) {
   const { spawn } = await import("node:child_process");
   const env = { ...process.env, PROTONMAIL_USERNAME: "owner@example.com", PROTONMAIL_PASSWORD: password, PROTONMAIL_IMAP_PORT: String(bridge.port), PROTONMAIL_SMTP_PORT: "9", PROTONMAIL_DATA_DIR: dir, PROTONMAIL_IDLE_WATCH: "false", PROTONMAIL_AUTO_SYNC: "false" };
+  // Stand-ins for the desktop notifiers: a test run must not put real notifications on the developer's screen.
+  const { writeFile } = await import("node:fs/promises");
+  for (const name of ["osascript", "notify-send"]) await writeFile(`${dir}/${name}`, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  env.PATH = `${dir}:${env.PATH}`;
   const child = spawn(process.execPath, ["dist/cli.js", "notify", "--timeout", "1"], { env });
   const state = { out: "", err: "", exit: undefined };
   const exited = new Promise((resolve) => child.on("exit", (code, signal) => { state.exit = { code, signal }; resolve(); }));

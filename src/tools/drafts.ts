@@ -1,7 +1,7 @@
 import { logger } from "../utils/logger.js";
 import { maybeRefreshLocalIndex } from "./index-refresh.js";
 import { applyBodyEdits } from "../services/draft-store-service.js";
-import { getReplyRecipients, uniqueAddresses, prefixedSubject, buildReplyHtml, buildReplyText, replyReferences, buildForwardHtml, buildForwardText } from "./compose.js";
+import { replyRecipients, uniqueAddresses, prefixedSubject, buildReplyHtml, buildReplyText, replyReferences, buildForwardHtml, buildForwardText } from "./compose.js";
 import { draftSource, emailSource, threadSource } from "./resources.js";
 import { truncateDraftBodyForResponse, redactDraftAttachmentsForListing, isNoopDraftPatch, dryRunSendResult } from "./drafts-support.js";
 import { createTextResult } from "./results.js";
@@ -140,7 +140,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       const attachments = await collectAttachments(args, config);
       const extraCc = parseEmails(optionalAddressList(args, "cc"));
       const extraBcc = parseEmails(optionalAddressList(args, "bcc"));
-      const recipients = getReplyRecipients(detail, createReplyReadBundle.config.smtp.username, replyAll, allAccountAddresses());
+      const recipients = await replyRecipients(createReplyReadBundle.imapService, detail, createReplyReadBundle.config.smtp.username, replyAll, allAccountAddresses());
       const cc = uniqueAddresses([...recipients.cc, ...extraCc]);
       const to = uniqueAddresses(recipients.to);
 
@@ -697,7 +697,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       const attachments = await collectAttachments(args, config);
       const extraCc = parseEmails(optionalAddressList(args, "cc"));
       const extraBcc = parseEmails(optionalAddressList(args, "bcc"));
-      const recipients = getReplyRecipients(detail, threadReplyBundle.config.smtp.username, replyAll, allAccountAddresses());
+      const recipients = await replyRecipients(threadReplyBundle.imapService, detail, threadReplyBundle.config.smtp.username, replyAll, allAccountAddresses());
       const cc = uniqueAddresses([...recipients.cc, ...extraCc]);
       const to = uniqueAddresses(recipients.to);
 

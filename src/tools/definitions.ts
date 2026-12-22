@@ -1765,6 +1765,7 @@ export const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        confirmed: { type: "boolean", description: "Set to true to confirm after a high-risk message was read." },
         account: { type: "string", description: "Address or slug of the account (see list_accounts). Defaults to the primary account." },
         address: { type: "string", description: "Any address of the person." },
         displayName: { type: ["string", "null"], description: "The name to show for them; null or \"\" clears it." },
@@ -1785,6 +1786,7 @@ export const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        confirmed: { type: "boolean", description: "Set to true to confirm after a high-risk message was read." },
         account: { type: "string", description: "Address or slug of the account (see list_accounts). Defaults to the primary account." },
         path: { type: "string", description: "Absolute path (or ~/...) of the .vcf file." },
       },
@@ -2207,7 +2209,7 @@ export const TOOLS = [
         attachmentId: { type: "string", description: "Stable attachment id returned by list_attachments." },
         includeBase64: { type: "boolean", description: "Include base64 payload in the response.", default: false },
         asImage: { type: "boolean", description: "For png, jpeg, gif and webp attachments: return the picture as MCP image content (which a vision-capable client shows to the model) instead of base64 text. Subject to the same inline size limit.", default: false },
-        saveTo: { type: "string", description: "Relative path within PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to save attachment to disk. Returns the absolute file path, size and sha256 instead of inline base64. Requires env var to be set. A trailing / saves into that folder under the attachment\u0027s file name. Set PROTONMAIL_MAX_INLINE_KB (default 40) to configure the inline size threshold." },
+        saveTo: { type: "string", description: "Relative path within PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to save attachment to disk. Returns the absolute file path, size and sha256 instead of inline base64. Requires env var to be set. A trailing / saves into that folder under the attachment\u0027s file name, numbered \"name (1)\" rather than replacing a file there. Set PROTONMAIL_MAX_INLINE_KB (default 40) to configure the inline size threshold." },
       },
       required: ["emailId", "attachmentId"],
     },
@@ -2252,7 +2254,7 @@ export const TOOLS = [
         emailId: { type: "string", description: "Composite email id in FOLDER::UID format, as returned by get_emails or search_emails." },
         attachmentId: { type: "string", description: "Stable attachment id returned by list_attachments." },
         outputPath: { type: "string", description: "Optional file or directory path to write to." },
-        saveTo: { type: "string", description: "Relative path within PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to save attachment to disk. Returns the absolute file path, size and sha256 instead of inline base64. Requires env var to be set. A trailing / saves into that folder under the attachment\u0027s file name. Set PROTONMAIL_MAX_INLINE_KB (default 40) to configure the inline size threshold." },
+        saveTo: { type: "string", description: "Relative path within PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to save attachment to disk. Returns the absolute file path, size and sha256 instead of inline base64. Requires env var to be set. A trailing / saves into that folder under the attachment\u0027s file name, numbered \"name (1)\" rather than replacing a file there. Set PROTONMAIL_MAX_INLINE_KB (default 40) to configure the inline size threshold." },
       },
       required: ["emailId", "attachmentId"],
     },
@@ -2279,6 +2281,7 @@ export const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        confirmed: { type: "boolean", description: "Set to true to confirm after a high-risk message was read." },
         raw: { type: "string", description: "Full raw RFC822 message source (the .eml file content) as a UTF-8 string. Use rawBase64 instead for non-UTF-8 content. Exactly one of raw/rawBase64 is required." },
         rawBase64: { type: "string", description: "Full raw RFC822 message source (the .eml file content), base64-encoded, for byte-exact import of non-UTF-8 content. Exactly one of raw/rawBase64 is required." },
         targetFolder: { type: "string", description: "Destination folder. Defaults to INBOX. A '<slug>::' prefix (as get_folders shows it) selects the account, like the account argument." },

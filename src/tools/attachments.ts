@@ -69,8 +69,10 @@ export async function handleAttachmentTool(name: string, args: Record<string, un
         const downloadDir = requireDownloadDir();
         const saving = await bundle.imapService.getAttachmentContent(emailId, requireString(args, "attachmentId"), { forSave: true });
         const buf = Buffer.from(saving.base64 ?? "", "base64");
-        const target = /[\\/]$/.test(saveTo) ? saveTo + sanitizeFileName(saving.attachment?.filename, "attachment") : saveTo;
-        const savedPath = await writeAttachmentToDownloadDir(downloadDir, target, buf, config);
+        // A folder is not a choice of file name: nothing already there is replaced. A named file may be.
+        const intoFolder = /[\\/]$/.test(saveTo);
+        const target = intoFolder ? saveTo + sanitizeFileName(saving.attachment?.filename, "attachment") : saveTo;
+        const savedPath = await writeAttachmentToDownloadDir(downloadDir, target, buf, config, intoFolder);
         return createTextResult({ saved: true, path: pathResolve(savedPath), bytes: buf.length, sha256: createHash("sha256").update(buf).digest("hex"), filename: saving.attachment?.filename });
       }
       const result = await bundle.imapService.getAttachmentContent(

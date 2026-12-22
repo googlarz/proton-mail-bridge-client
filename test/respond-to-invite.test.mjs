@@ -73,7 +73,7 @@ test("accepting sends the organizer a METHOD:REPLY from the invited address, thr
     assert.deepEqual(payload.to, ["anna@corp.example"]);
     assert.equal(payload.subject, "Accepted: Quarterly planning");
     assert.equal(payload.icalEvent.method, "REPLY");
-    assert.match(payload.icalEvent.content, /ATTENDEE;PARTSTAT=ACCEPTED;CN="Me":mailto:owner@example\.com/);
+    assert.match(payload.icalEvent.content, /ATTENDEE;PARTSTAT=ACCEPTED:mailto:owner@example\.com/);
     assert.match(payload.icalEvent.content, /COMMENT:Looking forward/);
     assert.equal(payload.inReplyTo, "<invite@corp.example>");
     assert.equal(payload.appendSignature, false);

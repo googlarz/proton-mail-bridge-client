@@ -1,13 +1,12 @@
 #!/usr/bin/env node
 
-import { execFile } from "node:child_process";
-import { accessSync, constants as fsConstants, realpathSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { accessSync, chmodSync, constants as fsConstants, mkdirSync, realpathSync } from "node:fs";
+import { chmod, mkdir, readFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { homedir, release as osRelease } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import { detectDriveMcp, driveMcpLine, type DriveMcpCheck } from "./utils/drive-mcp-detect.js";
-import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -23,6 +22,7 @@ import { InvalidArgumentError, isValidEmail, parseEmails } from "./utils/helpers
 import { checkForUpdate } from "./utils/update-check.js";
 import { healthProblems } from "./utils/health.js";
 import { bridgeVersionNote } from "./utils/bridge-version.js";
+import { optionalPathEnv } from "./utils/env.js";
 import { parseWhen } from "./utils/dates.js";
 import { buildSchedule, defaultSchedulerSystem, findStableAlias, parseTimeOfDay, SCHEDULER_SYSTEMS, type SchedulerSystem } from "./utils/schedule-templates.js";
 import { getClaudeDesktopInstallStatus } from "./scripts/check-claude-desktop.js";
@@ -789,8 +789,15 @@ function summarizeDigest(value: Record<string, unknown>): string {
   ].join("\n") + "\n";
 }
 
+// The same restriction server start applies: the commands that run in this process write mail data there too.
+async function secureDataDir(config: ProtonMailConfig): Promise<void> {
+  await mkdir(config.dataDir, { recursive: true, mode: 0o700 });
+  await chmod(config.dataDir, 0o700).catch(() => {});
+}
+
 async function withServices<T>(run: (context: ReturnType<typeof createServer> & { config: ProtonMailConfig }) => Promise<T>): Promise<T> {
   const config = buildConfigFromEnv();
+  await secureDataDir(config);
   const services = createServer(config, { startBackgroundSync: false });
 
   try {
@@ -1884,8 +1891,8 @@ async function runBrief(parsed: ParsedCliArgs): Promise<void> {
     // The same few lines as a system notification, so a scheduled run reaches you without opening anything.
     if (isTruthyFlag(parsed.flags.notify) && !result.isError) {
       const text = (result.content as Array<{ type: string; text?: string }>).find((part) => part.type === "text")?.text;
-      const lines = text ? (JSON.parse(text) as { text?: string[] }).text : undefined;
-      if (lines?.length) await sendSystemNotification("Proton Mail brief", lines.join("\n"));
+      const brief = text ? (JSON.parse(text) as BriefNotification) : undefined;
+      if (brief?.text?.length) await sendSystemNotification("Proton Mail brief", brief.text.join("\n"), { publicBody: briefCounts(brief) });
     }
   });
 }
@@ -1915,19 +1922,48 @@ async function runWatch(parsed: ParsedCliArgs): Promise<void> {
   });
 }
 
-async function sendSystemNotification(title: string, body: string): Promise<void> {
-  const execFileAsync = promisify(execFile);
+interface BriefNotification {
+  text?: string[];
+  newMail?: { total?: number };
+  flagged?: unknown[];
+  needsReply?: unknown[];
+  waitingOnOthers?: unknown[];
+  commitments?: Array<{ overdue?: boolean }>;
+}
+
+// A brief without names or subjects, for a notifier that takes its text as a process argument.
+function briefCounts(brief: BriefNotification): string {
+  return [
+    `${brief.newMail?.total ?? 0} new`,
+    `${brief.needsReply?.length ?? 0} waiting for your reply`,
+    `${brief.flagged?.length ?? 0} suspicious`,
+    `${brief.waitingOnOthers?.length ?? 0} overdue replies`,
+    `${brief.commitments?.filter((item) => item.overdue).length ?? 0} overdue commitments`,
+  ].join(", ");
+}
+
+// Process arguments are visible to every local user, so mail text goes to osascript on stdin, and notify-send, which
+// only takes arguments, gets `publicBody` when the body holds mail text.
+export async function sendSystemNotification(
+  title: string,
+  body: string,
+  options: { publicBody?: string; platform?: NodeJS.Platform; spawn?: typeof spawn } = {},
+): Promise<void> {
+  const platform = options.platform ?? process.platform;
+  const start = options.spawn ?? spawn;
+  const finished = (child: ReturnType<typeof spawn>) => new Promise<void>((resolve) => {
+    child.on("close", () => { resolve(); });
+    child.on("error", () => { resolve(); }); // the notifier may not be installed
+  });
   try {
-    if (process.platform === "darwin") {
-      const script = `display notification ${JSON.stringify(body)} with title ${JSON.stringify(title)}`;
-      await execFileAsync("osascript", ["-e", script]);
-    } else if (process.platform === "linux") {
-      const { spawn } = await import("node:child_process");
-      await new Promise<void>((resolve) => {
-        const proc = spawn("notify-send", [title, body], { stdio: "ignore" });
-        proc.on("close", () => { resolve(); });
-        proc.on("error", () => { resolve(); }); // notify-send may not be installed
-      });
+    if (platform === "darwin") {
+      const child = start("osascript", ["-"], { stdio: ["pipe", "ignore", "ignore"] });
+      const done = finished(child);
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(`display notification ${JSON.stringify(body)} with title ${JSON.stringify(title)}`);
+      await done;
+    } else if (platform === "linux") {
+      await finished(start("notify-send", [title, options.publicBody ?? body], { stdio: "ignore" }));
     }
     // Windows: no built-in toast without extra deps — stdout line is the fallback
   } catch {
@@ -1959,6 +1995,7 @@ async function runNotify(parsed: ParsedCliArgs): Promise<void> {
   const timeoutSeconds = getNumberFlag(parsed.flags, "timeout", 30);
 
   const config = buildConfigFromEnv();
+  await secureDataDir(config);
   const imapService = new SimpleIMAPService(config);
 
   let running = true;
@@ -2229,7 +2266,13 @@ async function runDraftDelete(parsed: ParsedCliArgs): Promise<void> {
 // Delegation grants are made and revoked here and nowhere else: they are read and written straight from the account's data
 // directory, never through an MCP tool, so a model that has only MCP tools cannot grant itself anything.
 function grantStores(parsed: ParsedCliArgs, options: { single: boolean }): Array<{ account: AccountConfig; grants: GrantService }> {
-  const { accounts } = buildConfigFromEnv();
+  const { accounts, dataDir } = buildConfigFromEnv();
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dataDir, 0o700);
+  } catch {
+    // as at server start: a file system without modes must not stop the command
+  }
   const wanted = getStringFlag(parsed.flags, "account");
   const chosen = wanted ? accounts.filter((account) => account.address.toLowerCase() === wanted.toLowerCase() || account.slug === wanted) : accounts;
   if (chosen.length === 0) throw new CliUsageError(`Unknown account "${wanted}". Configured: ${accounts.map((account) => account.slug).join(", ")}`);
@@ -2941,7 +2984,7 @@ function scheduleText(parsed: ParsedCliArgs): string {
   const job = getStringFlag(parsed.flags, "job") ?? "digest";
   if (job !== "digest" && job !== "brief") throw new CliUsageError(`--job must be digest or brief (got "${job}").`);
   const home = process.env.HOME ?? process.env.USERPROFILE ?? "~";
-  const output = getStringFlag(parsed.flags, "output") ?? `${home}/proton-mail-brief.txt`;
+  const output = getStringFlag(parsed.flags, "output") ?? `${optionalPathEnv("PROTONMAIL_DATA_DIR") || `${home}/.proton-mail-bridge-client`}/proton-mail-brief.txt`;
   const passwordFile = getStringFlag(parsed.flags, "password-file") ?? `${home}/.proton-mail-bridge-password`;
   const result = buildSchedule({
     job,

@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
-import { assessMail } from "../utils/mail-security.js";
+import { assessMail, authVerdict } from "../utils/mail-security.js";
 import { assertAttachmentBudget, attachmentLimit, attachFolderHelp } from "../utils/attachment-files.js";
 import { optionalEnv } from "../utils/env.js";
 import { existsSync, mkdirSync, realpathSync, lstatSync } from "node:fs";
-import { mkdir, open, stat } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { mkdir, stat } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep as pathSeparatorOfSystem } from "node:path";
 import { ImapFlow, type FetchMessageObject, type ListResponse, type SearchObject } from "imapflow";
-import { simpleParser, type ParsedMail } from "mailparser";
+import type { ParsedMail } from "mailparser";
+import { parseMail } from "../utils/parse-mail.js";
+import { recordImported } from "../utils/imported-mail.js";
 import { findPdfBrowser, type PdfRenderDeps, renderPdf } from "../utils/html-pdf.js";
 import { renderPrintableHtml } from "../utils/mail-print.js";
 import { assemblePrintableThread, excludedFolderKind, type LoadedMessage, type ThreadCandidate, type ThreadCopy } from "../utils/thread-print.js";
@@ -67,7 +69,7 @@ import { PDF_JOB_GRACE_MS, DEFAULT_PDF_MAX_MB, DEFAULT_PDF_MAX_PAGES, extractPdf
 import { extractOfficeTextAsync, OFFICE_EXTRACTION_TIMEOUT_MS, officeKind, OfficeTextError, type OfficeKind } from "../utils/office-text.js";
 import { OCR_MAX_PDF_PAGES, OcrError, ocrImageExtension, runOcr } from "../utils/ocr.js";
 import { describeImapError, isLikelyAuthenticationError, isLikelyCertificateError, isLikelyConnectionError, isLikelyTlsMismatchError } from "./imap-errors.js";
-import { writeFileNoFollow } from "../utils/safe-write.js";
+import { writeFileNoFollow, writeFileUnique } from "../utils/safe-write.js";
 import { isInsideServerState } from "../utils/server-state-paths.js";
 export { describeImapError, isLikelyAuthenticationError, isLikelyCertificateError, isLikelyConnectionError, isLikelyTlsMismatchError };
 
@@ -139,6 +141,8 @@ const AUTOMATED_SIGNAL_HEADER_FIELDS = [
   "Precedence",
   "Auto-Submitted",
   "X-Auto-Response-Suppress",
+  "X-Autoreply",
+  "X-Loop",
 ];
 
 // Proton delivers mail addressed to any of the account's aliases/additional addresses
@@ -299,6 +303,12 @@ export function isVirtualMailView(entry: { path: string; specialUse?: string }):
 // UID order does not track date order (e.g. after a cross-provider import), so picking
 // the target subset by UID (slice(-limit)) can silently drop the newest messages. This
 // picks by INTERNALDATE instead. See GitHub issue #6.
+// Folder names that are Proton's own, whatever the server says about them.
+const RESERVED_FOLDER_NAMES: ReadonlySet<string> = new Set([
+  "inbox", "drafts", "sent", "sent mail", "trash", "deleted messages", "spam", "junk", "archive",
+  "all mail", "starred", "folders", "labels",
+]);
+
 const BULK_MATCH_FIELDS = ["from", "subject", "text", "since", "before", "isRead", "isStarred", "sizeLarger", "sizeSmaller"] as const;
 
 // A bulk `match` selects messages to act on, so it must say what to select. A match with no usable criterion
@@ -728,9 +738,11 @@ export function detectAutomatedFromHeaders(headers: Buffer | undefined): boolean
       case "list-unsubscribe":
       case "list-id":
       case "x-auto-response-suppress":
+      case "x-autoreply":
+      case "x-loop":
         return true;
       case "precedence":
-        if (value === "bulk" || value === "list" || value === "junk") {
+        if (value === "bulk" || value === "list" || value === "junk" || value === "auto_reply") {
           return true;
         }
         break;
@@ -1467,6 +1479,7 @@ export class SimpleIMAPService {
       throw new Error("Source and target paths are identical.");
     }
     await this.refuseSystemFolder(fromPath, "rename");
+    await this.refuseSystemTarget(toPath);
 
     const response = await this.mutateFolderWithReconnectCheck(
       async () => {
@@ -1509,18 +1522,28 @@ export class SimpleIMAPService {
   // the server itself reports. Compared on the normalised name: "inbox", "INBOX/" and "/Trash" are the same
   // folders as "INBOX" and "Trash".
   private async refuseSystemFolder(path: string, verb: "delete" | "rename"): Promise<void> {
-    const reservedNames = new Set([
-      "inbox", "drafts", "sent", "sent mail", "trash", "deleted messages", "spam", "junk", "archive",
-      "all mail", "starred", "folders", "labels",
-    ]);
     const normalized = trimSlashes(path).trim().toLowerCase();
-    if (reservedNames.has(normalized)) {
+    if (RESERVED_FOLDER_NAMES.has(normalized)) {
       throw new Error(`Refusing to ${verb} reserved system folder ${path}.`);
     }
     const known = await this.getFolders().catch(() => [] as Array<{ path: string; specialUse?: string }>);
     const target = known.find((entry) => trimSlashes(entry.path).toLowerCase() === normalized);
     if (target?.specialUse) {
       throw new Error(`Refusing to ${verb} system folder ${path} (it is the server's ${target.specialUse} folder).`);
+    }
+  }
+
+  // A rename must not put a folder, and the mail in it, under Trash, Spam or another system folder.
+  private async refuseSystemTarget(path: string): Promise<void> {
+    await this.refuseSystemFolder(path, "rename");
+    const parts = trimSlashes(path).trim().toLowerCase().split("/");
+    const known = await this.getFolders().catch(() => [] as Array<{ path: string; specialUse?: string }>);
+    const system = new Set(known.filter((entry) => entry.specialUse).map((entry) => trimSlashes(entry.path).toLowerCase()));
+    for (let depth = 1; depth < parts.length; depth += 1) {
+      const parent = parts.slice(0, depth).join("/").trim();
+      if ((depth === 1 && parent !== "folders" && parent !== "labels" && RESERVED_FOLDER_NAMES.has(parent)) || system.has(parent)) {
+        throw new Error(`Refusing to rename to ${path}: it is under a system folder.`);
+      }
     }
   }
 
@@ -1637,9 +1660,7 @@ export class SimpleIMAPService {
         for await (const message of client.fetch(uidSet, fetchQuery, { uid: true })) {
           const summary = this.toSummary(folder, message, uidValidity);
           const enriched =
-            input.includeSnippet && message.source
-              ? await this.enrichSummaryFromParsed(summary, await this.parseSource(message.source), false)
-              : summary;
+            input.includeSnippet && message.source ? await this.withParsedSource(summary, message.source) : summary;
           emails.push(enriched);
           this.messageCache.set(enriched.id, enriched);
           this.capMessageCache();
@@ -1666,9 +1687,7 @@ export class SimpleIMAPService {
         for await (const message of client.fetch(`${startSeq}:${endSeq}`, fetchQuery)) {
           const summary = this.toSummary(folder, message, uidValidity);
           const enriched =
-            input.includeSnippet && message.source
-              ? await this.enrichSummaryFromParsed(summary, await this.parseSource(message.source), false)
-              : summary;
+            input.includeSnippet && message.source ? await this.withParsedSource(summary, message.source) : summary;
           emails.push(enriched);
           this.messageCache.set(enriched.id, enriched);
           this.capMessageCache();
@@ -1766,9 +1785,7 @@ export class SimpleIMAPService {
           for await (const message of client.fetch(targetUids, fetchQuery, { uid: true })) {
             const summary = this.toSummary(folder, message, uidValidity);
             const enriched =
-              input.includeSnippet && message.source
-                ? await this.enrichSummaryFromParsed(summary, await this.parseSource(message.source), false)
-                : summary;
+              input.includeSnippet && message.source ? await this.withParsedSource(summary, message.source) : summary;
             results.push(enriched);
             this.messageCache.set(enriched.id, enriched);
             this.capMessageCache();
@@ -1833,7 +1850,7 @@ export class SimpleIMAPService {
           const batch = orderedUids.slice(offset, offset + batchSize);
           for await (const message of client.fetch(batch, fetchQuery, { uid: true })) {
             const summary = this.toSummary(folder, message, uidValidity);
-            const parsed = (input.includeSnippet || needsBody) && message.source ? await this.parseSource(message.source) : undefined;
+            const parsed = (input.includeSnippet || needsBody) && message.source ? await this.parseOrSkip(message.source, summary.id) : undefined;
             const enriched = input.includeSnippet && parsed ? await this.enrichSummaryFromParsed(summary, parsed, false) : summary;
             this.messageCache.set(enriched.id, enriched);
             this.capMessageCache();
@@ -1921,10 +1938,9 @@ export class SimpleIMAPService {
     const failed: Array<{ id?: string; filename?: string; error: string }> = [];
     let firstError: unknown;
     let skipped = 0;
-    // Track resolved output paths to detect filename collisions within this batch. Compared in lower case:
-    // the default filesystems of macOS and Windows treat "Invoice.pdf" and "invoice.pdf" as one file, and
-    // the second would silently replace the first.
-    const usedPaths = new Set<string>();
+    // Every file goes into the folder under a name that is free there (see writeFileUnique), so neither two
+    // attachments of one name nor a file already there is ever replaced.
+    const folder = input.outputPath ? `${resolve(this.resolveOutputPath(input.outputPath))}${pathSeparatorOfSystem}` : undefined;
 
     for (const attachment of attachments) {
       if (!input.includeInline && attachment.isInline) {
@@ -1963,30 +1979,9 @@ export class SimpleIMAPService {
         continue;
       }
 
-      let targetPath: string | undefined;
-      if (input.outputPath) {
-        const sanitized = sanitizeFileName(attachment.filename, attachmentId);
-        const base = join(resolve(this.resolveOutputPath(input.outputPath)), sanitized);
-        // Deduplicate: if path already used, append numeric suffix (image.png → image (1).png)
-        if (!usedPaths.has(base.toLowerCase())) {
-          targetPath = base;
-        } else {
-          const ext = sanitized.includes(".") ? sanitized.slice(sanitized.lastIndexOf(".")) : "";
-          const stem = sanitized.slice(0, sanitized.length - ext.length);
-          let counter = 1;
-          let candidate: string;
-          do {
-            candidate = join(resolve(this.resolveOutputPath(input.outputPath)), `${stem} (${counter})${ext}`);
-            counter++;
-          } while (usedPaths.has(candidate.toLowerCase()));
-          targetPath = candidate;
-        }
-        usedPaths.add(targetPath.toLowerCase());
-      }
-
       // One attachment that cannot be written must not lose the ones already saved or still to come.
       try {
-        saved.push(await this.writeAttachmentToPath(input.emailId, attachment, targetPath));
+        saved.push(await this.writeAttachmentToPath(input.emailId, attachment, folder));
       } catch (error) {
         firstError ??= error;
         failed.push({ id: attachment.id, filename: attachment.filename, error: error instanceof Error ? error.message : String(error) });
@@ -2794,7 +2789,7 @@ export class SimpleIMAPService {
         const batch = uids.slice(offset, offset + SEARCH_FILTER_BATCH_SIZE);
         for await (const message of client.fetch(batch, fetchQuery, { uid: true })) {
           const summary = this.toSummary(folder, message, uidValidity);
-          const parsed = nonAsciiCriteria?.query && message.source ? await this.parseSource(message.source) : undefined;
+          const parsed = nonAsciiCriteria?.query && message.source ? await this.parseOrSkip(message.source, summary.id) : undefined;
           if (
             matchesLocalSearchFilters(summary, input) &&
             (!nonAsciiCriteria || matchesNonAsciiCriteria(summary, nonAsciiCriteria, parsed?.text))
@@ -3118,6 +3113,30 @@ export class SimpleIMAPService {
       `Timed out after ${BULK_BATCH_TIMEOUT_MS}ms reading the messages in ${folder} before changing them. Nothing was changed.`,
     );
     return snapshot;
+  }
+
+  /**
+   * Whether Sent holds this message: the same Message-ID and the same To and Cc. The Message-ID alone proves nothing
+   * (every recipient knows it), so a forged message that reuses one must not be able to name other recipients.
+   */
+  async hasSentCopy(message: Pick<EmailDetail, "messageId" | "to" | "cc">): Promise<boolean> {
+    const messageId = message.messageId;
+    if (!messageId) return false;
+    const folders = await this.getFolders();
+    const sent = folders.find((folder) => folder.specialUse === "\\Sent")?.path ?? "Sent";
+    const set = (addresses: Array<{ address?: string }> | undefined): string =>
+      [...new Set((addresses ?? []).map((entry) => (entry.address ?? "").trim().toLowerCase()).filter(Boolean))].sort().join(",");
+    return this.withTimeout(
+      this.withMailbox(sent, true, async (client) => {
+        // The header search matches substrings, so each hit is compared in full.
+        const uids = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
+        if (!Array.isArray(uids) || uids.length === 0) return false;
+        const copies = await client.fetchAll(uids.slice(-10), { envelope: true }, { uid: true });
+        return copies.some(({ envelope }) => envelope?.messageId === messageId && set(envelope.to) === set(message.to) && set(envelope.cc) === set(message.cc));
+      }),
+      BULK_ITEM_TIMEOUT_MS,
+      `Timed out after ${BULK_ITEM_TIMEOUT_MS}ms looking for a message in ${sent}`,
+    );
   }
 
   // UIDs in `folder` whose Message-ID header is `messageId`: how undo finds a message again after a move gave it a new UID.
@@ -3975,8 +3994,8 @@ export class SimpleIMAPService {
         const summary = this.toSummary(folder, message, uidValidity);
         let enriched = summary;
         let indexText: string | undefined;
-        if (message.source) {
-          const parsed = await this.parseSource(message.source);
+        const parsed = message.source ? await this.parseOrSkip(message.source, summary.id) : undefined;
+        if (parsed) {
           enriched = this.enrichSummaryFromParsed(summary, parsed, input.includeAttachmentText);
           indexText = this.indexBodyText(parsed);
           const documentText = indexDocuments ? await this.extractDocumentSearchText(parsed) : undefined;
@@ -4599,8 +4618,16 @@ export class SimpleIMAPService {
       hasAttachments: summary.hasAttachments || parsedAttachments.length > 0,
       attachmentText: includeAttachmentText ? this.extractAttachmentSearchText(parsed) : undefined,
     };
-    const securityLevel = assessMail({ ...enriched, text: parsed.text, html: parsed.html, headers: this.mapHeaders(parsed), automated: summary.isAutomated }).level;
-    return { ...enriched, securityLevel };
+    const headers = this.mapHeaders(parsed);
+    const securityLevel = assessMail({ ...enriched, text: parsed.text, html: parsed.html, headers, automated: summary.isAutomated }).level;
+    // Read by the autoresponder and the rules: they send nothing for mail that failed authentication or is a bounce.
+    const returnPath = parsed.headerLines?.find((header) => header.key === "return-path")?.line ?? "";
+    return {
+      ...enriched,
+      securityLevel,
+      ...(authVerdict(headers).failed ? { authFailed: true } : {}),
+      ...(/^return-path:\s*<\s*>\s*$/i.test(returnPath) ? { nullReturnPath: true } : {}),
+    };
   }
 
   // The text the full-text index keeps beyond the preview (PROTONMAIL_INDEX_BODY_CHARS): the same text, cleaned the
@@ -4615,7 +4642,26 @@ export class SimpleIMAPService {
   }
 
   private async parseSource(source: Buffer): Promise<ParsedMail> {
-    return simpleParser(source);
+    return parseMail(source);
+  }
+
+  // One message mailparser refuses (too many MIME parts, oversized headers) must not stop a listing or the index: it is
+  // taken with its envelope only, and with no securityLevel, so nothing acts on it by itself.
+  private async parseOrSkip(source: Buffer, emailId: string): Promise<ParsedMail | undefined> {
+    try {
+      return await this.parseSource(source);
+    } catch (error) {
+      this.log.warn("A message could not be parsed; only its envelope is used", "SimpleIMAPService", {
+        id: emailId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return undefined;
+    }
+  }
+
+  private async withParsedSource(summary: EmailSummary, source: Buffer): Promise<EmailSummary> {
+    const parsed = await this.parseOrSkip(source, summary.id);
+    return parsed ? this.enrichSummaryFromParsed(summary, parsed, false) : summary;
   }
 
   private async getParsedMailDetail(emailId: string, checkLabel?: string): Promise<{
@@ -4865,9 +4911,12 @@ export class SimpleIMAPService {
       return {};
     }
 
-    return Object.fromEntries(
+    const headers = Object.fromEntries(
       [...parsed.headers.entries()].map(([key, value]) => [key, mapHeaderValue(value)]),
     );
+    // mailparser's `list` picks an address out of almost anything; unsubscribing reads the header as written.
+    const unsubscribe = (parsed.headerLines ?? []).filter((header) => header.key === "list-unsubscribe").map((header) => header.line.slice(header.line.indexOf(":") + 1));
+    return unsubscribe.length > 0 ? { ...headers, "list-unsubscribe": unsubscribe } : headers;
   }
 
   private updateCachedMessage(
@@ -5154,13 +5203,18 @@ export class SimpleIMAPService {
       // 0o700/0o600: this writes the user's own private email content — restrict
       // it to the owner regardless of the destination directory's own permissions.
       await mkdir(dirPath, { recursive: true, mode: 0o700 });
-      outputFilePath = await this.writeAttachmentUnique(dirPath, filename, attachment.content);
+      outputFilePath = await writeFileUnique(dirPath, filename, attachment.content);
     } else {
       outputFilePath = await this.resolveAttachmentOutputPath(emailId, attachment, outputPath);
+      const named = resolve(this.resolveOutputPath(outputPath));
+      const inFolder = /[\\/]$/.test(outputPath) || (await stat(named).then((info) => info.isDirectory(), () => false));
       // 0o700/0o600: this writes the user's own private email content — restrict
       // it to the owner regardless of the destination directory's own permissions.
       await mkdir(dirname(outputFilePath), { recursive: true, mode: 0o700 });
-      await writeFileNoFollow(outputFilePath, attachment.content);
+      // A folder was named, so the file name comes from the message: it must not replace what is there. A file named
+      // by the caller is replaced, as asked.
+      if (inFolder) outputFilePath = await writeFileUnique(dirname(outputFilePath), basename(outputFilePath), attachment.content);
+      else await writeFileNoFollow(outputFilePath, attachment.content);
     }
 
     return this.attachmentSaveResult(emailId, attachment, outputFilePath);
@@ -5213,44 +5267,8 @@ export class SimpleIMAPService {
       dirPath = dirname(this.guardDefaultOutputPath(join(this.defaultAttachmentDir(), sanitizeFileName(folder.defaultName, "attachments"), name)));
     }
     await mkdir(dirPath, { recursive: true, mode: 0o700 });
-    const outputFilePath = await this.writeAttachmentUnique(dirPath, name, attachment.content);
+    const outputFilePath = await writeFileUnique(dirPath, name, attachment.content);
     return this.attachmentSaveResult(emailId, attachment, outputFilePath);
-  }
-
-  // Writes `content` under dirPath as `filename`, guaranteeing the result
-  // never silently overwrites an existing file — whether that file is another
-  // attachment from the same save() call or one left over from a prior save.
-  // Uses open(..., "wx") (atomic exclusive-create, same primitive
-  // file-lock.ts uses for its own lock files) rather than existsSync() +
-  // writeFile(), so a second concurrent save can't interleave between the
-  // check and the write. On a collision, retries with a numeric suffix before
-  // the extension (report.txt → report (1).txt → report (2).txt → ...),
-  // matching the convention saveAttachments already uses for its
-  // explicit-outputPath batch dedup.
-  private async writeAttachmentUnique(dirPath: string, filename: string, content: Buffer): Promise<string> {
-    const ext = filename.includes(".") ? filename.slice(filename.lastIndexOf(".")) : "";
-    const stem = filename.slice(0, filename.length - ext.length);
-    let candidateName = filename;
-    let counter = 0;
-    for (;;) {
-      const candidatePath = join(dirPath, candidateName);
-      try {
-        const handle = await open(candidatePath, "wx", 0o600);
-        try {
-          await handle.writeFile(content);
-        } finally {
-          await handle.close();
-        }
-        return candidatePath;
-      } catch (error) {
-        if (error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "EEXIST") {
-          counter += 1;
-          candidateName = `${stem} (${counter})${ext}`;
-          continue;
-        }
-        throw error;
-      }
-    }
   }
 
   // Returns the validated real path so callers write through the same
@@ -5366,7 +5384,7 @@ export class SimpleIMAPService {
     await mkdir(dirname(resolvedPath), { recursive: true, mode: 0o700 });
     // Compared by name: the guard may return a canonical path (/private/var vs /var), so the full paths can differ even for an explicit file.
     if (!outputPath || basename(resolvedPath) !== basename(resolve(this.resolveOutputPath(outputPath)))) {
-      return this.writeAttachmentUnique(dirname(resolvedPath), basename(resolvedPath), content);
+      return writeFileUnique(dirname(resolvedPath), basename(resolvedPath), content);
     }
     await writeFileNoFollow(resolvedPath, content);
     return resolvedPath;
@@ -5494,10 +5512,14 @@ export class SimpleIMAPService {
     // there's nothing to dedup against — fall through to a normal import,
     // same as before this fix (not a regression).
     let messageId: string | undefined;
+    let subject: string | undefined;
     let sentAt: Date | undefined;
+    let sender: string | undefined;
     try {
       const parsed = await this.parseSource(input.raw);
+      sender = parsed.from?.value?.[0]?.address;
       messageId = parsed.messageId;
+      subject = parsed.subject;
       sentAt = parsed.date instanceof Date && !Number.isNaN(parsed.date.getTime()) ? parsed.date : undefined;
     } catch {
       // Best-effort — an unparseable message still gets imported below.
@@ -5528,6 +5550,9 @@ export class SimpleIMAPService {
       }
     }
 
+    // Recorded first: imported mail never triggers the autoresponder, a rule or a new-mail event.
+    // (A service built without a data directory, as a library may, has no background sync to keep it from.)
+    if (this.config.dataDir) await recordImported(this.config.dataDir, { messageId, internalDate, subject, sentAt, from: sender });
     const client = await this.ensureConnected();
     const appended = await client.append(folder, input.raw, input.flags ?? [], internalDate);
     if (!appended) {

@@ -1,7 +1,8 @@
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { writeFileAtomic } from "../utils/atomic-write.js";
 import { isFileNotFound } from "../utils/corrupt-store.js";
+import { readRegularFile } from "../utils/regular-file.js";
 import { normalizeBoolean, normalizeLimit } from "../utils/helpers.js";
 import { buildProfile, recipientKey, styleHints, type SentSample, type StyleProfile } from "../utils/style-profile.js";
 import { optionalString } from "./args.js";
@@ -18,10 +19,11 @@ const FETCH_BATCH = 6;
 
 export async function readCached(path: string): Promise<StyleProfile | undefined> {
   try {
-    const parsed = JSON.parse(await readFile(path, "utf8")) as StyleProfile;
+    const parsed = JSON.parse(await readRegularFile(path)) as StyleProfile;
     return typeof parsed.generatedAt === "string" && parsed.overall ? parsed : undefined;
   } catch (error) {
-    if (isFileNotFound(error) || error instanceof SyntaxError) return undefined;
+    // Something that is not a file in its place is no cache either: the rebuilt profile is renamed over it.
+    if (isFileNotFound(error) || error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOTREG") return undefined;
     throw error;
   }
 }

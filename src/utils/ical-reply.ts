@@ -287,3 +287,15 @@ export function buildInviteReply(
   const body = [`${who} has ${VERB[options.response]} this invitation: ${title}.`, comment ? `\n${comment}` : ""].join("");
   return { ics, to: invite.organizer.address, subject: `${SUBJECT_PREFIX[options.response]}: ${title}`, body, partstat };
 }
+
+// Calendar providers that route replies through their own gateway: the organizer in an iCloud invitation is an
+// address at Apple's iMIP relay, while the message comes from noreply@email.apple.com. A reply to such an address
+// goes to the provider itself, so no organizer/sender mismatch warning is raised for it.
+const CALENDAR_RELAY_DOMAINS = new Set(["imip.me.com"]);
+
+/** Whether the answer would go to an organizer at another domain than the one the invitation came from. */
+export function organizerIsNotSender(organizer: string, senders: Array<{ address?: string }> | undefined): boolean {
+  const domain = (address: string | undefined) => (address ?? "").split("@").pop()?.toLowerCase();
+  const organizerDomain = domain(organizer);
+  return !(senders ?? []).some((entry) => domain(entry.address) === organizerDomain) && !CALENDAR_RELAY_DOMAINS.has(organizerDomain ?? "");
+}

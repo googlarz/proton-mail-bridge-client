@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { logger, type Logger } from "../utils/logger.js";
 
@@ -117,13 +117,19 @@ export class SyncLeader {
   }
 
   private readLease(): LeaseFile | undefined {
+    let fd: number | undefined;
     try {
-      const parsed = JSON.parse(readFileSync(this.path, "utf8")) as Partial<LeaseFile>;
+      // A FIFO here would block a plain read forever: open without blocking and accept a regular file only.
+      fd = openSync(this.path, constants.O_RDONLY | constants.O_NONBLOCK);
+      if (!fstatSync(fd).isFile()) return undefined;
+      const parsed = JSON.parse(readFileSync(fd, "utf8")) as Partial<LeaseFile>;
       if (typeof parsed.token === "string" && typeof parsed.pid === "number" && typeof parsed.heartbeatAt === "number") {
         return parsed as LeaseFile;
       }
     } catch {
       // missing or half-written: treated as no lease
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
     return undefined;
   }

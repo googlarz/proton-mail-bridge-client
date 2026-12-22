@@ -20,6 +20,7 @@ import { CommitmentService } from "./commitment-service.js";
 import { ContactService } from "./contact-service.js";
 import { EventLogService } from "./event-log-service.js";
 import { runRulesOnNewMail } from "../tools/rules-runner.js";
+import { withoutImported } from "../utils/imported-mail.js";
 import { readCached as readStyleProfile } from "../tools/style.js";
 import { ensureMailboxWriteAllowed, ensureSendAllowed } from "../utils/runtime-policy.js";
 
@@ -192,9 +193,12 @@ function buildAccountBundle(
       styleProfile: () => readStyleProfile(join(config.dataDir, "style-profile.json")),
     };
   };
-  backgroundSyncService.addNewMailHandler(async (emails) => announceNewMail(eventLog, emails, ownAddresses));
+  // Every handler sees only mail that arrived: what import_email placed is left out (see imported-mail.ts).
+  const onNewMail = (handler: (emails: EmailSummary[]) => Promise<void>) =>
+    backgroundSyncService.addNewMailHandler(async (emails) => handler(await withoutImported(config.dataDir, emails)));
+  onNewMail(async (emails) => announceNewMail(eventLog, emails, ownAddresses));
   // Replies and drafts are made after a sync has indexed new mail.
-  backgroundSyncService.addNewMailHandler(async (emails) => {
+  onNewMail(async (emails) => {
     const deps = autoresponderDeps();
     if (!deps.canSend && !deps.canDraft) return;
     const outcome = await autoresponderService.process(emails, ownAddresses, deps);
@@ -233,7 +237,7 @@ function buildAccountBundle(
     ownAddresses,
   };
   // The rules run after the autoresponder has looked at the same mail; a failure in one never stops the other.
-  backgroundSyncService.addNewMailHandler(async (emails) => {
+  onNewMail(async (emails) => {
     const outcome = await runRulesOnNewMail(bundle, emails);
     if (outcome && (outcome.changed > 0 || outcome.failed > 0)) {
       log.info("Rules ran on new mail", "RulesService", { account: account.slug, changed: outcome.changed, failed: outcome.failed, forwarded: outcome.forwarded });

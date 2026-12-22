@@ -1,4 +1,4 @@
-import { ensureMailboxWriteAllowed } from "../utils/runtime-policy.js";
+import { ensureEmailActionAllowed } from "../utils/runtime-policy.js";
 import { withAudit } from "./audit.js";
 import { buildThreadBrief } from "./actions.js";
 import { type ActionableThreadSummary, type EmailAddress, type EmailSummary, type SearchEmailsInput, type ThreadDetail } from "../types/index.js";
@@ -1231,7 +1231,8 @@ export async function handleReadingTool(name: string, args: Record<string, unkno
     }
 
     case "import_email": {
-      ensureMailboxWriteAllowed(config.runtime);
+      // Writing a message into a folder of the caller's choice is a move into it: a policy without "move" refuses it.
+      ensureEmailActionAllowed(config.runtime, "move");
       const rawText = optionalString(args, "raw");
       const rawBase64 = optionalString(args, "rawBase64");
       if (!rawText && !rawBase64) {
@@ -1274,12 +1275,15 @@ export async function handleReadingTool(name: string, args: Record<string, unkno
       const info = extractUnsubscribeInfo(detail);
       return createTextResult({
         emailId: prefixedIdFor(bundle, detail.id),
-        hasUnsubscribeHeader: Boolean(info.mailto || info.url),
+        hasUnsubscribeHeader: Boolean(info.mailto || info.url || info.unclear !== undefined),
         mailto: info.mailto,
         ...(info.mailtoSubject ? { mailtoSubject: info.mailtoSubject } : {}),
         ...(info.mailtoBody ? { mailtoBody: info.mailtoBody } : {}),
         url: info.url,
-        note: info.url
+        ...(info.unclear !== undefined ? { unclearHeader: info.unclear } : {}),
+        note: info.unclear !== undefined
+          ? "The List-Unsubscribe header is not one clean mailto address, so unsubscribe_sender will not send. The user can act on it by hand if they trust the sender."
+          : info.url
           ? "This server never auto-fetches unsubscribe URLs — open the url yourself, or use unsubscribe_sender if mailto is also set."
           : undefined,
       });

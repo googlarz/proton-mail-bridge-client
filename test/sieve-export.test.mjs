@@ -10,7 +10,7 @@ import { handleRuleTool } from "../dist/tools/rules.js";
 const rule = (id, name, when, actions, enabled = true) => ({ id, name, enabled, when, actions, createdAt: "2026-01-01T00:00:00.000Z" });
 
 const AUTOMATED =
-  'anyof (exists "list-unsubscribe", exists "list-id", exists "x-auto-response-suppress", header :is "precedence" ["bulk", "list", "junk"], allof (exists "auto-submitted", not header :is "auto-submitted" "no"))';
+  'anyof (exists "list-unsubscribe", exists "list-id", exists "x-auto-response-suppress", exists "x-autoreply", exists "x-loop", header :is "precedence" ["bulk", "list", "junk", "auto_reply"], allof (exists "auto-submitted", not header :is "auto-submitted" "no"))';
 
 // RFC 5228 lexical structure, enough to tell code from data: hash and bracket comments, quoted strings with
 // backslash escapes, and everything else as code tokens.

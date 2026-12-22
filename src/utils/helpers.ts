@@ -3,6 +3,7 @@ import { sep as pathSeparator, win32 } from "node:path";
 import { cleanContactText } from "./contact-text.js";
 import type { MessageAddressObject, MessageStructureObject } from "imapflow";
 import TurndownService from "turndown";
+import { htmlTooComplex } from "./html-limits.js";
 import type {
   EmailAddress,
   EmailAttachmentSummary,
@@ -329,6 +330,14 @@ export function stripHtmlToText(value?: string): string | undefined {
   return previewText(decodeHtmlEntities(withoutTags), 10_000);
 }
 
+/** Like stripHtmlToText, but the whole text (up to 1 MB) with its line breaks: the body of markup not converted. */
+export function htmlToPlainText(value: string): string {
+  const text = removeHtmlBlocks(removeHtmlBlocks(removeHtmlComments(value), "style"), "script")
+    .replace(/<(?:br|\/p|\/div|\/li|\/tr|\/h[1-6])\b[^<>]*>/gi, "\n")
+    .replace(/<[^<>]*>/g, " ");
+  return decodeHtmlEntities(text).replace(/[ \t\r\f]+/g, " ").replace(/ ?\n[ \n]*/g, "\n").trim().slice(0, 1_000_000);
+}
+
 const NAMED_HTML_ENTITIES: Record<string, string> = { nbsp: " ", amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
 
 // One pass, so "&amp;lt;" stays "&lt;" instead of being decoded twice into "<".
@@ -450,7 +459,8 @@ export function shortenLongLinks(markdown: string, maxUrlLength = 100): string {
   //  - any other address: mailparser writes an HTML mail's links into its text as "text [url]", and plain-text mail
   //    carries bare addresses.
   return markdown.replace(
-    /\[([^\]]*)\]\((https?:\/\/[^\s)]+)([^)]*)\)|https?:\/\/[^\s<>\])"']+/g,
+    // Every repetition is bounded or stops at the next "](", so a long run of "[" costs linear time.
+    /\[([^\]]{0,500})\]\((https?:\/\/(?:(?!\]\()[^\s)])+)((?:\s[^)]{0,500})?)\)|https?:\/\/[^\s<>\])"']+/g,
     (match, text?: string, markdownUrl?: string) => {
       if (text !== undefined && markdownUrl !== undefined) {
         if (markdownUrl.length <= maxUrlLength || KEEP_LINK.test(markdownUrl) || KEEP_LINK.test(text)) return match;
@@ -472,7 +482,7 @@ export function htmlToMarkdown(value?: string): string | undefined {
   // Markup nested thousands deep without closing is a hostile pattern (turndown's work grows with the
   // square of it); real mail nests tens of levels, so fall back to the linear text stripper.
   const html = value.length > MARKDOWN_INPUT_LIMIT ? value.slice(0, MARKDOWN_INPUT_LIMIT) : value;
-  if (exceedsHtmlDepth(html, MARKDOWN_DEPTH_LIMIT)) {
+  if (exceedsHtmlDepth(html, MARKDOWN_DEPTH_LIMIT) || htmlTooComplex(html)) {
     return stripHtmlToText(html);
   }
 
@@ -1094,7 +1104,8 @@ const MAX_FILE_NAME_BYTES = 200;
 function cleanFileName(value: string): string {
   return value
     .normalize("NFC")
-    .replace(/[\u0000-\u001f\u007f]/g, "")
+    // Controls, and the bidi overrides and tag characters that make a name read as another one ("x<RLO>fdp.exe").
+    .replace(/[\u0000-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u{e0000}-\u{e007f}]/gu, "")
     .replace(/[\\/:*?"<>|]+/g, "_")
     .replace(/\.\./g, "_")
     .trim()
@@ -1110,7 +1121,8 @@ export function sanitizeFileName(filename?: string, fallback = "attachment"): st
   if (!name) {
     name = cleanFileName(fallback) || "attachment";
   }
-  if (WINDOWS_RESERVED_NAME.test(name.split(".")[0])) {
+  // A leading dot would hide the file, or plant a settings file (".zshrc") where the folder is a home directory.
+  if (name.startsWith(".") || WINDOWS_RESERVED_NAME.test(name.split(".")[0])) {
     name = `_${name}`;
   }
   if (Buffer.byteLength(name) > MAX_FILE_NAME_BYTES) {

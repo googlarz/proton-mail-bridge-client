@@ -109,10 +109,13 @@ test("question: the Bcc line is not cut off by the length cap", async () => {
   });
 });
 
-test("question: 200 recipients - the person is told how many are hidden", async () => {
+test("question: every recipient is named in full, and a call that cannot name them all is refused unasked", async () => {
   await withServer(async ({ call, asked }) => {
-    await call("send_email", { to: Array.from({ length: 200 }, (_, i) => `u${i}@example.com`), subject: "s", body: "b" });
-    assert.match(asked[0], /and 195 more/);
+    await call("send_email", { to: Array.from({ length: 100 }, (_, i) => `u${i}@example.com`), subject: "s", body: "b" });
+    assert.match(asked[0], /"u0@example\.com", .*"u99@example\.com"/);
+    const refused = await call("send_email", { to: Array.from({ length: 500 }, (_, i) => `u${i}@example.com`), subject: "s", body: "b" });
+    assert.match(refused.content[0].text, /too many to show/);
+    assert.equal(asked.length, 1);
   });
 });
 
