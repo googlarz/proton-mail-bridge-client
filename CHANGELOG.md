@@ -4,6 +4,12 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [2.24.1] — 2026-12-22
+
+### Changed
+
+- Dependency updates: imapflow 2.15.0, mailparser 3.15.5 (with nodemailer 10.6.7), sanitize-html 2.19.0, unpdf 3.1.0.
+
 ## [2.24.0] — 2026-12-21
 
 A review of the whole server, with fixes across the command line, installer, rules, drafts, mail operations and audit log. Read **Changed behaviour** before upgrading.
