@@ -4,6 +4,10 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **New mail stayed out of the local index while a `full` sync was still walking a folder's history.** New UIDs were only fetched once the walk had reached UID 1. With `PROTONMAIL_AUTO_SYNC_FULL=true` the daily re-walk starts this again, and in a folder with high UIDs it takes days. New mail is now fetched first and the walk continues afterwards.
+
 ## [2.25.2] — 2026-12-22
 
 ### Dependencies

@@ -551,6 +551,29 @@ export function planFolderSync(input: {
     const uidValidityMatches =
       !input.checkpoint?.uidValidity || !input.uidValidity || input.checkpoint.uidValidity === input.uidValidity;
     const priorFloor = uidValidityMatches ? input.checkpoint?.backfilledToUid : undefined;
+    const priorHighest = input.checkpoint?.highestUid ?? 0;
+    const catchUpCursor = input.checkpoint?.incrementalResumeUid;
+    // Bounded catch-up of the new range, walked forward with the same
+    // incrementalResumeUid cursor the incremental path uses. This used to jump
+    // straight to the newest `limit` UIDs and then move highestUid to the top, so
+    // a large arrival (checkpoint 100, server at 1100, limit 50) silently left
+    // UIDs 101..1050 out of the index for good. highestUid only advances once the
+    // window reaches the top (see the reachesTop handling in syncFolder).
+    const catchUpPlan = (floor: number): FolderSyncPlan => {
+      const startUid = Math.max(1, catchUpCursor !== undefined && catchUpCursor >= priorHighest ? catchUpCursor + 1 : priorHighest + 1);
+      const endUid = Math.min(highestKnownUid, startUid + input.limit - 1);
+      return {
+        folder: input.folder,
+        strategy: "full",
+        changed: true,
+        startUid,
+        endUid,
+        highestKnownUid,
+        backfilledToUid: floor,
+        incrementalResumeUid: endUid === highestKnownUid ? undefined : endUid,
+        catchUp: true,
+      };
+    };
 
     if (priorFloor !== undefined && priorFloor <= 1) {
       // Already backfilled all the way back to UID 1 in a previous call.
@@ -558,8 +581,6 @@ export function planFolderSync(input: {
       // that arrived *after* backfill completed — otherwise, once a folder
       // finishes backfilling, full:true silently stops discovering any new
       // mail forever, even as highestKnownUid keeps growing.
-      const priorHighest = input.checkpoint?.highestUid ?? 0;
-      const catchUpCursor = input.checkpoint?.incrementalResumeUid;
 
       // Deletions and flag changes on already-indexed mail are only ever noticed by
       // re-examining old UIDs, which forward fetching never does. So re-walk history
@@ -594,25 +615,7 @@ export function planFolderSync(input: {
       }
 
       if (highestKnownUid > priorHighest) {
-        // Bounded catch-up of the new range, walked forward with the same
-        // incrementalResumeUid cursor the incremental path uses. This used to jump
-        // straight to the newest `limit` UIDs and then move highestUid to the top, so
-        // a large arrival (checkpoint 100, server at 1100, limit 50) silently left
-        // UIDs 101..1050 out of the index for good. highestUid only advances once the
-        // window reaches the top (see the reachesTop handling in syncFolder).
-        const startUid = Math.max(1, catchUpCursor !== undefined && catchUpCursor >= priorHighest ? catchUpCursor + 1 : priorHighest + 1);
-        const endUid = Math.min(highestKnownUid, startUid + input.limit - 1);
-        return {
-          folder: input.folder,
-          strategy: "full",
-          changed: true,
-          startUid,
-          endUid,
-          highestKnownUid,
-          backfilledToUid: priorFloor,
-          incrementalResumeUid: endUid === highestKnownUid ? undefined : endUid,
-          catchUp: true,
-        };
+        return catchUpPlan(priorFloor);
       }
 
       if (countChanged || reconcileDue) {
@@ -625,6 +628,13 @@ export function planFolderSync(input: {
         highestKnownUid,
         backfilledToUid: priorFloor,
       };
+    }
+
+    // A history walk still in progress must not hide new mail either: at `limit` UIDs per
+    // call a folder with a wide UID range takes days to reach UID 1. Fetch the new range
+    // first and keep the floor, so the walk continues where it was on the next call.
+    if (priorFloor !== undefined && priorHighest > 0 && highestKnownUid > priorHighest) {
+      return catchUpPlan(priorFloor);
     }
 
     const endUid = priorFloor !== undefined ? priorFloor - 1 : highestKnownUid;
