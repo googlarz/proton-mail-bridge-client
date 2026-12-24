@@ -325,6 +325,41 @@ test("planFolderSync full:true tops up new mail after backfill has completed", (
   assert.equal(plan.backfilledToUid, 1, "backfill floor must stay at 1 — this is a top-up, not further backfill");
 });
 
+test("planFolderSync full:true fetches new mail while a backfill is still in progress, then resumes the backfill", () => {
+  // New UIDs used to be ignored until the walk reached UID 1, which takes days at
+  // `limit` UIDs per call in a folder whose UIDs run past 100000.
+  const base = { folder: "INBOX", exists: 232, uidNext: 104159, uidValidity: "999", full: true, limit: 100 };
+  const checkpoint = { folder: "INBOX", uidValidity: "999", highestUid: 104126, backfilledToUid: 81027, total: 200 };
+
+  const newMail = planFolderSync({ ...base, checkpoint });
+  assert.equal(newMail.startUid, 104127);
+  assert.equal(newMail.endUid, 104158);
+  assert.equal(newMail.backfilledToUid, 81027, "the backfill floor must not move");
+  assert.equal(newMail.catchUp, true);
+
+  const resumed = planFolderSync({ ...base, checkpoint: { ...checkpoint, highestUid: 104158, total: 232 } });
+  assert.equal(resumed.startUid, 80927);
+  assert.equal(resumed.endUid, 81026);
+  assert.equal(resumed.backfilledToUid, 80927);
+});
+
+test("planFolderSync full:true walks a large arrival during a backfill forward in bounded windows without gaps", () => {
+  const base = { folder: "INBOX", exists: 500, uidNext: 1251, uidValidity: "999", full: true, limit: 100 };
+  let checkpoint = { folder: "INBOX", uidValidity: "999", highestUid: 1000, backfilledToUid: 600 };
+  const ranges = [];
+  for (let i = 0; i < 4; i++) {
+    const plan = planFolderSync({ ...base, checkpoint });
+    ranges.push([plan.startUid, plan.endUid]);
+    checkpoint = {
+      ...checkpoint,
+      highestUid: plan.endUid === plan.highestKnownUid ? plan.highestKnownUid : checkpoint.highestUid,
+      backfilledToUid: plan.backfilledToUid,
+      incrementalResumeUid: plan.incrementalResumeUid,
+    };
+  }
+  assert.deepEqual(ranges, [[1001, 1100], [1101, 1200], [1201, 1250], [500, 599]]);
+});
+
 test("planFolderSync full:true restarts backfill from the newest window when uidValidity changed", () => {
   const plan = planFolderSync({
     folder: "Archive",
