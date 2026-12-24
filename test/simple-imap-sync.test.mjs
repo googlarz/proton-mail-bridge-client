@@ -16,6 +16,7 @@ import {
   SEARCH_FILTER_BATCH_SIZE,
   SimpleIMAPService,
 } from "../dist/services/simple-imap-service.js";
+import { LocalIndexService } from "../dist/services/local-index-service.js";
 
 function createConfig() {
   return {
@@ -358,6 +359,79 @@ test("planFolderSync full:true walks a large arrival during a backfill forward i
     };
   }
   assert.deepEqual(ranges, [[1001, 1100], [1101, 1200], [1201, 1250], [500, 599]]);
+});
+
+// A full sync over a fake mailbox through the real path: stored checkpoint -> collectFolderForIndex -> index.
+function createFullSyncHarness(initialTop) {
+  const config = createConfig();
+  const service = new SimpleIMAPService(config);
+  const index = new LocalIndexService(config);
+  const uids = new Set(Array.from({ length: initialTop }, (_, i) => i + 1));
+  let uidNext = initialTop + 1;
+  const fetched = new Set();
+  const client = {
+    usable: true,
+    get mailbox() {
+      return { path: "INBOX", uidNext, uidValidity: 1n, exists: uids.size };
+    },
+    fetch: async function* (range) {
+      const [from, to] = range.split(":").map((part) => (part === "*" ? uidNext - 1 : Number(part)));
+      for (const uid of uids) {
+        if (uid < from || uid > to) continue;
+        // "1:*" is the flags sweep, which does not index anything.
+        if (!range.endsWith("*")) fetched.add(uid);
+        yield { uid, seq: uid, flags: new Set(), envelope: { subject: `mail ${uid}` }, internalDate: new Date(), size: 1, bodyStructure: {} };
+      }
+    },
+  };
+  service.withMailbox = async (_folder, _readOnly, action) => action(client);
+  service.getFolders = async () => [{ path: "INBOX", name: "INBOX", delimiter: "/", listed: true, subscribed: true, flags: [] }];
+  return {
+    index,
+    fetched,
+    deliver() {
+      uids.add(uidNext);
+      return uidNext++;
+    },
+    expunge: (uid) => uids.delete(uid),
+    async sync(limit) {
+      // lastSyncAt has millisecond resolution; two real syncs never share one.
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      const snapshot = await service.collectEmailsForIndex({
+        folder: "INBOX", full: true, limitPerFolder: limit, checkpoints: await index.getSyncCheckpointMap(),
+      });
+      await index.recordSnapshot(snapshot);
+      return (await index.getSyncCheckpointMap()).INBOX;
+    },
+  };
+}
+
+test("full sync with new mail before every call still walks history down to UID 1 and fetches every new UID", async (t) => {
+  const mailbox = createFullSyncHarness(100);
+  t.after(() => mailbox.index.close());
+
+  let checkpoint = await mailbox.sync(10);
+  const delivered = [];
+  for (let call = 0; call < 40 && checkpoint.backfilledToUid > 1; call++) {
+    delivered.push(mailbox.deliver());
+    const previousHighest = checkpoint.highestUid;
+    checkpoint = await mailbox.sync(10);
+    assert.ok(checkpoint.highestUid >= previousHighest, "a history window must not roll highestUid back");
+  }
+  assert.equal(checkpoint.backfilledToUid, 1, "the walk must advance although every call finds new mail");
+
+  await mailbox.sync(10);
+  for (let uid = 1; uid <= delivered.at(-1); uid++) assert.ok(mailbox.fetched.has(uid), `UID ${uid} must be fetched`);
+});
+
+test("full sync sets highestUid to the server's top when the newest UIDs were expunged", async (t) => {
+  const mailbox = createFullSyncHarness(20);
+  t.after(() => mailbox.index.close());
+  mailbox.expunge(19);
+  mailbox.expunge(20);
+
+  const checkpoint = await mailbox.sync(50);
+  assert.equal(checkpoint.highestUid, 20, "otherwise the next call plans an empty catch-up over the expunged UIDs");
 });
 
 test("planFolderSync full:true restarts backfill from the newest window when uidValidity changed", () => {

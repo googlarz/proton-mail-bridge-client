@@ -261,7 +261,16 @@ function matchesAddress(pattern: string, address: string, tags: string[] = []): 
 const LINK = /(?<![\w@.-])(?:(?:https?|ftp):\/\/\S*|mailto:\S*|www\.\S+)|(?<![\p{L}\p{N}_@.-])(?:(?:[\p{L}\p{N}-]+\.)+(?:\p{L}{2,24}\/\S*|(?:com|net|org|info|biz|io|co|me|ru|cn|xyz|top|app|dev|link|click|online|site|shop|pl|de|uk|eu|example)(?![\p{L}\p{N}.-]|@)(?::\d+)?))/giu;
 // An RFC 5322 line is at most 998 characters; nothing longer is worth repeating.
 const MAX_LINK_SCAN = 1000;
-const withoutLinks = (value: string): string => value.slice(0, MAX_LINK_SCAN).replace(LINK, "").replace(/\s{2,}/g, " ").trim();
+function withoutLinks(value: string): string {
+  let text = value.slice(0, MAX_LINK_SCAN);
+  let before: string;
+  // Until nothing changes, so that what is left around a removed link never makes a new one.
+  do {
+    before = text;
+    text = text.replace(LINK, "");
+  } while (text !== before);
+  return text.replace(/\s{2,}/g, " ").trim();
+}
 
 function firstName(display: string | undefined, address: string): string {
   const name = (display ?? "").replace(/["<>]/g, "").trim();

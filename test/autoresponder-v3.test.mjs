@@ -271,3 +271,12 @@ test("preview_autoresponder shows the language and which text each message would
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test("links in the sender's subject are removed completely, also nested ones", () => {
+  const rule = { enabled: true, subject: "{subject}", body: "{subject}" };
+  for (const subject of ["Hi (http://a.example/x) there", "Hi (www.a.example) (evil.com) there", "Hi mailto:a@b.example there"]) {
+    const text = renderText("{subject}", rule, mail({ subject }));
+    assert.doesNotMatch(text, /http|www|mailto|\.com|\.example/, subject);
+    assert.equal(renderText("{subject}", rule, mail({ subject: text })), text, "a second pass finds nothing more");
+  }
+});

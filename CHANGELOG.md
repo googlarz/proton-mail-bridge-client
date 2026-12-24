@@ -4,9 +4,13 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [2.25.3] — 2026-12-24
+
 ### Fixed
 
-- **New mail stayed out of the local index while a `full` sync was still walking a folder's history.** New UIDs were only fetched once the walk had reached UID 1. With `PROTONMAIL_AUTO_SYNC_FULL=true` the daily re-walk starts this again, and in a folder with high UIDs it takes days. New mail is now fetched first and the walk continues afterwards.
+- Two CodeQL alerts, neither exploitable: links in a sender's subject or name are now removed until nothing changes, and `List-Unsubscribe` is read one token at a time instead of by one large pattern. Results are unchanged.
+- **New mail stayed out of the local index while a `full` sync was still walking a folder's history.** New UIDs were only fetched once the walk had reached UID 1. With `PROTONMAIL_AUTO_SYNC_FULL=true` the daily re-walk starts this again, and in a folder with high UIDs it takes days. New mail is now fetched while the walk is running: the two take turns, so a steady trickle of new mail does not stall the walk either. (While every sync brings at least a full batch of new mail, the walk waits until that is caught up.)
+- A sync no longer runs one empty pass after the newest messages of a folder were deleted.
 
 ## [2.25.2] — 2026-12-22
 

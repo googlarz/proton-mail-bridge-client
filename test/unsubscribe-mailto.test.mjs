@@ -82,3 +82,19 @@ test("unsubscribe_sender sends the subject and body the sender asked for", async
     await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test("a List-Unsubscribe header is read entry by entry, in linear time", () => {
+  const read = (header) => extractUnsubscribeInfo({ headers: { "list-unsubscribe": [header] }, from: [] });
+  for (const header of ["<mailto:u@x.example>,", "(a) <mailto:u@x.example> (b) (c), ", "<mailto:u@x.example>(x),"]) {
+    assert.equal(read(header).mailto, "u@x.example", header);
+  }
+  for (const header of [",<mailto:u@x.example>", "<mailto:u@x.example>,,", "<mailto:u@x.example> <https://x.example/>", "<mailto:u@x.example>, (x)", "<mailto:u@x.example> x"]) {
+    assert.equal(read(header).mailto, undefined, header);
+    assert.equal(typeof read(header).unclear, "string", header);
+  }
+  for (const header of ["\t".repeat(300_000) + "x", "(" + ")(".repeat(150_000), "()".repeat(150_000)]) {
+    const start = performance.now();
+    assert.equal(read(header).mailto, undefined);
+    assert.ok(performance.now() - start < 5000);
+  }
+});

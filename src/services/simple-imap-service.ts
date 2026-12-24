@@ -631,9 +631,12 @@ export function planFolderSync(input: {
     }
 
     // A history walk still in progress must not hide new mail either: at `limit` UIDs per
-    // call a folder with a wide UID range takes days to reach UID 1. Fetch the new range
-    // first and keep the floor, so the walk continues where it was on the next call.
-    if (priorFloor !== undefined && priorHighest > 0 && highestKnownUid > priorHighest) {
+    // call a folder with a wide UID range takes days to reach UID 1. Nor may steady new mail
+    // stall the walk, so the two take turns (a catch-up of several windows finishes first).
+    // Only a walk moves lastFullSyncAt, so it equals lastSyncAt when the last pass walked.
+    const walkedLast = input.checkpoint?.lastSyncAt === input.checkpoint?.lastFullSyncAt;
+    const catchUpDue = catchUpCursor !== undefined || walkedLast;
+    if (priorFloor !== undefined && priorHighest > 0 && highestKnownUid > priorHighest && catchUpDue) {
       return catchUpPlan(priorFloor);
     }
 
@@ -4396,9 +4399,10 @@ export class SimpleIMAPService {
       }
 
       // A backfill-continuation window's endUid is an older UID than the
-      // mailbox's true current top (highestKnownUid) — only derive
-      // highestUid from what was actually fetched when this window reaches
-      // that top; otherwise keep the existing checkpoint's highestUid
+      // mailbox's true current top (highestKnownUid) — only move highestUid
+      // to that top when this window reaches it (not to the newest fetched
+      // UID, which is lower after an expunge and would cause an empty pass);
+      // otherwise keep the existing checkpoint's highestUid
       // unchanged; using this batch's (much lower) fetched UIDs here would
       // silently roll the incremental-sync high-water-mark backward and
       // make every subsequent incremental sync think a huge amount of
@@ -4407,9 +4411,7 @@ export class SimpleIMAPService {
       // its endUid is also below highestKnownUid until the last batch closes
       // the gap.
       const reachesTop = plan.endUid === plan.highestKnownUid;
-      const highestUid = reachesTop
-        ? emails.reduce((max, email) => Math.max(max, email.uid), 0) || plan.highestKnownUid
-        : (input.checkpoint?.highestUid ?? plan.highestKnownUid);
+      const highestUid = reachesTop ? plan.highestKnownUid : (input.checkpoint?.highestUid ?? plan.highestKnownUid);
       const done = {
         checkpoint: {
           folder,

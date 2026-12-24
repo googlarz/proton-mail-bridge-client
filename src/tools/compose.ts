@@ -116,14 +116,32 @@ export function parseUnsubscribeMailto(value: string): { address: string; subjec
 // RFC 2369: "<uri>" entries separated by commas, with comments allowed around them. Anything else, or more than one
 // mailto address, is undefined: an address must never be guessed out of a header.
 function parseListUnsubscribe(header: string): { mail?: ReturnType<typeof parseUnsubscribeMailto>; url?: string } | undefined {
-  const entry = /\s*(?:\([^()<>]*\)\s*)*<([^<>]*)>\s*(?:\([^()<>]*\)\s*)*(?:,|$)/y;
+  // One token at a time (a space, a comment, a <uri> or a comma), so no part of the header is matched twice.
+  const token = /\s|\([^()<>]*\)|<([^<>]*)>|,/y;
   const uris: string[] = [];
   const value = header.trimEnd();
-  while (entry.lastIndex < value.length) {
-    const uri = entry.exec(value)?.[1].replace(/\r?\n[ \t]+/g, "").trim();
-    if (!uri || !/^(?:mailto|https?):\S+$/i.test(uri)) return undefined;
-    uris.push(uri);
+  let afterUri = false;
+  let pendingComment = false;
+  while (token.lastIndex < value.length) {
+    const match = token.exec(value);
+    if (!match) return undefined;
+    const [text, written] = match;
+    if (written !== undefined) {
+      const uri = written.replace(/\r?\n[ \t]+/g, "").trim();
+      if (afterUri || !/^(?:mailto|https?):\S+$/i.test(uri)) return undefined;
+      uris.push(uri);
+      afterUri = true;
+      pendingComment = false;
+    } else if (text === ",") {
+      if (!afterUri) return undefined;
+      afterUri = false;
+      pendingComment = false;
+    } else if (text.startsWith("(")) {
+      pendingComment = true;
+    }
   }
+  // A comment after the last comma belongs to no entry.
+  if (!afterUri && pendingComment) return undefined;
   const mailtos = uris.filter((uri) => /^mailto:/i.test(uri));
   const mail = mailtos.length === 1 ? parseUnsubscribeMailto(mailtos[0]) : undefined;
   if (uris.length === 0 || mailtos.length > 1 || (mailtos.length === 1 && !mail)) return undefined;
