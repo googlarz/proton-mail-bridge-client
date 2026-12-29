@@ -1295,9 +1295,17 @@ export class SimpleIMAPService {
 
       if (outcome === "hard-timeout" || outcome === "yield-forced") {
         timedOutHard = true;
+        // Read before disconnect() changes them. elapsedMs far above timeoutMs means the timers fired late
+        // (a sleeping machine); close to timeoutMs means the break itself did not end the IDLE.
         this.log.warn("IMAP IDLE exceeded its hard timeout; disconnecting to clear stuck state", "IMAPService", {
           folder,
           timeoutMs,
+          outcome,
+          elapsedMs: Date.now() - idleStartedAt,
+          breakRequested: idleBreakRequested,
+          idling: Boolean(idleClient.idling),
+          breakerPresent: typeof idleClient.preCheck === "function",
+          waitingOperations: this._pendingMailboxOps,
         });
         // Force-disconnect rather than trying to gracefully unwind — a dropped
         // connection is unambiguous where imapflow's own break mechanism just

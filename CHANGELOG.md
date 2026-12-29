@@ -4,6 +4,12 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [2.25.4] — 2026-12-29
+
+### Changed
+
+- The log line for an IMAP IDLE that had to be dropped now says why it was dropped and how long it had run (`outcome`, `elapsedMs`, the state of the library's IDLE and the number of waiting operations), to tell a slept machine, a waiting operation and a failed break apart. No mail content is logged.
+
 ## [2.25.3] — 2026-12-24
 
 ### Fixed
