@@ -71,7 +71,11 @@ export interface SnoozeRecord {
   // The email's current composite id — updates on every move (snooze-out,
   // wake, or cancel-restore) since IMAP UIDs change when a message moves.
   currentEmailId: string;
+  // Read from the snooze folder before the first move back, so a move whose answer was lost can be found again.
+  messageId?: string;
   wokenAt?: string;
+  /** When a record without a completion time of its own ended; retention counts from here. */
+  closedAt?: string;
   failureReason?: string;
   // Why waking did not move anything although it did not fail.
   note?: string;
@@ -114,8 +118,12 @@ export interface DeliveryQueueRecord {
   status: DeliveryQueueStatus;
   payload: SendEmailInput;
   sentAt?: string;
+  /** When a failed or canceled record ended; retention counts from here. */
+  closedAt?: string;
   sentMessageId?: string;
   failureReason?: string;
+  // A "failed" send that may nevertheless have been delivered: check the Sent folder; never resend it unasked.
+  outcomeUnknown?: boolean;
   // Set only for kind:"scheduled_send" entries created from schedule_draft —
   // lets send_draft detect and refuse a still-pending scheduled send for the
   // same draft, instead of firing a second, independent send. See the
@@ -614,6 +622,8 @@ export interface ProtonRuntimeConfig {
   allowEmptyFolder: boolean;
   restrictOutboundToSelf: boolean;
   allowFileDownloadDir?: string;
+  /** allowFileDownloadDir when it is the folder the user chose when asked, not the environment setting. */
+  rememberedDownloadDir?: string;
   /** Folder outgoing attachments may be read from (PROTONMAIL_ALLOW_ATTACH_DIR). Unset: attachmentPaths is refused. */
   allowAttachDir?: string;
   /** Most bytes of attachments on one message (PROTONMAIL_MAX_ATTACHMENT_BYTES, default 25 MiB). */

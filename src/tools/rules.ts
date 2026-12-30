@@ -5,7 +5,7 @@ import { exportSieve } from "../services/sieve-export.js";
 import type { EmailSummary } from "../types/index.js";
 import { ensureDestructiveConfirmed, ensureEmailActionAllowed, ensureMailboxWriteAllowed, ensureOutboundRecipientsAllowed, ensureSendAllowed } from "../utils/runtime-policy.js";
 import { assertApprovedContentUnchanged, contentDigest, ruleApprovalDigest } from "../utils/approval.js";
-import { normalizeBoolean, optionalBoolean, optionalInteger } from "../utils/helpers.js";
+import { normalizeBoolean, optionalBoolean, optionalInteger, withAccountPrefix } from "../utils/helpers.js";
 import { optionalString, requireString } from "./args.js";
 import { withAudit } from "./audit.js";
 import type { ToolContext } from "./context.js";
@@ -84,7 +84,9 @@ export async function handleRuleTool(name: string, args: Record<string, unknown>
 
     case "get_rules": {
       const state = await target.rulesService.get();
-      return createTextResult({ account: target.account.address, ...state });
+      const slug = ctx.responseSlug(target);
+      const recent = state.recent.map((entry) => ({ ...entry, messageId: withAccountPrefix(slug, entry.messageId) }));
+      return createTextResult({ account: target.account.address, ...state, recent });
     }
 
     case "set_rule": {
@@ -160,9 +162,13 @@ export async function handleRuleTool(name: string, args: Record<string, unknown>
         }
       }
       const outcome = await withAudit(target.auditService, name, { ...args, dryRun }, async () => executePlan(target, plan, { automatic: false, dryRun, limit }));
+      // Ids and the undoId of another account carry its prefix, like every other tool's, so they can be passed back.
+      const slug = ctx.responseSlug(target);
       return createTextResult({
         account: target.account.address,
         ...outcome,
+        results: outcome.results.map((entry) => ({ ...entry, id: withAccountPrefix(slug, entry.id) })),
+        ...(outcome.undo ? { undo: { ...outcome.undo, undoId: withAccountPrefix(slug, outcome.undo.undoId) } } : {}),
         matched: plan.length,
         ...(plan.length > limit ? { note: `${plan.length - limit} more match; this run covers the first ${limit}.` } : {}),
         ...(dryRun ? { next: "This was a preview; nothing changed. Run apply_rules with dryRun:false to do it." } : {}),

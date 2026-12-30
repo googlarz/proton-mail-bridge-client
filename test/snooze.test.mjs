@@ -390,8 +390,8 @@ test("checkDue stops retrying a permanently-failing wake and marks it terminally
 test("startup recovery leaves a 'waking' record alone when its owner PID is still alive (second instance, same dataDir)", async () => {
   // Regression for: a second server process starting against a shared
   // dataDir must not stomp on a first process's live, in-flight wake just
-  // because it finds a "waking" record — that record's owner (this test
-  // process itself, via process.pid) is demonstrably alive.
+  // because it finds a "waking" record — that record's owner (another
+  // process: the test runner's parent) is demonstrably alive.
   await withTempDir(async (dataDir) => {
     const imap = fakeImap();
     const { mkdir, writeFile } = await import("node:fs/promises");
@@ -409,7 +409,7 @@ test("startup recovery leaves a 'waking' record alone when its owner PID is stil
             status: "waking",
             originalFolder: "INBOX",
             currentEmailId: "Folders/MCP-Snoozed::7",
-            ownerPid: process.pid,
+            ownerPid: process.ppid,
             claimedAt: new Date(Date.now() - 5_000).toISOString(),
           },
         },

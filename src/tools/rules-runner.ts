@@ -1,6 +1,6 @@
 import type { AccountBundle } from "../services/account-manager.js";
-import type { MailRule, PlannedChange, RuleLogEntry } from "../services/rules-service.js";
-import { planChanges } from "../services/rules-service.js";
+import type { DeferredChange, MailRule, PlannedChange, RuleLogEntry } from "../services/rules-service.js";
+import { FORWARD_DAILY_LIMIT, planChanges } from "../services/rules-service.js";
 import type { JournalItem } from "../services/undo-journal-service.js";
 import type { EmailSummary, SendEmailInput, UndoSummary } from "../types/index.js";
 import { labelMatchesFolder, parseEmailId } from "../utils/helpers.js";
@@ -41,7 +41,14 @@ export interface RunResult {
   results: ChangeResult[];
   /** A real run asked for by hand: how to put its moves, labels and marks back (undo_plan). */
   undo?: UndoSummary;
+  /** The actions happened, but writing the rules' own log failed. */
+  warning?: string;
 }
+
+/** After this many failed tries a message is given up on. */
+const MAX_ATTEMPTS = 5;
+
+const deferKey = (email: EmailSummary): string => email.messageId || email.id;
 
 /** What a planned change would do; empty when the message is already as the rules want it. */
 export function describe(change: PlannedChange): string[] {
@@ -125,19 +132,52 @@ export async function forwardMessage(bundle: AccountBundle, emailId: string, to:
   }
 }
 
+// Whether the label folder already holds this message; unknown counts as no.
+async function carriesLabel(bundle: AccountBundle, email: EmailSummary, label: string): Promise<boolean> {
+  if (!email.messageId) return false;
+  try {
+    const folder = label.startsWith("Labels/") ? label : `Labels/${label}`;
+    return (await bundle.imapService.findUidsByMessageId(folder, email.messageId)).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+// The flag as the server has it now; undefined when it cannot be read.
+async function isSeen(bundle: AccountBundle, folder: string, uid: number, uidValidity?: string): Promise<boolean | undefined> {
+  try {
+    const flags = (await bundle.imapService.snapshotMessages(folder, [uid], uidValidity)).get(uid)?.flags;
+    return flags?.includes("\\Seen");
+  } catch {
+    return undefined;
+  }
+}
+
 /** Carries out `plan`. With dryRun it only describes. Records handled messages and a log unless it is a dry run. */
-export async function executePlan(bundle: AccountBundle, plan: PlannedChange[], options: RunOptions): Promise<RunResult> {
+export async function executePlan(bundle: AccountBundle, plan: PlannedChange[], options: RunOptions, pending: DeferredChange[] = []): Promise<RunResult> {
   // A message the rules would leave as it is (already read, say) is not a change.
-  const limited = plan.filter((change) => describe(change).length > 0).slice(0, options.limit);
+  const actionable = plan.filter((change) => describe(change).length > 0);
+  const limited = actionable.slice(0, options.limit);
   const result: RunResult = { dryRun: options.dryRun, messages: limited.length, changed: 0, failed: 0, forwarded: 0, skippedByPolicy: [], results: [] };
   if (!options.dryRun && !options.automatic) assertPlanAllowed(bundle, limited);
   // A run asked for by hand is written to the undo journal before it changes anything; one that runs by itself on new
   // mail is not (it is the rules working as set up, and nobody is waiting for an undoId).
   const journaled = !options.dryRun && !options.automatic && limited.length > 0;
-  const entries: JournalItem[] = journaled ? limited.map(({ email }) => ({ emailId: email.id, folder: email.folder, messageId: email.messageId, flagsBefore: email.flags })) : [];
+  const entries: JournalItem[] = journaled ? limited.map(({ email }) => ({ emailId: email.id, folder: email.folder, messageId: email.messageId, internalDate: email.internalDate, size: email.size, flagsBefore: email.flags })) : [];
   const journal = journaled ? await bundle.undoJournalService.begin("apply_rules", entries) : undefined;
   const log: RuleLogEntry[] = [];
   const handled: Array<{ ruleId: string; messageId: string }> = [];
+  const earlier = new Map(pending.map((entry) => [entry.key, entry]));
+  const keep: DeferredChange[] = [];
+  const remove: string[] = [];
+  const defer = (change: PlannedChange, attempts: number, waiting?: DeferredChange["waiting"]): void => {
+    const key = deferKey(change.email);
+    keep.push({ key, email: { ...change.email, preview: undefined, indexText: undefined }, ruleIds: change.rules.map((rule) => rule.id), attempts, since: earlier.get(key)?.since ?? new Date().toISOString(), ...(waiting ? { waiting } : {}) });
+  };
+  // What does not fit in this run is done by a later one.
+  if (options.automatic && !options.dryRun) {
+    for (const change of actionable.slice(options.limit)) defer(change, earlier.get(deferKey(change.email))?.attempts ?? 0);
+  }
   let forwards = 0;
   const skipped = new Set<string>();
 
@@ -159,6 +199,9 @@ export async function executePlan(bundle: AccountBundle, plan: PlannedChange[], 
     // Set when claiming a forward failed: nothing was sent, so the message must not count as handled (the next run
     // retries it). A claim that succeeded followed by a failed send stays handled: at most once.
     let claimFailed = false;
+    // A forward that was claimed and then failed is never sent again, so nothing else of this message is retried either.
+    let sendFailed = false;
+    let limitReached = false;
     try {
       const { folder, uidValidity, uid } = parseEmailId(email.id);
       for (const forward of change.forwardTo) {
@@ -179,32 +222,47 @@ export async function executePlan(bundle: AccountBundle, plan: PlannedChange[], 
         if (claim === "duplicate") continue;
         if (claim === "limit") {
           skipped.add("forward (daily limit)");
-          continue;
+          limitReached = true;
+          break;
         }
-        await forwardMessage(bundle, email.id, forward.to, forward.note);
+        try {
+          await forwardMessage(bundle, email.id, forward.to, forward.note);
+        } catch (error) {
+          sendFailed = true;
+          throw error;
+        }
         did.push(`forwarded to ${forward.to.join(", ")}`);
         if (record) record.irreversible = [...(record.irreversible ?? []), `forwarded to ${forward.to.join(", ")}`];
         forwards += 1;
       }
-      for (const label of change.label) {
+      // The message stays as it is, so the forward can still be sent later.
+      for (const label of limitReached ? [] : change.label) {
         if (!allowed(bundle, "label")) {
           skipped.add("label");
           continue;
         }
+        if (await carriesLabel(bundle, email, label)) continue;
         const labelled = await bundle.imapService.updateMessageLabels(email.id, [label], [], uidValidity);
+        const missed = [...(labelled.failedLabels ?? []), ...(labelled.notFound ?? [])];
+        if (missed.length) throw new Error(`The label ${label} was not added.`);
         did.push(`label ${label}`);
         // Only a label this run really added is taken off again.
         if (record && labelled.added.length > 0 && !email.labels.some((carried) => labelMatchesFolder(carried, label))) record.labelsAdded = [...(record.labelsAdded ?? []), label];
       }
-      if (change.markRead && !email.isRead) {
+      if (change.markRead && !email.isRead && !limitReached) {
         if (!allowed(bundle, "mark_read")) skipped.add("mark read");
         else {
-          await bundle.imapService.markEmailRead(email.id, true, uidValidity);
-          did.push("marked read");
-          if (record) record.flagsAdded = [...(record.flagsAdded ?? []), "\\Seen"];
+          // The index may be behind: a message someone else has read since is not ours to mark unread again.
+          const readBefore = record ? await isSeen(bundle, folder, uid, uidValidity) : false;
+          if (!readBefore) {
+            const marked = await bundle.imapService.markEmailRead(email.id, true, uidValidity);
+            if (marked?.notApplied?.length) throw new Error("The server did not mark the message read.");
+            did.push("marked read");
+            if (record && readBefore === false) record.flagsAdded = [...(record.flagsAdded ?? []), "\\Seen"];
+          }
         }
       }
-      const d = change.disposition;
+      const d = limitReached ? undefined : change.disposition;
       if (d) {
         const lacking = requiredActions([{ ...change, label: [], forwardTo: [], markRead: false }]).find((action) => !allowed(bundle, action));
         if (lacking) skipped.add(lacking);
@@ -234,7 +292,13 @@ export async function executePlan(bundle: AccountBundle, plan: PlannedChange[], 
       }
       if (did.length) result.changed += 1;
       entry.actions = did;
+      // A run on new mail keeps what it owes for a later day; one asked for by hand has no later run, so it says so.
+      if (limitReached && !options.automatic) {
+        result.failed += 1;
+        entry.error = "Not done: the daily forward limit is reached.";
+      }
     } catch (error) {
+      entry.actions = did;
       result.failed += 1;
       entry.error = error instanceof Error ? error.message : String(error);
       logger.warn("A rule could not be applied to a message", "RulesRunner", { id: email.id, error });
@@ -246,8 +310,13 @@ export async function executePlan(bundle: AccountBundle, plan: PlannedChange[], 
       if (entry.error) record.error = entry.error;
     }
     result.results.push(entry);
+    const attempts = (earlier.get(deferKey(email))?.attempts ?? 0) + (entry.error ? 1 : 0);
+    const retry = !sendFailed && Boolean(entry.error) && attempts < MAX_ATTEMPTS;
+    const owed = retry || limitReached;
+    if (options.automatic && owed) defer(change, attempts, limitReached ? "forward_limit" : undefined);
+    else if (options.automatic) remove.push(deferKey(email));
     for (const rule of change.rules) {
-      if (options.automatic && email.messageId && !claimFailed) handled.push({ ruleId: rule.id, messageId: email.messageId });
+      if (options.automatic && email.messageId && !owed && !claimFailed) handled.push({ ruleId: rule.id, messageId: email.messageId });
       if (did.length || entry.error) {
         bundle.eventLog.emit({ type: "rule.acted", refId: rule.id, emailId: email.id, from: entry.from, subject: email.subject, detail: `${rule.name}: ${entry.error ? `failed (${entry.error})` : did.join(", ")}` });
         log.push({
@@ -265,16 +334,21 @@ export async function executePlan(bundle: AccountBundle, plan: PlannedChange[], 
   }
   result.forwarded = forwards;
   result.skippedByPolicy = [...skipped];
-  if (!options.dryRun) {
-    // claimForward already counted the forwards against the day; only the handled messages and the log remain.
-    await bundle.rulesService.record(log, handled, 0);
-  }
   if (journal) {
     // The run has happened: a failure to write its outcome must not turn it into an error.
     try {
       result.undo = summarize(bundle, await bundle.undoJournalService.complete(journal.id, entries));
     } catch (error) {
       logger.error("Could not write the undo outcome", "UndoJournal", { tool: "apply_rules", undoId: journal.id, error });
+    }
+  }
+  if (!options.dryRun) {
+    // claimForward already counted the forwards against the day; only the handled messages, the log and what is owed remain.
+    try {
+      await bundle.rulesService.record(log, handled, 0, Date.now(), { keep, remove });
+    } catch (error) {
+      result.warning = "The actions were carried out, but the rules log could not be written.";
+      logger.error("Could not write the rules log", "RulesRunner", { error });
     }
   }
   return result;
@@ -301,7 +375,22 @@ export async function runRulesOnNewMail(bundle: AccountBundle, emails: EmailSumm
   const handled = await bundle.rulesService.handledMap();
   // Mail written to steer an AI is left for a person: no rule acts on it by itself.
   const safe = emails.filter((email) => email.securityLevel === "ok" || email.securityLevel === "caution");
-  const plan = planChanges(rules, safe, Date.now(), { automatic: true, handled, ownAddresses: bundle.ownAddresses });
+  const pending = await bundle.rulesService.deferredChanges();
+  const fresh = new Map(safe.map((email) => [deferKey(email), email]));
+  // Forwards over the day's limit wait for the next day instead of being tried again on every sync.
+  const full = pending.some((entry) => entry.waiting) && (await bundle.rulesService.forwardsToday()) >= FORWARD_DAILY_LIMIT;
+  const retries: PlannedChange[] = [];
+  const obsolete: string[] = [];
+  for (const entry of pending) {
+    if (full && entry.waiting) continue;
+    // What the rule still owes is planned without the handled list; a forward already sent is stopped by its claim.
+    const [change] = planChanges(rules.filter((rule) => entry.ruleIds.includes(rule.id)), [fresh.get(entry.key) ?? entry.email], Date.now(), { automatic: true, ownAddresses: bundle.ownAddresses });
+    if (change && describe(change).length > 0) retries.push(change);
+    else obsolete.push(entry.key);
+  }
+  const owed = new Set(pending.map((entry) => entry.key));
+  const plan = [...retries, ...planChanges(rules, safe.filter((email) => !owed.has(deferKey(email))), Date.now(), { automatic: true, handled, ownAddresses: bundle.ownAddresses })];
+  if (obsolete.length) await bundle.rulesService.record([], [], 0, Date.now(), { remove: obsolete });
   if (plan.length === 0) return undefined;
-  return executePlan(bundle, plan, { automatic: true, dryRun: false, limit: 200 });
+  return executePlan(bundle, plan, { automatic: true, dryRun: false, limit: 200 }, pending);
 }

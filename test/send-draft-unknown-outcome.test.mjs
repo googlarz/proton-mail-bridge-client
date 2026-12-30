@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer as createNetServer } from "node:net";
+import nodemailer from "nodemailer";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "../dist/index.js";
@@ -67,4 +69,44 @@ test("send_draft: a definite rejection makes the draft sendable again, a dropped
     assert.ok(second.error, "the draft is locked: a retry is refused");
     assert.equal(sends, before, "nothing was handed to SMTP the second time");
   });
+});
+
+// Real nodemailer errors from a local fake server: command "CONN" is used both before and after the message data.
+async function transportError(t, onSocket, options = {}) {
+  const sockets = [];
+  const server = createNetServer((socket) => { sockets.push(socket); socket.on("error", () => {}); onSocket?.(socket); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const close = () => { for (const socket of sockets) socket.destroy(); return new Promise((resolve) => server.close(resolve)); };
+  if (!onSocket) await close();
+  else t.after(close);
+  const transport = nodemailer.createTransport({ host: "127.0.0.1", port, secure: false, ignoreTLS: true, ...options });
+  t.after(() => transport.close());
+  return transport.sendMail({ from: "a@example.com", to: "b@example.com", text: "hi" }).then(() => assert.fail("the send succeeded"), (error) => error);
+}
+
+test("a refused or timed-out connect is a plain failure", async (t) => {
+  const refused = await transportError(t);
+  assert.equal(refused.command, "CONN");
+  assert.equal(sendOutcomeIsUnknown(refused), false, "connection refused");
+  const silent = await transportError(t, () => {}, { greetingTimeout: 200 });
+  assert.equal(sendOutcomeIsUnknown(silent), false, "no greeting");
+});
+
+test("a socket timeout or close after the message data stays unknown", async (t) => {
+  const server = (onData) => (socket) => {
+    let inData = false;
+    socket.write("220 fake\r\n");
+    socket.on("data", (chunk) => {
+      const line = chunk.toString();
+      if (inData) { if (line.includes("\r\n.\r\n")) onData(socket); return; }
+      if (line.startsWith("DATA")) { inData = true; socket.write("354 go\r\n"); }
+      else socket.write("250 ok\r\n");
+    });
+  };
+  const timedOut = await transportError(t, server(() => {}), { socketTimeout: 300 });
+  assert.equal(timedOut.command, "CONN");
+  assert.equal(sendOutcomeIsUnknown(timedOut), true, "socket timeout after DATA");
+  const closed = await transportError(t, server((socket) => socket.destroy()));
+  assert.equal(sendOutcomeIsUnknown(closed), true, "closed after DATA");
 });

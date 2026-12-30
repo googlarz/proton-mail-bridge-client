@@ -221,3 +221,23 @@ export function paginateRecentRecords<T>(records: T[], limit: number, offset: nu
 export function describeAccountFailure(reason: unknown): string {
   return describeImapError(reason) ?? (reason instanceof Error ? reason.message : String(reason));
 }
+
+/**
+ * Merges lists that are each already in page order (by UID), taking the newer head (the older one for `ascending`). Unlike a
+ * sort by date, the first N of the result never change when the lists are fetched longer, so offsets stay consistent.
+ */
+export function mergeInListOrder<T>(lists: T[][], dateOf: (item: T) => string | undefined, ascending: boolean): T[] {
+  const time = (item: T): number => Date.parse(dateOf(item) ?? "") || 0;
+  const next = lists.map(() => 0);
+  const merged: T[] = [];
+  for (;;) {
+    let best = -1;
+    for (const [index, list] of lists.entries()) {
+      if (next[index] >= list.length) continue;
+      if (best < 0 || (ascending ? time(list[next[index]]) < time(lists[best][next[best]]) : time(list[next[index]]) > time(lists[best][next[best]]))) best = index;
+    }
+    if (best < 0) return merged;
+    merged.push(lists[best][next[best]]);
+    next[best] += 1;
+  }
+}

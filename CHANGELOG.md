@@ -4,6 +4,60 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [2.26.0] — 2026-12-30
+
+### Added
+
+- A send, reply, forward or draft call refused because the attachments are over the size limit now also returns a structured `driveHandoff` plan: the files (name, size, path when read from disk, SHA-256 when cheap), the limit and total, a new destination folder under `/my-files` in your Proton Drive folder, and the ordered steps (matching the Proton Drive MCP's tools) to ask you, create the folder, upload, share, read the link back and put it in a draft. The server itself uploads and shares nothing, and nothing is sent or saved.
+- With `PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR` unset, the first save or export no longer just refuses: you are asked for a folder (a proposal in your Proton Drive sync folder, or `~/Downloads/Proton Mail`), and the answer is remembered. Clients that cannot ask get the proposal and what to set; `doctor` shows the folder in effect and where it came from.
+- `driveLinks` on the draft tools (`create_draft`, `create_reply_draft`, `create_forward_draft`, `create_thread_reply_draft`, `update_draft`): Proton Drive public links with name, expiry and whether they have a password. The server writes them into the draft body (before any quoted original, and only once across updates), warns about links without a password, and never accepts the password itself. Only `https://drive.proton.me/urls/...` is allowed. Send tools refuse `driveLinks`, and the audit log records each link without its `#...` part.
+
+### Fixed
+
+- The attachment and download folder checks ignore letter case on macOS and Windows, so another spelling of a protected folder (`~/.SSH`) is refused; `~/.kube` and `~/Library/LaunchAgents` are protected too. The download folder question needs an explicit choice, so a client that accepts it on its own sets nothing.
+- The IDLE watcher no longer drops its connection when a change arrives while it is still waiting for the mailbox (for example the flag set by the operation ahead of it), and ignores changes reported for other folders.
+- A sync of the folder that is already selected now asks the server for the next UID, so mail that had just arrived is no longer missed until the folder was reopened.
+- An operation that times out while waiting its turn no longer drops the healthy connection another one is using.
+- A delete, flag, star, read or label change that was reported as timed out is no longer carried out afterwards.
+- Waking from sleep, or a stalled process, no longer makes a healthy IMAP IDLE look stuck.
+- Locks, queued sends and snooze wakes left behind by an earlier run with the same process ID (as in a container) are recovered instead of staying claimed.
+- A snooze whose move back succeeded but timed out is recognised as woken instead of failing for good.
+- A rule action that failed, a forward over the day's limit and messages beyond the 200 a run takes are no longer marked handled and lost: they are done by a later sync (a failing one is given up after five tries). A forward over the limit leaves the message where it is until it can be sent. An action the server reports as not done counts as failed, and undo no longer claims a mark-read or label someone else had already made.
+- A rules log that cannot be written no longer leaves an `apply_rules` run without its undo record.
+- `apply_rules` and `get_rules` of a second account return prefixed message ids and `undoId`, which can be passed back.
+- `bulk_delete` with `permanent: true` deletes only the messages it found when it looked, so mail that arrives meanwhile is never deleted.
+- `undo_plan` moves a message found by its Message-ID only if its arrival time and size match too, and does not search after a move whose outcome is unknown. A journal that recorded no arrival time is followed only when a single message carries the Message-ID. A long undo keeps its claim and records each message as it goes, so it is not run twice.
+- A scheduled send or snooze that fails long after it was made keeps its failure record for 30 days from the failure; canceled sends, attachments included, are now dropped after 30 days.
+- `get_emails` for one account of several pages the server directly, so `sortByUid: "asc"` no longer repeats or skips messages; merged pages are stable too, and refuse an `offset` over 10000.
+- `search_indexed_emails` accepts a second account's `threadId` as `get_threads` returns it, and its description no longer says it never uses IMAP.
+- CLI: `sync` reports failed and skipped folders, exits 1 when incomplete and drops folders deleted on the server from the index. A move that moved nothing, a flag the server did not change and a bulk item not found now exit 1.
+- Updating and removing messages in the local index no longer scans the whole full-text table for each one, and a flags-only refresh leaves the full-text entry as it is. Existing indexes are upgraded on first open, without rebuilding.
+- Mail indexed first by a search or by `sync_emails` still reaches the background automation with its headers, so the autoresponder and rules no longer set it aside for good as not written by a person.
+- Two server processes can no longer both take over a stale background sync lease, and a heartbeat can no longer be read half written.
+- `clear_index` is no longer undone by a refresh or a semantic index build that was already running, and other processes on the same data directory stop serving the cleared index.
+- A second UIDVALIDITY change in a row no longer leaves messages of the earlier generation in the index; ones already left behind are removed.
+- A sync that fetched no headers no longer erases stored `References`, so threads stay together.
+- A flag sweep no longer overwrites flags fetched later in the same sync, or removes messages that arrived after it.
+- `sync_emails` for a single folder or a list now marks the folder as indexed (the autoresponder's check for an earlier reply depends on it for Sent).
+- `sync_emails` honours `timeBudgetSeconds` when it is the only argument, synchronizes when automatic sync is off, is no longer declined because another process holds the background lease, and under a budget continues a folder list with the least recently synced folder.
+- A command the IMAP server never answers no longer blocks changes until the five minute socket timeout: a listing, search or sync that hears nothing for two minutes closes its own connection.
+- When handling new mail fails (automatic reply, rules, events), the next background sync hands the same mail over again, for up to three runs before moving on with a warning. A reply or forward already sent is not repeated.
+- `apply_rules` run by hand at the daily forward limit reports the messages as not done instead of saying nothing.
+
+### Security
+
+- The approval question for the automatic reply shows the return date and backup contact and says which texts are cut; send, reply and forward questions list each attachment given in the call with its size; `set_rule` shows forwarding addresses in full.
+- After a high-risk message, `set_autoresponder` with `enabled: false` together with other settings asks for confirmation; only a plain switch-off passes.
+- A listing that reports a message as high risk now marks the session like reading the message does.
+- A delegation grant must cover the `replyTo` address too.
+- `PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR` is held to the rules of the attachment folder: the server does not start if it is relative, a filesystem root, the home directory or above, or a folder holding keys, settings or this program. Saving over a file you name still works.
+- Attachment saves and calls refused after a high-risk message are now in the audit log.
+- `delete_draft` removes only the local copy, as its description always said; it used to permanently delete the synced copy in the Proton Drafts folder too. Pass `deleteRemote: true` to delete both; the approval question then says so.
+- `delete_draft` no longer throws away an edit saved while the deletion was running.
+- A scheduled send that ends with an unknown outcome (for example a connection reset after the message was handed over) is recorded with `outcomeUnknown` and leaves the draft locked, so it cannot be sent a second time. Before, only a timeout was treated this way. A connection that was refused or timed out before the message was handed over is a plain failure: the draft comes back and can be sent again.
+- A draft edited after `schedule_draft` is no longer marked sent when the older snapshot goes out; the edited draft stays unsent.
+- `send_draft` and `schedule_draft` see a pending scheduled send in every account's queue, not only one, and cannot both go through when called at the same time.
+
 ## [2.25.4] — 2026-12-29
 
 ### Changed

@@ -1,5 +1,6 @@
 import Database from "better-sqlite3";
-import { chmodSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { readRegularFile } from "../utils/regular-file.js";
 import { dirname, join } from "node:path";
@@ -20,6 +21,7 @@ import type {
   VolumeTrendPoint,
 } from "../types/index.js";
 import { ensureAccountIdentityMatches } from "../utils/account-identity.js";
+import { writeFileAtomic } from "../utils/atomic-write.js";
 import {
   DEFAULT_INDEX_BODY_CHARS,
   createEmailId,
@@ -33,6 +35,7 @@ import {
   isSelfAddress,
   normalizeMessageId,
   normalizeSubjectForThread,
+  parseEmailId,
   searchEquals,
   searchIncludes,
   searchKey,
@@ -182,6 +185,24 @@ const KEY_COLUMN: Record<string, string> = {
 };
 // Version of what message_keys stores; bump when searchKey changes so the table is rebuilt once.
 const MESSAGE_KEY_VERSION = "1";
+
+// 1 = message_fts_rows holds the messages_fts rowid of every row an older version wrote.
+const FTS_ROW_MAP_VERSION = "1";
+// 1 = rows of an earlier UIDVALIDITY generation that older versions could leave behind have been removed.
+const GENERATION_CHECK_VERSION = "1";
+
+// How far background automation (new-mail handlers) has got in a folder. Kept apart from sync_state, which
+// every index refresh advances, so mail that a search indexed first is still fetched with its headers.
+export type AutomationCheckpoint = Pick<MailboxSyncCheckpoint, "uidValidity" | "uidNext" | "total" | "highestUid" | "incrementalResumeUid">;
+
+// The UIDVALIDITY an index row was stored under, when its id carries one.
+function idGeneration(emailId: string): string | undefined {
+  try {
+    return parseEmailId(emailId).uidValidity;
+  } catch {
+    return undefined;
+  }
+}
 
 // The longer text kept for search (message_bodies, see PROTONMAIL_INDEX_BODY_CHARS), for the messages of one search. Beside
 // the summary and not on it, so that it is matched against the query but never reaches a tool's answer.
@@ -761,6 +782,10 @@ function searchRelevanceScore(email: EmailSummary, filters: SearchEmailsInput): 
 export class LocalIndexService {
   private readonly dbPath: string;
   private readonly legacyIndexPath: string;
+  // Changes on every clear(), by any process sharing the data directory: a refresh or embedding build that
+  // started before it must not write its mail back.
+  private readonly generationPath: string;
+  private openGeneration = "";
   private db?: Database.Database;
   private initialized = false;
   // Serializes this instance's own recordSnapshot DB writes against each
@@ -789,6 +814,47 @@ export class LocalIndexService {
   ) {
     this.dbPath = join(this.config.dataDir, "mail-index.sqlite");
     this.legacyIndexPath = join(this.config.dataDir, "mail-index.json");
+    this.generationPath = join(this.config.dataDir, "mail-index.generation");
+  }
+
+  /** Read before fetching mail, and pass to recordSnapshot so a clear() in between discards the write. */
+  getGeneration(): string {
+    let fd: number | undefined;
+    try {
+      // Without O_NONBLOCK a FIFO in this place would block forever.
+      fd = openSync(this.generationPath, constants.O_RDONLY | constants.O_NONBLOCK);
+      return fstatSync(fd).isFile() ? readFileSync(fd, "utf8") : "";
+    } catch {
+      return "";
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
+
+  async getAutomationCheckpoints(): Promise<Record<string, AutomationCheckpoint>> {
+    return this.readAutomationCheckpoints(await this.ensureDb());
+  }
+
+  async recordAutomationCheckpoints(checkpoints: MailboxSyncCheckpoint[], generation?: string): Promise<void> {
+    const run = this.snapshotQueue.then(async () => {
+      const db = await this.ensureDb();
+      if (generation !== undefined && generation !== this.getGeneration()) return;
+      db.transaction(() => {
+        const stored = this.readAutomationCheckpoints(db);
+        for (const { folder, uidValidity, uidNext, total, highestUid, incrementalResumeUid } of checkpoints) {
+          stored[folder] = { uidValidity, uidNext, total, highestUid, incrementalResumeUid };
+        }
+        db.prepare(`INSERT INTO metadata (key, value) VALUES ('automationCheckpoints', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+          .run(JSON.stringify(stored));
+      })();
+    });
+    this.snapshotQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private readAutomationCheckpoints(db: Database.Database): Record<string, AutomationCheckpoint> {
+    const row = db.prepare(`SELECT value FROM metadata WHERE key = 'automationCheckpoints'`).get() as { value: string } | undefined;
+    return safeJsonParse<Record<string, AutomationCheckpoint>>(row?.value ?? null, {});
   }
 
   async recordSnapshot(input: {
@@ -802,9 +868,15 @@ export class LocalIndexService {
     emails: EmailSummary[];
     syncedAt: string;
     folderStats: Array<MailboxSyncCheckpoint>;
+    // getGeneration() from before the mail was fetched.
+    generation?: string;
   }): Promise<LocalIndexStatus> {
     const run = this.snapshotQueue.then(async () => {
       const db = await this.ensureDb();
+      if (input.generation !== undefined && input.generation !== this.getGeneration()) {
+        this.log.info("Dropped a refresh that started before the index was cleared", "LocalIndexService");
+        return this.getStatus();
+      }
       const ownerEmail = lowerCaseAddress(this.config.smtp.username);
       this.applySnapshot(db, input, ownerEmail, input.folderStats.some((entry) => entry.strategy === "full"));
       return this.getStatus();
@@ -1100,29 +1172,39 @@ export class LocalIndexService {
     // having checked identity. Must run before closeDb()/rm() below.
     await ensureAccountIdentityMatches(this.config.dataDir, this.config.smtp.username);
 
-    this.closeDb();
-    let removed = false;
+    // Queued behind running snapshot writes, so none of them lands between the delete and the new generation.
+    const run = this.snapshotQueue.then(async () => {
+      await mkdir(this.config.dataDir, { recursive: true, mode: 0o700 });
+      // Changed before the delete and again after it: nothing that read either earlier value may write.
+      await writeFileAtomic(this.generationPath, randomUUID());
+      this.closeDb();
+      let removed = false;
 
-    // The semantic sidecar holds vectors of mail text: derived data that must not outlive the index.
-    for (const path of [this.dbPath, this.legacyIndexPath, join(this.config.dataDir, "mail-embeddings.bin")]) {
-      try {
-        await rm(path);
-        removed = true;
-      } catch (error) {
-        if (
-          !(
-            error &&
-            typeof error === "object" &&
-            "code" in error &&
-            (error as { code?: string }).code === "ENOENT"
-          )
-        ) {
-          throw error;
+      // The semantic sidecar holds vectors of mail text: derived data that must not outlive the index. The
+      // WAL holds mail too when another process still has the database open.
+      for (const path of [this.dbPath, `${this.dbPath}-wal`, `${this.dbPath}-shm`, this.legacyIndexPath, join(this.config.dataDir, "mail-embeddings.bin")]) {
+        try {
+          await rm(path);
+          removed = true;
+        } catch (error) {
+          if (
+            !(
+              error &&
+              typeof error === "object" &&
+              "code" in error &&
+              (error as { code?: string }).code === "ENOENT"
+            )
+          ) {
+            throw error;
+          }
         }
       }
-    }
 
-    return { path: this.dbPath, removed };
+      await writeFileAtomic(this.generationPath, randomUUID());
+      return { path: this.dbPath, removed };
+    });
+    this.snapshotQueue = run.catch(() => undefined);
+    return run;
   }
 
   async listRecentMessages(limit = 50): Promise<MailboxMessage[]> {
@@ -1974,6 +2056,8 @@ export class LocalIndexService {
   }
 
   private async ensureDb(): Promise<Database.Database> {
+    // Another process cleared the index: the open handle still reads the deleted file.
+    if (this.db && this.getGeneration() !== this.openGeneration) this.closeDb();
     if (this.db && this.initialized) {
       return this.db;
     }
@@ -1987,6 +2071,7 @@ export class LocalIndexService {
 
     await mkdir(dirname(this.dbPath), { recursive: true, mode: 0o700 });
     const isFirstOpen = !this.db;
+    if (isFirstOpen) this.openGeneration = this.getGeneration();
     const db = this.db ?? new Database(this.dbPath);
     if (isFirstOpen) {
       this.chmodDbFiles();
@@ -2025,6 +2110,7 @@ export class LocalIndexService {
 
     this.runMigrations(db);
     this.rebuildFtsIfNeeded(db);
+    this.purgeOldGenerationsOnce(db);
     this.resetIndexIfBodyCharsChanged(db);
     this.db = db;
     await this.maybeImportLegacyIndex(db);
@@ -2109,7 +2195,8 @@ export class LocalIndexService {
         seq = excluded.seq,
         message_id = excluded.message_id,
         in_reply_to = excluded.in_reply_to,
-        references_json = excluded.references_json,
+        -- A metadata-only refresh reads no headers and arrives with an empty list.
+        references_json = CASE WHEN excluded.references_json = '[]' THEN messages.references_json ELSE excluded.references_json END,
         thread_id = excluded.thread_id,
         subject = excluded.subject,
         from_json = excluded.from_json,
@@ -2167,12 +2254,34 @@ export class LocalIndexService {
         incremental_resume_uid = excluded.incremental_resume_uid
     `);
 
-    const deleteFts = db.prepare(`DELETE FROM messages_fts WHERE email_id = ?`);
+    // email_id is not indexed in an FTS5 table, so rows are reached by rowid through message_fts_rows. Deleting a
+    // message removes its row by trigger.
     const insertFts = db.prepare(`
       INSERT INTO messages_fts (
         email_id, subject, preview, folder, labels, participants, attachment_names
       ) VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
+    const findFtsRow = db.prepare(`SELECT fts_rowid FROM message_fts_rows WHERE email_id = ?`);
+    const readFts = db
+      .prepare(`SELECT email_id, subject, preview, folder, labels, participants, attachment_names FROM messages_fts WHERE rowid = ?`)
+      .raw();
+    const deleteFtsRow = db.prepare(`DELETE FROM messages_fts WHERE rowid = ?`);
+    const deleteFtsByEmailId = db.prepare(`DELETE FROM messages_fts WHERE email_id = ?`);
+    const mapFtsRow = db.prepare(`INSERT OR REPLACE INTO message_fts_rows (email_id, fts_rowid) VALUES (?, ?)`);
+    const messageExists = db.prepare(`SELECT 1 FROM messages WHERE email_id = ?`);
+    const writeFts = (emailId: string, columns: string[], existed: boolean) => {
+      const mapped = findFtsRow.get(emailId) as { fts_rowid: number } | undefined;
+      const current = mapped ? (readFts.get(mapped.fts_rowid) as string[] | undefined) : undefined;
+      if (mapped && current?.[0] === emailId) {
+        // Flags are not searched text: most refreshes change nothing here.
+        if (columns.every((value, index) => current[index + 1] === value)) return;
+        deleteFtsRow.run(mapped.fts_rowid);
+      } else if (existed) {
+        // No usable map entry (an older version sharing the index wrote the row): the one case left that scans.
+        deleteFtsByEmailId.run(emailId);
+      }
+      mapFtsRow.run(emailId, insertFts.run(emailId, ...columns).lastInsertRowid);
+    };
     const upsertBody = db.prepare(`
       INSERT INTO message_bodies (email_id, body) VALUES (?, ?)
       ON CONFLICT(email_id) DO UPDATE SET body = excluded.body
@@ -2197,10 +2306,6 @@ export class LocalIndexService {
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `);
     const getStoredSyncState = db.prepare(`SELECT uid_validity FROM sync_state WHERE folder = ?`);
-    const deleteFtsForFolder = db.prepare(`
-      DELETE FROM messages_fts
-      WHERE email_id IN (SELECT email_id FROM messages WHERE folder = ?)
-    `);
     const deleteMessagesForFolder = db.prepare(`DELETE FROM messages WHERE folder = ?`);
     const listStoredFolderPaths = db.prepare(`SELECT path FROM folders`);
     const deleteSyncStateForFolder = db.prepare(`DELETE FROM sync_state WHERE folder = ?`);
@@ -2231,9 +2336,11 @@ export class LocalIndexService {
               serverUidValidity,
             },
           );
-          deleteFtsForFolder.run(folderStat.folder);
           deleteMessagesForFolder.run(folderStat.folder);
           foldersWithResetCheckpoint.add(folderStat.folder);
+        } else if (!storedUidValidity && serverUidValidity) {
+          // No generation on record, so check the rows themselves.
+          this.purgeOtherGenerations(db, folderStat.folder, serverUidValidity);
         }
       }
 
@@ -2246,7 +2353,6 @@ export class LocalIndexService {
       // observation. Scoped strictly to that one folder.
       for (const folderStat of input.folderStats) {
         if (folderStat.folderObservedEmpty) {
-          deleteFtsForFolder.run(folderStat.folder);
           deleteMessagesForFolder.run(folderStat.folder);
         }
       }
@@ -2286,15 +2392,20 @@ export class LocalIndexService {
         const currentPaths = new Set(input.folders.map((folder) => folder.path));
         for (const stored of listStoredFolderPaths.all() as Array<{ path: string }>) {
           if (currentPaths.has(stored.path)) continue;
-          deleteFtsForFolder.run(stored.path);
           deleteMessagesForFolder.run(stored.path);
           deleteSyncStateForFolder.run(stored.path);
           deleteFolderRow.run(stored.path);
         }
       }
 
+      // A folder listed without a stat keeps the time of its last sync: a manual sync commits each folder's
+      // messages before the list that creates the folder row.
+      const lastSynced = db.prepare(`SELECT last_sync_at, fetched FROM sync_state WHERE folder = ?`);
       for (const folder of input.folders) {
         const folderStat = input.folderStats.find((entry) => entry.folder === folder.path);
+        const earlier = folderStat
+          ? undefined
+          : (lastSynced.get(folder.path) as { last_sync_at: string | null; fetched: number | null } | undefined);
         upsertFolder.run({
           path: folder.path,
           name: folder.name,
@@ -2306,8 +2417,8 @@ export class LocalIndexService {
           messages: folder.messages ?? null,
           unseen: folder.unseen ?? null,
           uid_next: folder.uidNext ?? null,
-          last_indexed_at: folderStat ? input.syncedAt : null,
-          last_indexed_count: folderStat?.fetched ?? null,
+          last_indexed_at: folderStat ? input.syncedAt : earlier?.last_sync_at ?? null,
+          last_indexed_count: folderStat ? folderStat.fetched ?? null : earlier?.fetched ?? null,
         });
       }
 
@@ -2315,7 +2426,8 @@ export class LocalIndexService {
         const resetCheckpoint = foldersWithResetCheckpoint.has(folderStat.folder);
         upsertSyncState.run({
           folder: folderStat.folder,
-          uid_validity: resetCheckpoint ? null : folderStat.uidValidity ?? null,
+          // The new generation is kept through a reset, so that the next change is noticed too.
+          uid_validity: folderStat.uidValidity ?? null,
           uid_next: folderStat.uidNext ?? null,
           highest_uid: resetCheckpoint ? null : folderStat.highestUid ?? null,
           last_sync_at: folderStat.lastSyncAt ?? input.syncedAt,
@@ -2375,7 +2487,6 @@ export class LocalIndexService {
             legacyPreview = legacyRow.preview;
             legacyAttachmentText = legacyRow.attachment_text;
             deleteLegacyRow.run(legacyEmailId);
-            deleteFts.run(legacyEmailId);
           }
         }
         if (legacyEmailId2Field !== email.id) {
@@ -2386,9 +2497,10 @@ export class LocalIndexService {
             legacyPreview = legacyPreview ?? legacyRow2Field.preview;
             legacyAttachmentText = legacyAttachmentText ?? legacyRow2Field.attachment_text;
             deleteLegacyRow.run(legacyEmailId2Field);
-            deleteFts.run(legacyEmailId2Field);
           }
         }
+
+        const existed = messageExists.get(email.id) !== undefined;
 
         // RETURNING gives back the post-COALESCE stored values, not the raw
         // incoming ones — a flags-only sync omits source/preview, and the
@@ -2447,8 +2559,7 @@ export class LocalIndexService {
         // rebuilt from what is stored.
         if (email.indexText) upsertBody.run(email.id, email.indexText);
         const body = (readBody.get(email.id) as { body: string } | undefined)?.body;
-        deleteFts.run(email.id);
-        insertFts.run(email.id, ...ftsColumns(email, body ?? persisted.preview ?? "", persisted.attachment_text ?? undefined));
+        writeFts(email.id, ftsColumns(email, body ?? persisted.preview ?? "", persisted.attachment_text ?? undefined), existed);
       }
 
       // Flags-only sweeps: bring read/starred state of every indexed row of the folder in line with the server and
@@ -2459,16 +2570,19 @@ export class LocalIndexService {
         const present = new Set(sweep.present);
         const unseen = new Set(sweep.unseen);
         const flagged = new Set(sweep.flagged);
+        // The sweep was taken before this snapshot's details were fetched, so it has nothing to say about
+        // those, nor about UIDs from uidNext on, which did not exist yet.
+        const fetched = new Set(input.emails.filter((email) => email.folder === folderStat.folder).map((email) => email.uid));
+        const sweptBelow = folderStat.uidNext ?? sweep.present.reduce((max, uid) => Math.max(max, uid), 0) + 1;
         const rows = db
           .prepare(`SELECT email_id, uid, is_read, is_starred, flags_json FROM messages WHERE folder = ?`)
           .all(folderStat.folder) as Array<{ email_id: string; uid: number; is_read: number; is_starred: number; flags_json: string | null }>;
         const updateFlags = db.prepare(`UPDATE messages SET is_read = ?, is_starred = ?, flags_json = ? WHERE email_id = ?`);
-        const deleteSweptFts = db.prepare(`DELETE FROM messages_fts WHERE email_id = ?`);
         const deleteSweptMessage = db.prepare(`DELETE FROM messages WHERE email_id = ?`);
         for (const row of rows) {
+          if (fetched.has(row.uid)) continue;
           if (!present.has(row.uid)) {
-            deleteSweptFts.run(row.email_id);
-            deleteSweptMessage.run(row.email_id);
+            if (row.uid < sweptBelow) deleteSweptMessage.run(row.email_id);
             continue;
           }
           const isRead = unseen.has(row.uid) ? 0 : 1;
@@ -2502,16 +2616,6 @@ export class LocalIndexService {
         // window backward through history) actively destructive before this
         // fix: each new window's sync would delete every message the
         // previous window had just added.
-        const deleteExpungedFts = db.prepare(`
-          DELETE FROM messages_fts
-          WHERE email_id IN (
-            SELECT email_id
-            FROM messages
-            WHERE folder = ?
-              AND uid BETWEEN ? AND ?
-              AND uid NOT IN (SELECT uid FROM temp_snapshot_uids)
-          )
-        `);
         const deleteExpungedMessages = db.prepare(`
           DELETE FROM messages
           WHERE folder = ?
@@ -2536,7 +2640,6 @@ export class LocalIndexService {
           for (const uid of range.uids) {
             insertSnapshotUid.run(uid);
           }
-          deleteExpungedFts.run(folder, range.rangeStartUid, range.rangeEndUid);
           deleteExpungedMessages.run(folder, range.rangeStartUid, range.rangeEndUid);
         }
         clearSnapshotUidTable.run();
@@ -2585,8 +2688,9 @@ export class LocalIndexService {
     `);
     const readBody = db.prepare(`SELECT body FROM message_bodies WHERE email_id = ?`);
     const nextBatch = db.prepare(`SELECT rowid AS _rowid, * FROM messages WHERE rowid > ? ORDER BY rowid LIMIT 500`);
+    const mapFtsRow = db.prepare(`INSERT OR REPLACE INTO message_fts_rows (email_id, fts_rowid) VALUES (?, ?)`);
     db.transaction(() => {
-      db.exec(`DELETE FROM messages_fts`);
+      db.exec(`DELETE FROM messages_fts; DELETE FROM message_fts_rows;`);
       let after = 0;
       let skipped = 0;
       for (;;) {
@@ -2598,7 +2702,7 @@ export class LocalIndexService {
           try {
             const email = this.rowToEmailSummary(row);
             const body = (readBody.get(row.email_id) as { body: string } | undefined)?.body;
-            insertFts.run(email.id, ...ftsColumns(email, body ?? row.preview ?? "", row.attachment_text ?? undefined));
+            mapFtsRow.run(email.id, insertFts.run(email.id, ...ftsColumns(email, body ?? row.preview ?? "", row.attachment_text ?? undefined)).lastInsertRowid);
           } catch (error) {
             skipped += 1;
             this.log.warn("Skipped a message while rebuilding the full-text index", "LocalIndexService", {
@@ -2746,9 +2850,49 @@ export class LocalIndexService {
         email_id TEXT PRIMARY KEY REFERENCES messages(email_id) ON DELETE CASCADE,
         body TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS message_fts_rows (
+        email_id TEXT PRIMARY KEY,
+        fts_rowid INTEGER NOT NULL
+      );
+
+      -- The email_id condition guards against a rowid that an older version has since given to another message.
+      CREATE TRIGGER IF NOT EXISTS messages_fts_cleanup AFTER DELETE ON messages BEGIN
+        DELETE FROM messages_fts
+          WHERE rowid = (SELECT fts_rowid FROM message_fts_rows WHERE email_id = OLD.email_id) AND email_id = OLD.email_id;
+        DELETE FROM message_fts_rows WHERE email_id = OLD.email_id;
+      END;
     `);
     this.ensureMessagesColumns(db);
     this.backfillMessageKeys(db);
+    this.backfillFtsRowMap(db);
+  }
+
+  private backfillFtsRowMap(db: Database.Database): void {
+    const stored = db.prepare(`SELECT value FROM metadata WHERE key = 'ftsRowMapVersion'`).get() as { value: string } | undefined;
+    if (stored?.value === FTS_ROW_MAP_VERSION) return;
+    db.transaction(() => {
+      db.exec(`INSERT OR REPLACE INTO message_fts_rows (email_id, fts_rowid) SELECT email_id, rowid FROM messages_fts`);
+      db.prepare(`INSERT INTO metadata (key, value) VALUES ('ftsRowMapVersion', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(FTS_ROW_MAP_VERSION);
+    })();
+  }
+
+  private purgeOldGenerationsOnce(db: Database.Database): void {
+    const stored = db.prepare(`SELECT value FROM metadata WHERE key = 'generationCheckVersion'`).get() as { value: string } | undefined;
+    if (stored?.value === GENERATION_CHECK_VERSION) return;
+    db.transaction(() => {
+      const folders = db.prepare(`SELECT folder, uid_validity FROM sync_state WHERE uid_validity IS NOT NULL`).all() as Array<{ folder: string; uid_validity: string }>;
+      for (const { folder, uid_validity } of folders) this.purgeOtherGenerations(db, folder, uid_validity);
+      db.prepare(`INSERT INTO metadata (key, value) VALUES ('generationCheckVersion', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(GENERATION_CHECK_VERSION);
+    })();
+  }
+
+  private purgeOtherGenerations(db: Database.Database, folder: string, uidValidity: string): void {
+    const remove = db.prepare(`DELETE FROM messages WHERE email_id = ?`);
+    for (const { email_id } of db.prepare(`SELECT email_id FROM messages WHERE folder = ?`).all(folder) as Array<{ email_id: string }>) {
+      const generation = idGeneration(email_id);
+      if (generation !== undefined && generation !== uidValidity) remove.run(email_id);
+    }
   }
 
   private ensureMessagesColumns(db: Database.Database): void {

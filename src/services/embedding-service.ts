@@ -1,4 +1,4 @@
-import { mkdir, stat } from "node:fs/promises";
+import { mkdir, rm, stat } from "node:fs/promises";
 import { readRegularFile } from "../utils/regular-file.js";
 import { dirname, join } from "node:path";
 import type { AccountBundle } from "./account-manager.js";
@@ -208,7 +208,7 @@ export class EmbeddingService {
   constructor(
     private readonly config: EmbeddingsConfig,
     dataDir: string,
-    private readonly index: Pick<LocalIndexService, "listEmbeddingSources" | "getEmailsByKeys">,
+    private readonly index: Pick<LocalIndexService, "listEmbeddingSources" | "getEmailsByKeys"> & Partial<Pick<LocalIndexService, "getGeneration">>,
     private readonly log: Logger = logger,
     private readonly maxVectors = MAX_VECTORS,
   ) {
@@ -417,6 +417,16 @@ export class EmbeddingService {
   }
 
   private async buildLocked(): Promise<void> {
+    // clear_index while this runs: the corpus loaded below must not be written back.
+    const generation = this.index.getGeneration?.();
+    const cleared = () => this.index.getGeneration?.() !== generation;
+    const persist = async (store: Store) => {
+      if (cleared()) return;
+      await this.save(store);
+      if (!cleared()) return;
+      await rm(this.path, { force: true });
+      this.cached = undefined;
+    };
     this.cached = undefined;
     const loaded = await this.readStore();
     const reuse = loaded && loaded.model === this.config.model && (this.resetForDims === undefined || loaded.dims === this.resetForDims);
@@ -446,6 +456,7 @@ export class EmbeddingService {
       while (queue.length > 0) {
         const batch = queue.slice(0, BATCH_SIZE);
         const vectors = await this.embed(batch.map((item) => item.text), BUILD_TIMEOUT_MS);
+        if (cleared()) return;
         if (vectors[0].length !== store.dims) {
           if (store.entries.size > 0) {
             // Not discarded again: the vectors kept so far are saved by the finally below.
@@ -465,7 +476,7 @@ export class EmbeddingService {
         unsaved += batch.length;
         queue = corpus.filter((item) => !store.entries.has(item.key));
         if (unsaved >= SAVE_EVERY) {
-          await this.save(store);
+          await persist(store);
           dirty = false;
           unsaved = 0;
         }
@@ -473,7 +484,7 @@ export class EmbeddingService {
       }
     } finally {
       // Progress so far survives an endpoint that went away mid-build: the next build resumes from here.
-      if (dirty) await this.save(store).catch((error) => this.log.warn("Could not save the semantic index", "EmbeddingService", { error: describe(error) }));
+      if (dirty) await persist(store).catch((error) => this.log.warn("Could not save the semantic index", "EmbeddingService", { error: describe(error) }));
     }
     this.lastError = undefined;
     this.lastBuiltAt = new Date().toISOString();

@@ -421,3 +421,42 @@ test("an absolute Windows attachment path can differ in drive and directory case
     assert.equal(file.content, "YWJj");
   });
 });
+
+// ---------------------------------------------------------------- the Drive handoff plan
+
+const overLimit = async (work) => {
+  let found;
+  await assert.rejects(work, (error) => { found = error.data.driveHandoff; return true; });
+  return found;
+};
+
+test("the plan lists every attachment, a path only for those from disk, and suggests a new folder in the configured one", async () => {
+  await withDirs(async ({ allowed, config }) => {
+    await writeFile(join(allowed, "big.zip"), "0123456789");
+    const cfg = config({ maxAttachmentBytes: 10, driveFolder: "Outgoing/Big/" });
+    const attempt = () => collectAttachments({ attachmentPaths: ["big.zip"], attachments: [{ filename: "inline.txt", content: Buffer.from("abc").toString("base64") }] }, cfg);
+    const plan = await overLimit(attempt);
+    assert.equal(plan.limitBytes, 10);
+    assert.equal(plan.totalBytes, 13);
+    const [inline, disk] = plan.files;
+    assert.deepEqual(inline, { name: "inline.txt", bytes: 3, sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" });
+    assert.ok(disk.path.endsWith("big.zip"));
+    assert.equal(disk.sha256, "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882");
+    assert.match(plan.destinationFolder, /^\/my-files\/Outgoing\/Big\/\d{4}-\d{2}-\d{2}-[0-9a-f]{6}$/);
+    assert.notEqual((await overLimit(attempt)).destinationFolder, plan.destinationFolder);
+    assert.deepEqual(plan.steps.map((step) => step.tool), [undefined, "drive_share_status", "drive_mkdir", "drive_upload", "drive_share_set_url", "drive_share_status", "create_draft", undefined]);
+    assert.match(plan.steps[3].instruction, /without a path/);
+  });
+});
+
+test("a file too big to hash is listed without a sha256 and is not read", async () => {
+  await withDirs(async ({ allowed, config }) => {
+    const handle = await open(join(allowed, "huge.bin"), "w");
+    await handle.truncate(MAX_ATTACHMENT_BYTES_CEILING + 1);
+    await handle.close();
+    const plan = await overLimit(() => load(config(), ["huge.bin"]));
+    assert.equal(plan.files[0].bytes, MAX_ATTACHMENT_BYTES_CEILING + 1);
+    assert.equal(plan.files[0].sha256, undefined);
+    assert.doesNotMatch(plan.steps[2].instruction, /without a path/);
+  });
+});

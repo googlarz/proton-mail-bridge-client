@@ -188,13 +188,13 @@ test("a lock file whose encoded PID is confirmed alive is never stolen, even wel
   // confirmed-alive holder still lost its lock after 30s of legitimately
   // slow I/O (a long critical section, or the process resuming from sleep),
   // silently reintroducing the exact lost-update race this lock exists to
-  // prevent. This process's own PID is trivially "alive" from isProcessAlive's
-  // perspective, so it doubles as the live holder here.
+  // prevent. The parent process is another live one,
+  // so its PID stands for the holder here.
   const dataDir = await mkdtemp(join(tmpdir(), "protonmail-file-lock-alive-pid-test-"));
   const storePath = join(dataDir, "store.json");
   const lockPath = `${storePath}.lock`;
   try {
-    await writeFile(lockPath, `${process.pid}-live-holder-uuid`);
+    await writeFile(lockPath, `${process.ppid}-live-holder-uuid`);
     // Back-date well past STALE_LOCK_MS (30s) — age alone would call this
     // stealable; liveness must override that.
     const old = new Date(Date.now() - 60_000);

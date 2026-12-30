@@ -323,3 +323,66 @@ test("a successful sync clears the back-off left by an earlier failure", async (
     service.stop();
   }
 });
+
+test("a handler that always fails holds the automation checkpoint for three runs, then gives up", async () => {
+  const email = (uid) => ({ id: `INBOX::1::${uid}`, folder: "INBOX", uid, subject: "Confidential subject" });
+  let emails = [email(8), email(9)];
+  const imapService = {
+    async collectEmailsForIndex() {
+      return { syncedAt: "2026-03-24T12:00:00.000Z", folders: [], folderStats: [{ folder: "INBOX", uidValidity: "1", highestUid: emails.at(-1).uid }], emails };
+    },
+  };
+  let stored = { INBOX: { uidValidity: "1", highestUid: 7 } };
+  const localIndexService = {
+    async getSyncCheckpointMap() { return {}; },
+    async recordSnapshot() {},
+    async getAutomationCheckpoints() { return stored; },
+    async recordAutomationCheckpoints(checkpoints) { for (const checkpoint of checkpoints) stored = { ...stored, [checkpoint.folder]: checkpoint }; },
+  };
+  const warnings = [];
+  const log = { debug() {}, info() {}, error() {}, warn: (message, _scope, data) => warnings.push({ message, data }) };
+  const service = new BackgroundSyncService(createConfig(), imapService, localIndexService, log);
+  service.addNewMailHandler(async () => { throw new Error("always"); });
+  const gaveUp = () => warnings.filter((entry) => entry.message.startsWith("Gave up"));
+
+  await service.runNow("manual");
+  await service.runNow("manual");
+  assert.equal(stored.INBOX.highestUid, 7);
+  assert.equal(gaveUp().length, 0);
+  await service.runNow("manual");
+  assert.equal(stored.INBOX.highestUid, 9);
+  assert.equal(gaveUp().length, 1);
+  assert.deepEqual(gaveUp()[0].data, { folder: "INBOX", count: 2 });
+  assert.match(gaveUp()[0].message, /INBOX/);
+  assert.doesNotMatch(JSON.stringify(gaveUp()), /Confidential/);
+
+  // The next window gets its own three runs.
+  emails = [email(10)];
+  await service.runNow("manual");
+  assert.equal(stored.INBOX.highestUid, 9);
+});
+
+test("a failed run without an automation checkpoint writes down where it started, not old history", async () => {
+  for (const [full, expected] of [[true, 40], [false, 4]]) {
+    const imapService = {
+      async collectEmailsForIndex() {
+        // A history walk hands over an old message (5) along with a new one (41).
+        const emails = [5, 41].map((uid) => ({ id: `INBOX::1::${uid}`, folder: "INBOX", uid }));
+        return { syncedAt: "2026-03-24T12:00:00.000Z", folders: [], folderStats: [{ folder: "INBOX", uidValidity: "1", highestUid: 41, uidNext: 42 }], emails };
+      },
+    };
+    const recorded = [];
+    const localIndexService = {
+      async getSyncCheckpointMap() { return { INBOX: { folder: "INBOX", uidValidity: "1", highestUid: 40 } }; },
+      async recordSnapshot() {},
+      async getAutomationCheckpoints() { return {}; },
+      async recordAutomationCheckpoints(checkpoints) { recorded.push(...checkpoints); },
+    };
+    const config = createConfig();
+    config.runtime.autoSyncFull = full;
+    const service = new BackgroundSyncService(config, imapService, localIndexService, { debug() {}, info() {}, warn() {}, error() {} });
+    service.addNewMailHandler(async () => { throw new Error("boom"); });
+    await service.runNow("manual");
+    assert.deepEqual(recorded.map((entry) => [entry.folder, entry.highestUid, entry.uidNext]), [["INBOX", expected, undefined]], `full: ${full}`);
+  }
+});

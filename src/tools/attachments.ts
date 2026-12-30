@@ -10,12 +10,27 @@ import { attachFolderHelp } from "../utils/attachment-files.js";
 import { assessFile, assessSavedFile, assessStored, type FileInfo } from "../utils/payload-scan.js";
 import type { SecurityAssessment } from "../utils/mail-security.js";
 import { requireString, optionalString } from "./args.js";
+import { withAudit } from "./audit.js";
 import type { ToolContext } from "./context.js";
 import type { ToolResult } from "./results.js";
 import type { AttachmentContentResult } from "../types/index.js";
 // The attachment tools: list, read as data or text, and save to the download directory.
 
 export async function handleAttachmentTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
+  const writes = name === "save_attachment" || name === "save_attachments" || (name === "get_attachment_content" && Boolean(optionalString(args, "saveTo")));
+  // Without a download folder the call is refused before any mail is looked up.
+  if (!writes || !ctx.config.runtime.allowFileDownloadDir?.trim()) return attachmentTool(name, args, ctx);
+  // Writing a file to this computer is on the record, what was asked and what was written.
+  const owner = typeof args.emailId === "string" ? ctx.resolveAccountForEmailId(args.emailId).bundle : ctx.primaryBundle;
+  let result: ToolResult | undefined;
+  await withAudit(owner.auditService, name, args, async () => {
+    result = await attachmentTool(name, args, ctx);
+    return result.structuredContent;
+  });
+  return result as ToolResult;
+}
+
+async function attachmentTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
   const { config, resolveAccountForEmailId, prefixedIdFor } = ctx;
   // Bytes handed to the model or written for it are assessed like a message: a finding marks the session and is said.
   const flagged = (emailId: string, risk: SecurityAssessment | undefined): { risk?: SecurityAssessment } => {

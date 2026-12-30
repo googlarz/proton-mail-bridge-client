@@ -20,12 +20,42 @@ import type { SendEmailInput } from "../types/index.js";
 import { sendOutcomeIsUnknown } from "../services/smtp-service.js";
 import { assertApprovedContentUnchanged, draftApprovalDigest } from "../utils/approval.js";
 import { assessFile } from "../utils/payload-scan.js";
+import { driveLinkReport, parseDriveLinks, placeDriveLinks } from "../utils/drive-links.js";
 import type { SecurityAssessment } from "../utils/mail-security.js";
 
 // Drafts: create (new, reply, forward, thread reply), list, read, edit, sync to the Drafts folder, send and schedule.
 
 export async function handleDraftTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
   const { config, accountManager, primaryBundle, smtpService, draftStore, resolveAccountArg, selectedBundles, allAccountAddresses, resolveAccountForEmailId, resolveAccountForDraftId, responseSlug, presentDraft } = ctx;
+  // Every queue, not only the storing or the sending account's: a draft is queued in the account its `from` named when
+  // it was scheduled, and `from` can be changed afterwards.
+  const findPendingSchedule = async (draftId: string) => {
+    for (const bundle of accountManager.all()) {
+      const record = (await bundle.deliveryQueueService.list()).find(
+        (item) => item.sourceDraftId === draftId && item.status === "pending",
+      );
+      if (record) return { id: withAccountPrefix(responseSlug(bundle), record.id), sendAt: record.sendAt };
+    }
+    return undefined;
+  };
+  const refuseSendWhileScheduled = async (draftId: string) => {
+    const pending = await findPendingSchedule(draftId);
+    if (pending) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `This draft already has a pending scheduled send (id ${pending.id}, sendAt ${pending.sendAt}). Sending now would deliver it twice. Cancel that scheduled send with cancel_send first, or wait for it to fire.`,
+      );
+    }
+  };
+  const refuseSecondSchedule = async (draftId: string) => {
+    const pending = await findPendingSchedule(draftId);
+    if (pending) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `This draft already has a pending scheduled send (id ${pending.id}, sendAt ${pending.sendAt}). Scheduling it again would deliver it twice. Cancel the existing one with cancel_send first if you want a different sendAt.`,
+      );
+    }
+  };
   switch (name) {
     case "create_draft": {
       // Local draft write — was only gated on the remote-sync side, so
@@ -40,6 +70,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       const from = optionalString(args, "from");
       const attachments = await collectAttachments(args, config);
       const priority = optionalString(args, "priority");
+      const driveLinks = parseDriveLinks(args.driveLinks);
 
       ensureValidEmails(to, "to");
       ensureValidEmails(cc, "cc");
@@ -50,7 +81,6 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       if (from && !isValidEmail(from)) {
         throw new McpError(ErrorCode.InvalidParams, "from must be a valid email address.");
       }
-
       // A `from` matching a configured additional account stores the draft in
       // THAT account's own draftStore (own dataDir/drafts.json) instead of the
       // primary's — the draft's id is prefixed with that account's slug in the
@@ -64,7 +94,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
           cc,
           bcc,
           subject,
-          body,
+          body: placeDriveLinks(body, driveLinks, { isHtml: normalizeBoolean(args.isHtml, false), mode: "compose" }),
           isHtml: normalizeBoolean(args.isHtml, false),
           priority:
             priority === "high" || priority === "low" || priority === "normal"
@@ -108,7 +138,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       // caller already knows what it attached (and what body it just sent);
       // get_draft is the "let me see the full content" call, not this one.
       return createTextResult(
-        truncateDraftBodyForResponse(redactDraftAttachmentsForListing(result)),
+        { ...truncateDraftBodyForResponse(redactDraftAttachmentsForListing(result)), ...driveLinkReport(driveLinks) },
         false,
         [
           draftSource(result),
@@ -140,6 +170,9 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       const isHtml = normalizeBoolean(args.isHtml, false);
       const replyAll = normalizeBoolean(args.replyAll, false);
       const attachments = await collectAttachments(args, config);
+      const driveLinks = parseDriveLinks(args.driveLinks);
+      // Added to the new text, so it stands before the quoted original.
+      const replyText = placeDriveLinks(body, driveLinks, { isHtml, mode: "compose" });
       const extraCc = parseEmails(optionalAddressList(args, "cc"));
       const extraBcc = parseEmails(optionalAddressList(args, "bcc"));
       const recipients = await replyRecipients(createReplyReadBundle.imapService, detail, createReplyReadBundle.config.smtp.username, replyAll, allAccountAddresses());
@@ -174,7 +207,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
           subject: prefixedSubject(detail.subject, "Re:"),
           // An HTML draft needs an HTML quote: a plain-text "> ..." quote appended to an HTML
           // body collapses its newlines (HTML whitespace) into one run-on blob.
-          body: isHtml ? buildReplyHtml(detail, body) : buildReplyText(detail, body),
+          body: isHtml ? buildReplyHtml(detail, replyText) : buildReplyText(detail, replyText),
           isHtml,
           // Found live (external review): a `from` naming a real alias NOT
           // itself a separately-configured account (e.g. a genuine alias
@@ -222,7 +255,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
 
       // Same fix as create_draft/update_draft's identical bloat — see their comments.
       return createTextResult(
-        truncateDraftBodyForResponse(redactDraftAttachmentsForListing(result)),
+        { ...truncateDraftBodyForResponse(redactDraftAttachmentsForListing(result)), ...driveLinkReport(driveLinks) },
         false,
         [
           draftSource(result),
@@ -252,6 +285,10 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       const cc = parseEmails(optionalAddressList(args, "cc"));
       const bcc = parseEmails(optionalAddressList(args, "bcc"));
       const callerAttachments = (await collectAttachments(args, config)) ?? [];
+      const driveLinks = parseDriveLinks(args.driveLinks);
+      const forwardNote = driveLinks.length
+        ? placeDriveLinks(optionalString(args, "body") ?? "", driveLinks, { isHtml: normalizeBoolean(args.isHtml, false), mode: "compose" })
+        : optionalString(args, "body");
 
       ensureValidEmails(to, "to");
       ensureValidEmails(cc, "cc");
@@ -291,8 +328,8 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
           bcc,
           subject: prefixedSubject(detail.subject, "Fwd:"),
           body: normalizeBoolean(args.isHtml, false)
-            ? buildForwardHtml(detail, optionalString(args, "body"))
-            : buildForwardText(detail, optionalString(args, "body")),
+            ? buildForwardHtml(detail, forwardNote)
+            : buildForwardText(detail, forwardNote),
           isHtml: normalizeBoolean(args.isHtml, false),
           // Same fix as create_reply_draft — see its comment.
           from: optionalString(args, "from"),
@@ -332,7 +369,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
 
       // Same fix as create_draft/update_draft's identical bloat — see their comments.
       return createTextResult(
-        truncateDraftBodyForResponse(redactDraftAttachmentsForListing(result)),
+        { ...truncateDraftBodyForResponse(redactDraftAttachmentsForListing(result)), ...driveLinkReport(driveLinks) },
         false,
         [
           draftSource(result),
@@ -480,6 +517,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       // A value of the wrong type is an error, never silently ignored (parseAttachmentPaths throws on it); an empty list adds nothing.
       const paths = args.attachments === undefined ? parseAttachmentPaths(args.attachmentPaths) : [];
       const attachments = args.attachments === undefined ? undefined : await collectAttachments(args, config);
+      const driveLinks = parseDriveLinks(args.driveLinks);
 
       if (to) {
         ensureValidEmails(to, "to");
@@ -513,6 +551,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
         from,
         attachments,
         notes: optionalString(args, "notes"),
+        driveLinks: driveLinks.length ? driveLinks : undefined,
       } satisfies Parameters<typeof updateDraftBundle.draftStore.updateDraft>[1];
 
       let bodyEditsApplied: number | undefined;
@@ -531,10 +570,16 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
             throw new McpError(ErrorCode.InvalidParams, error instanceof Error ? error.message : String(error));
           }
         }
+        if (driveLinks.length) {
+          notedBody = placeDriveLinks(notedBody ?? body ?? existingDraft.body, driveLinks, {
+            isHtml: draftPatch.isHtml ?? existingDraft.isHtml,
+            mode: existingDraft.mode,
+          });
+        }
         const attachmentAdditions = paths.length ? await collectAttachmentFiles(config, paths, existingDraft.attachments) : undefined;
         const noop = isNoopDraftPatch(existingDraft, {
           ...draftPatch,
-          ...(bodyEdits ? { bodyEdits: undefined, body: notedBody } : {}),
+          ...(notedBody === undefined ? {} : { bodyEdits: undefined, driveLinks: undefined, body: notedBody }),
           ...(attachmentAdditions ? { attachments: mergeAttachmentFiles(config, existingDraft.attachments, attachmentAdditions) } : {}),
         });
         // Only skip the resync when the remote copy is known to be current. A
@@ -587,9 +632,11 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       // remains full-content for the "let me look at this draft" case, which is a
       // single call rather than a loop.
       return createTextResult(
-        (bodyEditsApplied === undefined
-          ? truncateDraftBodyForResponse(redactDraftAttachmentsForListing(result))
-          : { ...truncateDraftBodyForResponse(redactDraftAttachmentsForListing(result)), bodyEditsApplied }),
+        {
+          ...truncateDraftBodyForResponse(redactDraftAttachmentsForListing(result)),
+          ...(bodyEditsApplied === undefined ? {} : { bodyEditsApplied }),
+          ...driveLinkReport(driveLinks),
+        },
         false,
         [
           draftSource(result),
@@ -642,27 +689,40 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
         requireString(args, "draftId"),
       );
       const { id } = await deleteDraftBundle.draftStore.getDraft(deleteDraftIdRest);
-      ensureDestructiveConfirmed(config.runtime, normalizeBoolean(args?.confirmed, false), "Permanently delete draft: " + id);
+      const deleteRemote = normalizeBoolean(args.deleteRemote, false);
+      ensureDestructiveConfirmed(
+        config.runtime,
+        normalizeBoolean(args?.confirmed, false),
+        `Permanently delete draft: ${id}${deleteRemote ? " and its copy in the Proton Drafts folder" : " (local copy only)"}`,
+      );
       const deleted = await withAudit(deleteDraftBundle.auditService, name, args, () => deleteDraftBundle.draftStore.withDraftSyncLock(id, async () => {
         const draft = await deleteDraftBundle.draftStore.getDraft(id);
         assertApprovedContentUnchanged(args, "draft", draftApprovalDigest(draft), name);
-        const remoteCleanup = resolveRemoteDraftSync(config.runtime, true).enabled
-          ? await clearRemoteDraft(deleteDraftBundle.draftStore, deleteDraftBundle.imapService, draft)
-          : {
-              draft,
-              remoteDelete: draft.remoteDraft?.emailId
-                ? {
-                    ok: false,
-                    skipped: true,
-                    message: "Remote draft cleanup skipped by runtime policy.",
-                  }
-                : undefined,
-            };
-        const deletedResult = await deleteDraftBundle.draftStore.deleteDraft(draft.id);
+        // Local record first, and only this revision: once it is gone no edit can be saved, so none is lost while
+        // the remote delete runs.
+        const deletedResult = await deleteDraftBundle.draftStore.deleteDraft(draft.id, draft);
+        const remoteId = draft.remoteDraft?.emailId;
+        let remoteDelete: { ok: boolean; skipped?: boolean; message?: string } | undefined;
+        if (remoteId) {
+          const presentedId = withAccountPrefix(responseSlug(deleteDraftBundle), remoteId);
+          if (!deleteRemote) {
+            remoteDelete = { ok: false, skipped: true, message: `The copy in the Proton Drafts folder was kept (${presentedId}). Pass deleteRemote:true to delete both.` };
+          } else if (!resolveRemoteDraftSync(config.runtime, true).enabled) {
+            remoteDelete = { ok: false, skipped: true, message: `Remote draft cleanup skipped by runtime policy; the copy is still there (${presentedId}).` };
+          } else {
+            try {
+              await deleteDraftBundle.imapService.deleteRemoteDraft(remoteId);
+              remoteDelete = { ok: true };
+            } catch (error) {
+              logger.warn("Remote draft cleanup failed", "MCPServer", { draftId: draft.id, error });
+              remoteDelete = { ok: false, message: `${error instanceof Error ? error.message : String(error)} (the local draft is deleted; check the Drafts folder for ${presentedId})` };
+            }
+          }
+        }
         return {
           ...deletedResult,
           id: withAccountPrefix(responseSlug(deleteDraftBundle), deletedResult.id),
-          remoteDelete: remoteCleanup.remoteDelete,
+          remoteDelete,
         };
       }));
       return createTextResult(deleted);
@@ -704,6 +764,9 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       const isHtml = normalizeBoolean(args.isHtml, false);
       const replyAll = normalizeBoolean(args.replyAll, false);
       const attachments = await collectAttachments(args, config);
+      const driveLinks = parseDriveLinks(args.driveLinks);
+      // Added to the new text, so it stands before the quoted original.
+      const replyText = placeDriveLinks(body, driveLinks, { isHtml, mode: "compose" });
       const extraCc = parseEmails(optionalAddressList(args, "cc"));
       const extraBcc = parseEmails(optionalAddressList(args, "bcc"));
       const recipients = await replyRecipients(threadReplyBundle.imapService, detail, threadReplyBundle.config.smtp.username, replyAll, allAccountAddresses());
@@ -738,7 +801,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
           subject: prefixedSubject(detail.subject, "Re:"),
           // An HTML draft needs an HTML quote: a plain-text "> ..." quote appended to an HTML
           // body collapses its newlines (HTML whitespace) into one run-on blob.
-          body: isHtml ? buildReplyHtml(detail, body) : buildReplyText(detail, body),
+          body: isHtml ? buildReplyHtml(detail, replyText) : buildReplyText(detail, replyText),
           isHtml,
           // Same fix as create_reply_draft — see its comment.
           from: optionalString(args, "from"),
@@ -781,7 +844,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
 
       // Same fix as create_draft/update_draft's identical bloat — see their comments.
       return createTextResult(
-        truncateDraftBodyForResponse(redactDraftAttachmentsForListing(result)),
+        { ...truncateDraftBodyForResponse(redactDraftAttachmentsForListing(result)), ...driveLinkReport(driveLinks) },
         false,
         [
           draftSource(result),
@@ -840,15 +903,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       // transactions, since nothing here knew about the still-pending
       // scheduled send. Refuse instead; cancel_send first if the
       // immediate send is actually what's wanted.
-      const pendingScheduled = (await sendDraftBundle.deliveryQueueService.list()).find(
-        (record) => record.sourceDraftId === draft.id && record.status === "pending",
-      );
-      if (pendingScheduled) {
-        throw new McpError(
-          ErrorCode.InvalidParams,
-          `This draft already has a pending scheduled send (id ${withAccountPrefix(responseSlug(sendDraftBundle), pendingScheduled.id)}, sendAt ${pendingScheduled.sendAt}). Sending now would deliver it twice. Cancel that scheduled send with cancel_send first, or wait for it to fire.`,
-        );
-      }
+      await refuseSendWhileScheduled(draft.id);
       ensureValidEmails(draft.to, "to");
       ensureValidEmails(draft.cc, "cc");
       ensureValidEmails(draft.bcc, "bcc");
@@ -894,7 +949,8 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       // them. claimForSending() re-reads status under the draft store's
       // lock and flips "draft" -> "sending" in that same critical
       // section — only the call that wins the claim proceeds to SMTP.
-      await sendDraftBundle.draftStore.claimForSending(draft.id, draft);
+      // The schedule is checked again under the draft store lock, which schedule_draft also holds while it enqueues.
+      await sendDraftBundle.draftStore.claimForSending(draft.id, draft, () => refuseSendWhileScheduled(draft.id));
 
       // Found live: withAudit wrapped the SMTP call, so an audit-log
       // write failure AFTER a successful send (e.g. disk full) was
@@ -1048,8 +1104,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       // comment. The delivery queue fires via whichever account's own
       // deliveryQueueService it was enqueued into, so this must be the
       // account draft.from actually names, not always the draft's storage
-      // account — used consistently below for both the duplicate-schedule
-      // check and the enqueue call itself, so both look at the same queue.
+      // account.
       const sendBundleForScheduleDraft = draft.from ? accountManager.byAddress(draft.from) ?? scheduleDraftBundle : scheduleDraftBundle;
       // Mirrors send_draft's own pendingScheduled guard, for the reverse
       // ordering: send_draft already delivered this draft once, and
@@ -1070,23 +1125,8 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
       // and enqueued a second, independent delivery-queue record. Both
       // fire independently later, delivering the same email twice.
       //
-      // Found live: this list()-then-check was itself a non-atomic
-      // TOCTOU race — two concurrent schedule_draft calls could both
-      // observe no pending record here and both enqueue. The real
-      // enforcement now lives inside deliveryQueueService.enqueue()
-      // itself, under its lock, which is what actually prevents the
-      // duplicate. This external check is kept only as an optional
-      // early-exit optimization to avoid a wasted round-trip to the lock
-      // in the common non-racing case.
-      const alreadyPendingScheduled = (await sendBundleForScheduleDraft.deliveryQueueService.list()).find(
-        (record) => record.sourceDraftId === draft.id && record.status === "pending",
-      );
-      if (alreadyPendingScheduled) {
-        throw new McpError(
-          ErrorCode.InvalidParams,
-          `This draft already has a pending scheduled send (id ${withAccountPrefix(responseSlug(sendBundleForScheduleDraft), alreadyPendingScheduled.id)}, sendAt ${alreadyPendingScheduled.sendAt}). Scheduling it again would deliver it twice. Cancel the existing one with cancel_send first if you want a different sendAt.`,
-        );
-      }
+      // This is only an early exit: the binding check runs again below, under the draft store lock.
+      await refuseSecondSchedule(draft.id);
       const sendAt = requireString(args, "sendAt");
       const sendAtTime = parseWhen(sendAt)?.getTime() ?? Number.NaN;
       if (Number.isNaN(sendAtTime)) {
@@ -1108,31 +1148,34 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
 
       await ctx.delegation.claim(args, name, sendBundleForScheduleDraft, [...draft.to, ...draft.cc, ...draft.bcc]);
       const queued = await withAudit(sendBundleForScheduleDraft.auditService, name, args, async () =>
-        sendBundleForScheduleDraft.deliveryQueueService.enqueue(
-          {
-            to: draft.to,
-            cc: draft.cc,
-            bcc: draft.bcc,
-            subject: draft.subject,
-            body: draft.body,
-            isHtml: draft.isHtml,
-            priority: draft.priority,
-            replyTo: draft.replyTo,
-            from: draft.from,
-            inReplyTo: draft.inReplyTo,
-            references: draft.references,
-            attachments: draft.attachments,
-            // Draft content is already finalized and reviewed — see the
-            // identical note on send_draft.
-            appendSignature: false,
-          },
-          new Date(sendAtTime).toISOString(),
-          "scheduled_send",
-          draft.id,
-          // The draft stays in its own account's store even when `from` routes the
-          // send through another account's queue/SMTP.
-          scheduleDraftBundle.account.slug,
-        ),
+        scheduleDraftBundle.draftStore.whileSendable(draft.id, draft, async () => {
+          await refuseSecondSchedule(draft.id);
+          return sendBundleForScheduleDraft.deliveryQueueService.enqueue(
+            {
+              to: draft.to,
+              cc: draft.cc,
+              bcc: draft.bcc,
+              subject: draft.subject,
+              body: draft.body,
+              isHtml: draft.isHtml,
+              priority: draft.priority,
+              replyTo: draft.replyTo,
+              from: draft.from,
+              inReplyTo: draft.inReplyTo,
+              references: draft.references,
+              attachments: draft.attachments,
+              // Draft content is already finalized and reviewed — see the
+              // identical note on send_draft.
+              appendSignature: false,
+            },
+            new Date(sendAtTime).toISOString(),
+            "scheduled_send",
+            draft.id,
+            // The draft stays in its own account's store even when `from` routes the
+            // send through another account's queue/SMTP.
+            scheduleDraftBundle.account.slug,
+          );
+        }),
       );
 
       return createTextResult({
@@ -1140,7 +1183,7 @@ export async function handleDraftTool(name: string, args: Record<string, unknown
         id: withAccountPrefix(responseSlug(sendBundleForScheduleDraft), queued.id),
         draftId: withAccountPrefix(responseSlug(scheduleDraftBundle), draft.id),
         sendAt: queued.sendAt,
-        note: "The draft's content was snapshotted now and queued. This server must stay running for the send to fire at sendAt — if restarted first, it fires on next startup instead. The draft record itself is not automatically marked sent; use cancel_send with this id to abort before it fires.",
+        note: "The draft's content was snapshotted now and queued. This server must stay running for the send to fire at sendAt — if restarted first, it fires on next startup instead. When it fires, the draft is marked sent if it is unchanged; if you edit it after this, the snapshot is still what goes out and the edited draft stays unsent. Use cancel_send with this id to abort before it fires.",
       });
     }
 

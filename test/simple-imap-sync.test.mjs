@@ -374,6 +374,7 @@ function createFullSyncHarness(initialTop) {
     get mailbox() {
       return { path: "INBOX", uidNext, uidValidity: 1n, exists: uids.size };
     },
+    status: async () => ({ path: "INBOX", uidNext, messages: uids.size }),
     fetch: async function* (range) {
       const [from, to] = range.split(":").map((part) => (part === "*" ? uidNext - 1 : Number(part)));
       for (const uid of uids) {

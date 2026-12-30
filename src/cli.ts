@@ -22,13 +22,15 @@ import { InvalidArgumentError, isValidEmail, parseEmails } from "./utils/helpers
 import { checkForUpdate } from "./utils/update-check.js";
 import { healthProblems } from "./utils/health.js";
 import { bridgeVersionNote } from "./utils/bridge-version.js";
-import { optionalPathEnv } from "./utils/env.js";
+import { optionalPathEnv, safetyEnv } from "./utils/env.js";
 import { parseWhen } from "./utils/dates.js";
 import { buildSchedule, defaultSchedulerSystem, findStableAlias, parseTimeOfDay, SCHEDULER_SYSTEMS, type SchedulerSystem } from "./utils/schedule-templates.js";
 import { getClaudeDesktopInstallStatus } from "./scripts/check-claude-desktop.js";
 import { installClaudeDesktopConfig, printableInstallResult } from "./scripts/install-claude-desktop.js";
 import { runClaudeDesktopSetupWizard } from "./scripts/setup-claude-desktop.js";
 import { type SetupAttachmentsOptions, type SetupAttachmentsResult, setupAttachmentsFolder } from "./scripts/attachments-folder.js";
+import { describeDownloadFolder, ensureDownloadFolder, savesToDisk, OTHER_PATH, USE_PROPOSAL } from "./tools/download-folder.js";
+import type { ElicitingServer } from "./utils/approval.js";
 
 let _pkgVersion: string | undefined;
 async function getPkgVersion(): Promise<string> {
@@ -686,6 +688,13 @@ const ITEM_RESULT_TOOLS = new Set([
   "batch_email_action", "bulk_delete", "bulk_move", "bulk_update_flags", "bulk_update_labels", "apply_thread_action",
 ]);
 
+/** Why a single mutation left the mail as it was, when the result says so without being an error. */
+export function mutationShortfall(data: Record<string, unknown>): string | undefined {
+  if (data.alreadyInTarget === true) return typeof data.note === "string" ? data.note : "already in the target folder; nothing was moved";
+  if (Array.isArray(data.notApplied) && data.notApplied.length > 0) return `the server did not change ${data.notApplied.join(", ")}`;
+  return undefined;
+}
+
 // 1 for an error result, a failed item in a batch/bulk run, or a failed health check
 // (get_connection_status / run_doctor report smtp.ok / imap.ok); 0 otherwise. The printed
 // JSON is never altered by this.
@@ -694,7 +703,12 @@ export function toolResultExitCode(toolName: string, result: Record<string, unkn
   const data = result.structuredContent;
   if (!data || typeof data !== "object") return 0;
   const record = data as Record<string, unknown>;
-  if (ITEM_RESULT_TOOLS.has(toolName) && typeof record.failed === "number" && record.failed > 0) return 1;
+  if (mutationShortfall(record)) return 1;
+  if (ITEM_RESULT_TOOLS.has(toolName)) {
+    if ([record.failed, record.notFound].some((count) => typeof count === "number" && count > 0)) return 1;
+    const items = Array.isArray(record.results) ? (record.results as Array<Record<string, unknown>>) : [];
+    if (items.some((item) => item?.ok === false || mutationShortfall({ notApplied: item?.notApplied }))) return 1;
+  }
   if (toolName === "get_connection_status" || toolName === "run_doctor") {
     for (const side of [record.smtp, record.imap]) {
       if (side && typeof side === "object" && (side as Record<string, unknown>).ok === false) return 1;
@@ -821,7 +835,7 @@ function selectAccountBundles(accountManager: ReturnType<typeof createServer>["a
   return [bundle];
 }
 
-async function syncIndex(context: ReturnType<typeof createServer>, input: {
+export async function syncIndex(context: ReturnType<typeof createServer>, input: {
   folder?: string;
   full?: boolean;
   limitPerFolder?: number;
@@ -833,6 +847,8 @@ async function syncIndex(context: ReturnType<typeof createServer>, input: {
   });
   const index = await context.localIndexService.recordSnapshot({
     folders: snapshot.folders,
+    // The listing is the whole one, so folders deleted on the server leave the index.
+    folderListComplete: true,
     emails: snapshot.emails,
     syncedAt: snapshot.syncedAt,
     folderStats: snapshot.folderStats,
@@ -844,6 +860,9 @@ async function syncIndex(context: ReturnType<typeof createServer>, input: {
     folders: snapshot.folderStats,
     cachedMessages: snapshot.emails.length,
     index,
+    complete: snapshot.complete,
+    ...(snapshot.failedFolders.length > 0 ? { failedFolders: snapshot.failedFolders } : {}),
+    ...(snapshot.skippedFolders.length > 0 ? { skippedFolders: snapshot.skippedFolders } : {}),
   };
 }
 
@@ -949,7 +968,7 @@ export function diagnoseConnectionFailure(reason: unknown): { cause: string; sug
 
 async function runDoctor(parsed: ParsedCliArgs): Promise<void> {
   const wantJson = isTruthyFlag(parsed.flags.json);
-  await withServices(async ({ accountManager }) => {
+  await withServices(async ({ config, accountManager }) => {
     const bundles = selectAccountBundles(accountManager, parsed);
     const checked = await Promise.all(
       bundles.map(async (bundle) => {
@@ -997,6 +1016,7 @@ async function runDoctor(parsed: ParsedCliArgs): Promise<void> {
       // Top-level fields describe the first account shown; ok covers all of them.
       ok: checked.every((entry) => entry.ok),
       claudeDesktopInstalled: claudeDesktop.installed,
+      downloadFolder: await describeDownloadFolder(config),
       // Offline guess from config files; "not found" never means absent.
       protonDriveMcp: await detectDriveMcp(),
       ...(isTruthyFlag(parsed.flags["check-updates"]) ? { update: await checkForUpdate(await getPkgVersion()) } : {}),
@@ -1155,6 +1175,7 @@ async function runSync(parsed: ParsedCliArgs): Promise<void> {
       includeAttachmentText: !isTruthyFlag(parsed.flags["no-attachment-text"]),
     });
     process.stdout.write(wantJson ? json(result) : `${JSON.stringify(result, null, 2)}\n`);
+    if (!result.complete) process.exitCode = 1;
   });
 }
 
@@ -1308,7 +1329,9 @@ async function runToolShortcut(
       return;
     }
     const data = structuredResult(result);
-    process.stdout.write(wantJson ? json(data) : render(data));
+    const shortfall = mutationShortfall(data);
+    process.stdout.write(wantJson ? json(data) : shortfall ? `Not done: ${shortfall}\n` : render(data));
+    if (toolResultExitCode(toolName, result) !== 0) process.exitCode = 1;
   });
 }
 
@@ -2448,6 +2471,21 @@ async function runTools(parsed: ParsedCliArgs): Promise<void> {
   });
 }
 
+// At a terminal the person is asked for a download folder here: the server the CLI starts has no way to ask, and without a
+// terminal it returns the instructions instead. Only what is typed counts; an empty line or an ended input cancels.
+export async function askDownloadFolderAtTerminal(name: string, args: Record<string, unknown>, terminal: GrantTerminal = grantTerminal): Promise<void> {
+  if (!savesToDisk(name, args) || safetyEnv("PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR") || !terminal.isInteractive()) return;
+  const server = {
+    getClientCapabilities: () => ({ elicitation: { form: {} } }),
+    elicitInput: async ({ message }: { message: string }) => {
+      const answer = (await terminal.ask(`${message}\nType y to use the proposal or another full path; an empty line or n cancels.\n> `)).trim();
+      if (!answer || /^(n|no|cancel)$/i.test(answer)) return { action: "cancel" };
+      return { action: "accept", content: /^(y|yes)$/i.test(answer) ? { choice: USE_PROPOSAL } : { choice: OTHER_PATH, folder: answer } };
+    },
+  } as unknown as ElicitingServer;
+  await ensureDownloadFolder({ config: buildConfigFromEnv(), server });
+}
+
 async function runTool(parsed: ParsedCliArgs): Promise<void> {
   const toolName = parsed.positionals[0];
   if (!toolName) {
@@ -2456,6 +2494,7 @@ async function runTool(parsed: ParsedCliArgs): Promise<void> {
 
   const wantJson = isTruthyFlag(parsed.flags.json);
   const args = await parseToolArgs(parsed);
+  await askDownloadFolderAtTerminal(toolName, args ?? {});
 
   await withMcpClient(async (client) => {
     const result = await client.callTool({
@@ -2633,6 +2672,7 @@ async function runToolOnlyCommand(entry: ToolOnlyCommand, parsed: ParsedCliArgs)
   // background, so it waits for the whole build.
   const slow = entry.tool === "get_style_profile";
   if (slow && args.waitSeconds === undefined) args.waitSeconds = 280;
+  await askDownloadFolderAtTerminal(entry.tool, args);
   await withMcpClient(async (client) => {
     const result = await client.callTool({ name: entry.tool, arguments: args }, undefined, slow ? { timeout: 290_000 } : undefined);
     printToolCallResult(result as Record<string, unknown>, wantJson);

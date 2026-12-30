@@ -1,8 +1,9 @@
 // Outgoing attachments read from files on disk (attachmentPaths), and the size policy for everything attached to a message.
 // Files are read only from inside PROTONMAIL_ALLOW_ATTACH_DIR: no path that leaves it (lexically or through a link), no
 // symbolic link anywhere below it, only regular files with no other hard link, never the server's own data directory. Sizes are checked on the opened
-// file BEFORE a byte is read, so a huge file is refused without loading it.
+// file BEFORE a byte is read, so a huge file is refused without loading it (only its SHA-256 is computed, in chunks, when small enough).
 
+import { createHash, randomBytes } from "node:crypto";
 import { constants, realpathSync, type Stats } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
@@ -25,6 +26,11 @@ export const isDriveFolderName = (value: string): boolean => DRIVE_FOLDER_SHAPE.
 export function driveFolderOrDefault(raw: string | undefined): string {
   const value = raw?.trim();
   return value && !value.startsWith("${") && isDriveFolderName(value) ? value : DEFAULT_DRIVE_FOLDER;
+}
+/** A Drive folder name as the absolute path the Drive MCP tools take; the user's own files are under /my-files. */
+export function driveRemoteFolder(folder: string): string {
+  const parts = folder.split("/").filter((part) => part && part !== ".");
+  return ["/my-files", ...(parts[0] === "my-files" ? parts.slice(1) : parts)].join("/");
 }
 export const PROTON_DRIVE_MCP_URL = "https://github.com/googlarz/proton-drive-mcp";
 /** Most files one call may attach from disk. */
@@ -101,6 +107,27 @@ export interface SizedAttachment {
   bytes: number;
   /** The file it was read from, so a copy that is being replaced is not counted twice. */
   sourcePath?: string;
+  /** Bytes already in memory (a string is base64), hashed only when the limit is exceeded. */
+  content?: Buffer | string;
+  /** Of a file on disk, when it was small enough to hash. */
+  sha256?: string;
+}
+
+export interface DriveHandoffFile {
+  /** Set only for a file the server itself read from (or opened in) the attachment folder. */
+  path?: string;
+  name: string;
+  bytes: number;
+  sha256?: string;
+}
+
+/** What the assistant does, in order, to send over-limit files as a Proton Drive link. This server uploads and shares nothing. */
+export interface DriveHandoffPlan {
+  files: DriveHandoffFile[];
+  limitBytes: number;
+  totalBytes: number;
+  destinationFolder: string;
+  steps: Array<{ action: string; tool?: string; instruction: string }>;
 }
 
 /**
@@ -110,19 +137,52 @@ export interface SizedAttachment {
  */
 export function driveRecipe(folder: string = DEFAULT_DRIVE_FOLDER): string {
   return "For a file this big, a Proton Drive share link can be sent instead, but ASK THE USER FIRST: do not upload anything to Drive or create a share link until they have said yes. "
-    + `If the tools drive_upload and drive_share_set_url (the Proton Drive MCP) are available, then after the user agrees: keep the file on disk, drive_upload it (localPath, remotePath, suggested Drive folder "${folder}"), `
-    + "then drive_share_set_url with a password and an expiration, put the link in the message body, and send the password through a different channel than this message. "
+    + `If the tools drive_upload and drive_share_set_url (the Proton Drive MCP) are available, then after the user agrees: keep the file on disk, make a new folder with drive_mkdir (path; suggested Drive folder "${folder}", which is ${driveRemoteFolder(folder)} to the Drive tools; one level per call), drive_upload the file into it (localPath, remotePath = that folder), `
+    + "then drive_share_set_url with a password and an expiration, read the link, expiry and password state back with drive_share_status, put the link in a draft with the driveLinks argument of a draft tool (create_draft, create_reply_draft, create_forward_draft, create_thread_reply_draft or update_draft), and send the password through a different channel than this message. "
     + `If those tools are not available, tell the user that sending big files needs the Proton Drive MCP (${PROTON_DRIVE_MCP_URL}) and offer to explain how to install it; do not try to upload any other way.`;
 }
 
-/** Throws, with the way around it, when the attachments together are larger than the limit. Nothing has been sent, queued or saved at that point. */
-export function assertAttachmentBudget(items: readonly SizedAttachment[], maxBytes: number, driveFolder?: string): void {
-  const total = items.reduce((sum, item) => sum + item.bytes, 0);
+function driveHandoffPlan(items: readonly SizedAttachment[], limitBytes: number, totalBytes: number, driveFolder: string): DriveHandoffPlan {
+  const files = items.map(({ name, bytes, sourcePath, content, sha256 }) => {
+    const hash = sha256 ?? (content === undefined ? undefined : createHash("sha256").update(typeof content === "string" ? Buffer.from(content, "base64") : content).digest("hex"));
+    return { ...(sourcePath ? { path: sourcePath } : {}), name, bytes, ...(hash ? { sha256: hash } : {}) };
+  });
+  const unsaved = files.some((file) => !file.path)
+    ? " A file without a path is not known to be on disk: save a received attachment with save_attachment, or ask the user where the file is."
+    : "";
+  return {
+    files,
+    limitBytes,
+    totalBytes,
+    destinationFolder: `${driveRemoteFolder(driveFolder)}/${new Date().toISOString().slice(0, 10)}-${randomBytes(3).toString("hex")}`,
+    steps: [
+      { action: "ask_user", instruction: `Ask the user whether to send these files as a Proton Drive link instead. Upload, share and draft nothing until they say yes. If the Proton Drive MCP tools named in these steps are not available, tell the user it is needed (${PROTON_DRIVE_MCP_URL}) and stop; do not upload any other way.` },
+      { action: "check_not_shared", tool: "drive_share_status", instruction: "Call drive_share_status (path) on each folder on the way to destinationFolder that already exists, below /my-files (/my-files itself cannot be checked, and a missing folder is an error). If one is shared (members or a shareUrl), stop and tell the user." },
+      { action: "create_folder", tool: "drive_mkdir", instruction: "Create the folders of destinationFolder that do not exist yet with drive_mkdir (path), one level per call from /my-files down: it creates no parents and fails on a folder that exists. The last one is new." },
+      { action: "upload", tool: "drive_upload", instruction: `Call drive_upload once for each file in files: localPath is the file's path, remotePath is destinationFolder (the folder, not a file path), fileConflictStrategy "rename" so that a second file of the same name is not skipped. A file arrives under its name on disk. Go on only when each result has skipped 0 and failed 0. If a local path is refused, tell the user; do not copy or rename the file to get around it.${unsaved}` },
+      { action: "create_link", tool: "drive_share_set_url", instruction: "Call drive_share_set_url with path (for one file: destinationFolder, a slash and its name on disk; for several: destinationFolder), role \"viewer\", a new password and an expiration (YYYY-MM-DD, at most about 90 days ahead). The Drive server may ask the user to approve, where they can shorten the expiry or add a password; if they decline, stop." },
+      { action: "read_link", tool: "drive_share_status", instruction: "Call drive_share_status on the same path and copy from its result: shareUrl (whole, with the #... part) as url, shareUrlExpiresAt as expiresAt, sharePasswordProtected as passwordProtected. Do not fill these from memory or from what was requested." },
+      { action: "draft_link", tool: "create_draft", instruction: "Put the link in a draft with the driveLinks argument (url, name, expiresAt, passwordProtected) of create_draft, create_reply_draft, create_forward_draft, create_thread_reply_draft or update_draft. Do not attach these files again (for a forward, set includeAttachments to false)." },
+      { action: "send_password_separately", instruction: "If the link has a password (yours, or generatedPassword from drive_share_set_url), give it to the user to send the recipient through a different channel; never write it in this message or a draft." },
+    ],
+  };
+}
+
+const totalBytes = (items: readonly SizedAttachment[]) => items.reduce((sum, item) => sum + item.bytes, 0);
+
+/**
+ * Throws, with the way around it, when the attachments together are larger than the limit. Nothing has been sent, queued or saved at
+ * that point. The error's data carries a DriveHandoffPlan as `driveHandoff`.
+ */
+export function assertAttachmentBudget(items: readonly SizedAttachment[], maxBytes: number, driveFolder: string = DEFAULT_DRIVE_FOLDER): void {
+  const total = totalBytes(items);
   if (total <= maxBytes) return;
   const largest = items.reduce((best, item) => (item.bytes > best.bytes ? item : best), items[0]);
-  throw invalid(
+  throw new McpError(
+    ErrorCode.InvalidParams,
     `The attachments total ${megabytes(total)}, over the ${megabytes(maxBytes)} limit for one message (PROTONMAIL_MAX_ATTACHMENT_BYTES; Proton Mail caps attachments at 25 MB). `
-    + `The largest is "${largest.name}" (${megabytes(largest.bytes)}). Nothing was sent, queued or saved. ${driveRecipe(driveFolder)}`,
+    + `The largest is "${largest.name}" (${megabytes(largest.bytes)}). Nothing was sent, queued or saved. ${driveRecipe(driveFolder)} When this result has a driveHandoff plan, follow its steps in order.`,
+    { driveHandoff: driveHandoffPlan(items, maxBytes, total, driveFolder) },
   );
 }
 
@@ -136,7 +196,7 @@ export function normalizeAttachmentBase64(content: string): string {
 
 // New input is validated in args.ts. Older drafts can omit padding or contain line breaks.
 export const sizedBase64 = (attachments: readonly EmailAttachmentInput[]): SizedAttachment[] =>
-  attachments.map((attachment) => ({ name: attachment.filename, bytes: Buffer.byteLength(attachment.content.replace(/[ \t\r\n]/g, ""), "base64"), sourcePath: attachment.sourcePath }));
+  attachments.map((attachment) => ({ name: attachment.filename, bytes: Buffer.byteLength(attachment.content.replace(/[ \t\r\n]/g, ""), "base64"), sourcePath: attachment.sourcePath, content: attachment.content }));
 
 /** The size policy for base64 attachments already in hand (given by the caller, taken from a forwarded message, or stored in a draft). */
 export function assertAttachmentsWithinLimit(config: AttachmentFileConfig, attachments: readonly EmailAttachmentInput[]): void {
@@ -241,6 +301,26 @@ async function readWhole(file: OpenedFile): Promise<Buffer> {
   return buffer;
 }
 
+// The SHA-256 of a file that passed every guard, read in chunks. Undefined when it cannot be read whole and unchanged: the hash is
+// only an extra in the handoff plan and must never replace the over-limit error.
+async function hashOpened(file: OpenedFile): Promise<string | undefined> {
+  const hash = createHash("sha256");
+  const chunk = Buffer.alloc(64 * 1024);
+  let offset = 0;
+  try {
+    while (offset < file.size) {
+      const { bytesRead } = await file.handle.read(chunk, 0, Math.min(chunk.length, file.size - offset), offset);
+      if (bytesRead === 0) return undefined;
+      hash.update(chunk.subarray(0, bytesRead));
+      offset += bytesRead;
+    }
+    const after = await file.handle.stat();
+    return after.size === file.size && after.mtimeMs === file.mtimeMs ? hash.digest("hex") : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function keepUnreplaced<T extends { sourcePath?: string }>(existing: readonly T[], paths: readonly string[]): T[] {
   const fresh = new Set(paths);
   const folded = new Set(paths.map((path) => path.toLowerCase()));
@@ -274,7 +354,18 @@ export async function loadAttachmentFiles(
     for (const spec of specs) opened.push(await openAttachmentFile(spec, allowDir, config));
     // A copy of a file that is being attached again replaces the old one: it is not counted twice.
     const kept = keepUnreplaced(options.existing ?? [], opened.map((file) => file.path));
-    assertAttachmentBudget([...kept, ...opened.map((file) => ({ name: file.filename, bytes: file.size }))], attachmentLimit(config), config.runtime?.driveFolder);
+    const sized: SizedAttachment[] = opened.map((file) => ({ name: file.filename, bytes: file.size, sourcePath: file.path }));
+    const limit = attachmentLimit(config);
+    if (options.read && totalBytes([...kept, ...sized]) > limit) {
+      // Over the limit: hash for the handoff plan, reading at most MAX_ATTACHMENT_BYTES_CEILING in all.
+      let budget = MAX_ATTACHMENT_BYTES_CEILING;
+      for (const [index, file] of opened.entries()) {
+        if (file.size > budget) continue;
+        budget -= file.size;
+        sized[index].sha256 = await hashOpened(file);
+      }
+    }
+    assertAttachmentBudget([...kept, ...sized], limit, config.runtime?.driveFolder);
     const result: Array<AttachmentFileInfo & { content?: string }> = [];
     for (const file of opened) {
       const { handle, mtimeMs, ...info } = file;

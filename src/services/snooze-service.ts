@@ -4,8 +4,8 @@ import { readRegularFile } from "../utils/regular-file.js";
 import { dirname, join } from "node:path";
 import type { ProtonMailConfig, SnoozeRecord } from "../types/index.js";
 import { ensureAccountIdentityMatches } from "../utils/account-identity.js";
-import { isProcessAlive, withFileLock } from "../utils/file-lock.js";
-import { parseEmailId } from "../utils/helpers.js";
+import { isFromEarlierRun, isProcessAlive, withFileLock } from "../utils/file-lock.js";
+import { createEmailId, parseEmailId } from "../utils/helpers.js";
 import { writeFileAtomic } from "../utils/atomic-write.js";
 import { isFileNotFound, setAsideCorruptStore } from "../utils/corrupt-store.js";
 import { logger, type Logger } from "../utils/logger.js";
@@ -226,7 +226,7 @@ export class SnoozeService {
 
     const claimed = claim.record;
 
-    let moved: Awaited<ReturnType<SimpleIMAPService["moveEmail"]>>;
+    let moved: Pick<Awaited<ReturnType<SimpleIMAPService["moveEmail"]>>, "targetEmailId" | "alreadyInTarget" | "note">;
     try {
       // Re-check runtime policy at wake time, not just at snooze-creation
       // time: the item may have been snoozed while writes were allowed, then
@@ -240,7 +240,7 @@ export class SnoozeService {
       // reschedules its next tick after the whole pass settles, so this
       // wake() call blocking the loop blocked every later due item too.
       moved = await this.imapService.withTimeout(
-        () => this.imapService.moveEmail(claimed.currentEmailId, claimed.originalFolder),
+        async () => (await this.findReturned(claimed)) ?? this.imapService.moveEmail(claimed.currentEmailId, claimed.originalFolder),
         SNOOZE_WAKE_TIMEOUT_MS,
         `Timed out after ${SNOOZE_WAKE_TIMEOUT_MS}ms waking snooze ${id}`,
       );
@@ -288,6 +288,33 @@ export class SnoozeService {
       await this.save(store);
       return record;
     });
+  }
+
+  // A move whose answer was lost may still have happened, and moving again would only report "not found". While the
+  // message is in the snooze folder its Message-ID is noted; once it is gone, that finds it where it was sent.
+  private async findReturned(record: SnoozeRecord): Promise<{ targetEmailId: string } | undefined> {
+    const { folder, uid, uidValidity } = parseEmailId(record.currentEmailId);
+    let held: Awaited<ReturnType<SimpleIMAPService["snapshotMessages"]>>;
+    try {
+      held = await this.imapService.snapshotMessages(folder, [uid], uidValidity);
+    } catch {
+      return undefined; // the move reports what is wrong
+    }
+    const messageId = held.get(uid)?.messageId;
+    if (messageId && messageId !== record.messageId) {
+      await this.withLock(async () => {
+        const store = await this.loadUnlocked();
+        const stored = ownRecord(store.items, record.id);
+        if (!stored) return;
+        stored.messageId = messageId;
+        await this.save(store);
+      });
+    }
+    if (held.has(uid) || !record.messageId) return undefined;
+    const found = (await this.imapService.findUidsByMessageId(record.originalFolder, record.messageId)).at(-1);
+    if (found === undefined) return undefined;
+    const validity = await this.imapService.getMailboxUidValidity(record.originalFolder);
+    return { targetEmailId: createEmailId(record.originalFolder, found, validity) };
   }
 
   async cancel(id: string): Promise<SnoozeRecord> {
@@ -381,10 +408,8 @@ export class SnoozeService {
     let changed = false;
     for (const [id, record] of Object.entries(store.items)) {
       if (record.status !== "woken" && record.status !== "canceled" && record.status !== "failed") continue;
-      // A terminally "failed" record (retry cap exceeded) has no dedicated
-      // completion timestamp — fall back to createdAt, an earlier (more
-      // conservative) bound anyway.
-      const timestamp = record.wokenAt ?? record.createdAt;
+      // Age counts from when the record ended. One that failed before closedAt was kept is dated from when it was due.
+      const timestamp = record.wokenAt ?? record.closedAt ?? (record.status === "failed" ? record.wakeAt : record.createdAt);
       if (new Date(timestamp).getTime() < cutoff) {
         delete store.items[id];
         changed = true;
@@ -439,7 +464,7 @@ export class SnoozeService {
     if (ownerPid === undefined) {
       return true;
     }
-    if (isProcessAlive(ownerPid) === false) {
+    if (isProcessAlive(ownerPid) === false || isFromEarlierRun(ownerPid, Date.parse(referenceTimestamp))) {
       return true;
     }
     const ageMs = now - new Date(referenceTimestamp).getTime();
@@ -524,6 +549,9 @@ export class SnoozeService {
   // ponytail: same cross-process race as DeliveryQueueService.save — see that
   // comment for why it's left unlocked and the real upgrade path (SQLite).
   private async save(store: SnoozeFile): Promise<void> {
+    for (const record of Object.values(store.items)) {
+      if (record.status === "failed") record.closedAt ??= new Date().toISOString();
+    }
     await mkdir(dirname(this.storePath), { recursive: true, mode: 0o700 });
     await writeFileAtomic(this.storePath, JSON.stringify(store, null, 2));
   }

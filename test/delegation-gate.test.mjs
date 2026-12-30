@@ -499,3 +499,25 @@ test("a scheduled send carries the content and recipients it was scheduled with:
     assert.deepEqual([sent[0].to, sent[0].cc ?? [], sent[0].bcc ?? [], sent[0].subject, sent[0].body], [["bob@example.com"], [], [], "agreed", "as discussed"]);
   });
 });
+
+test("a grant does not cover a Reply-To outside its recipients", async () => {
+  await withServer({ approval: "require" }, async ({ call, grant, sent }) => {
+    await grant();
+    refused(await call("send_email", mail("bob@example.com", { replyTo: "eve@example.com" })), /Not approved/);
+    assert.equal(sent.length, 0);
+    ok(await call("send_email", mail("bob@example.com", { replyTo: "Bob@example.com" })));
+    assert.equal(sent.length, 1);
+  });
+});
+
+test("a call held back after a high-risk message is in the audit log", async () => {
+  await withServer({}, async ({ call, sent, dir }) => {
+    await call("get_email_by_id", { emailId: BAD_DETAIL.id });
+    refused(await call("send_email", mail()), /Confirmation required/);
+    assert.equal(sent.length, 0);
+    const entries = (await readFile(join(dir, "audit.log"), "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    const held = entries.filter((entry) => entry.tool === "send_email");
+    assert.deepEqual(held.map((entry) => entry.status), ["error"]);
+    assert.match(held[0].error, /Confirmation required/);
+  });
+});

@@ -161,3 +161,75 @@ test("switching the autoresponder on is gated like a send; switching it off neve
     assert.ok(!off.isError, "switching off works even in a read-only setup");
   });
 });
+
+test("a failed handler leaves the automation checkpoint, and the retry sends nothing twice", needsOpenssl, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "automation-retry-"));
+  const bridge = await startFakeBridge({
+    mode: "starttls", certificate,
+    folders: { Sent: { uidValidity: 1, specialUse: "\\Sent", messages: [] }, INBOX: { uidValidity: 1, messages: [
+      createMessage(1, { subject: "Lunch?", from: "alice@example.com", date: new Date(Date.now() + 60_000) }),
+    ] } },
+  });
+  const manager = new AccountManager(configFor(dir, bridge.port));
+  const bundle = manager.primary();
+  const sent = [];
+  bundle.smtpService.sendEmail = async (input) => { sent.push(input); return { messageId: "<r@x>", accepted: input.to, rejected: [], response: "250" }; };
+  const handedOver = [];
+  let fail = true;
+  bundle.backgroundSyncService.addNewMailHandler(async (emails) => {
+    handedOver.push(emails.map((email) => email.subject));
+    if (fail) throw new Error("boom");
+  });
+  try {
+    await bundle.autoresponderService.set({ enabled: true, body: "Away" });
+    await bundle.rulesService.set({ name: "alice to phone", when: { from: ["alice@example.com"] }, actions: { forwardTo: ["me@elsewhere.example"] } });
+    await bundle.backgroundSyncService.runNow("manual");
+    assert.equal(sent.length, 2, "one reply and one forward");
+    assert.equal((await bundle.localIndexService.getAutomationCheckpoints()).INBOX.highestUid, 0, "held before the batch");
+
+    fail = false;
+    await bundle.backgroundSyncService.runNow("manual");
+    assert.deepEqual(handedOver, [["Lunch?"], ["Lunch?"]], "the same mail is handed over again, with its headers");
+    assert.equal(sent.length, 2, "nothing went out twice");
+    assert.equal((await bundle.localIndexService.getAutomationCheckpoints()).INBOX.highestUid, 1);
+  } finally {
+    bundle.backgroundSyncService.stop();
+    await bundle.imapService.disconnect().catch(() => {});
+    await bundle.localIndexService.close();
+    await bridge.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("a batch that failed before any automation checkpoint existed is handed over again", needsOpenssl, async () => {
+  for (const autoSyncFull of [false, true]) {
+    const dir = await mkdtemp(join(tmpdir(), "automation-first-"));
+    const bridge = await startFakeBridge({
+      mode: "starttls", certificate,
+      folders: { Sent: { uidValidity: 1, specialUse: "\\Sent", messages: [] }, INBOX: { uidValidity: 1, messages: [
+        createMessage(1, { subject: "One", from: "alice@example.com" }),
+        createMessage(2, { subject: "Two", from: "alice@example.com" }),
+      ] } },
+    });
+    const bundle = new AccountManager(configFor(dir, bridge.port, { autoSyncFull })).primary();
+    const handedOver = [];
+    let fail = true;
+    bundle.backgroundSyncService.addNewMailHandler(async (emails) => {
+      handedOver.push(emails.map((email) => email.subject).sort());
+      if (fail) throw new Error("boom");
+    });
+    try {
+      await bundle.backgroundSyncService.runNow("manual");
+      fail = false;
+      await bundle.backgroundSyncService.runNow("manual");
+      assert.deepEqual(handedOver, [["One", "Two"], ["One", "Two"]], `full: ${autoSyncFull}`);
+      assert.equal((await bundle.localIndexService.getAutomationCheckpoints()).INBOX.highestUid, 2);
+    } finally {
+      bundle.backgroundSyncService.stop();
+      await bundle.imapService.disconnect().catch(() => {});
+      await bundle.localIndexService.close();
+      await bridge.close();
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  }
+});

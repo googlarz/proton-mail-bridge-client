@@ -262,3 +262,58 @@ test("list_plans shows the stored undo journals", needsOpenssl, async () => {
     assert.equal(listed.undoJournals[0].status, "done");
   });
 });
+
+test("undo does not move another message that only shares the Message-ID", needsOpenssl, async () => {
+  await withBridge(async ({ bridge, bulk, undo, idOf, subjects }) => {
+    const moved = await bulk("bulk_move", { emailIds: [idOf("INBOX", 1)], targetFolder: "Archive" });
+    // The moved message disappears; another one with its Message-ID, received at another time, is what is left.
+    const [original] = bridge.folders.Archive.messages;
+    bridge.folders.Archive.messages = [{ ...original, uid: original.uid + 100, internalDate: new Date(Date.UTC(2019, 0, 1)), subject: "Other copy", flags: new Set() }];
+
+    const back = await undo({ undoId: moved.undoId });
+    assert.equal(back.undone, 0, JSON.stringify(back));
+    assert.match(back.failed[0].error, /no longer in Archive/);
+    assert.deepEqual(subjects("Archive"), ["Other copy"]);
+  });
+});
+
+test("undo does not go looking for the message after a move with an unknown outcome", needsOpenssl, async () => {
+  await withBridge(async ({ bundle, bulk, undo, idOf }) => {
+    const moved = await bulk("bulk_move", { emailIds: [idOf("INBOX", 1)], targetFolder: "Archive" });
+    let searched = 0;
+    const find = bundle.imapService.findByMessageId?.bind(bundle.imapService);
+    bundle.imapService.findByMessageId = async (...args) => { searched += 1; return find(...args); };
+    const search = bundle.imapService.findUidsByMessageId.bind(bundle.imapService);
+    bundle.imapService.findUidsByMessageId = async (...args) => { searched += 1; return search(...args); };
+    bundle.imapService.moveEmail = async () => { throw new Error("Timed out after 1ms moving email. The outcome is unknown."); };
+
+    const back = await undo({ undoId: moved.undoId });
+    assert.match(back.failed[0].error, /outcome is unknown/);
+    assert.equal(searched, 0);
+  });
+});
+
+test("a journal without arrival times falls back to a Message-ID that only one message carries", needsOpenssl, async () => {
+  for (const copies of [1, 2]) {
+    await withBridge(async ({ bridge, bulk, undo, idOf, subjects, dir }) => {
+      const moved = await bulk("bulk_move", { emailIds: [idOf("INBOX", 1)], targetFolder: "Archive" });
+      const store = join(dir, "undo-journals.json");
+      const journal = await readFile(store, "utf8");
+      assert.match(journal, /"internalDate"/);
+      await writeFile(store, JSON.stringify(JSON.parse(journal), (key, value) => (key === "internalDate" ? undefined : value)));
+      const [original] = bridge.folders.Archive.messages;
+      original.uid += 100;
+      if (copies === 2) bridge.folders.Archive.messages.push({ ...original, uid: original.uid + 1, flags: new Set() });
+
+      const back = await undo({ undoId: moved.undoId });
+      if (copies === 1) {
+        assert.equal(back.undone, 1, JSON.stringify(back));
+        assert.deepEqual(subjects("INBOX"), ["Four", "One", "Three", "Two"]);
+      } else {
+        assert.equal(back.undone, 0);
+        assert.match(back.failed[0].error, /carry the same Message-ID/);
+        assert.deepEqual(subjects("INBOX"), ["Four", "Three", "Two"], "nothing was moved on a guess");
+      }
+    });
+  }
+});

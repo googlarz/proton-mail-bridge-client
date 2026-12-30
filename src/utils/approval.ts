@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { FORWARD_DAILY_LIMIT, type EffectiveRule } from "../services/rules-service.js";
+import { FORWARD_DAILY_LIMIT, MAX_FORWARD_RECIPIENTS, type EffectiveRule } from "../services/rules-service.js";
 import { contactPreviewDigest, importPreviewDigest, type ContactImportOutcome, type ContactPreview, type ImportRow, type PersonView } from "../services/contact-service.js";
 import { CONTACT_NAME_MAX, CONTACT_NOTES_MAX } from "./vcard.js";
 import type { AutoresponderRule } from "../services/autoresponder-service.js";
@@ -152,7 +152,7 @@ export interface ApprovalLookups {
   contactPreview(args: Record<string, unknown>): Promise<ContactPreview | undefined>;
   /** What an import would store, card by card, from the contact service's own dry run, with the file's card count and a digest of its text. */
   vcard(path: string, args: Record<string, unknown>): Promise<{ refused: string } | { cards: number; digest: string; rows: ImportRow[]; total: number; outcome: ContactImportOutcome } | undefined>;
-  draft(id: string): Promise<DigestableDraft | undefined>;
+  draft(id: string): Promise<(DigestableDraft & { remoteDraft?: { emailId?: string } }) | undefined>;
   plan(planId: string, args: Record<string, unknown>): Promise<PlanItemForApproval[] | undefined>;
   /** The automatic reply as it would be after the call: the stored one with the call's changes applied. */
   autoresponder(args: Record<string, unknown>): Promise<AutoresponderRule | undefined>;
@@ -165,7 +165,7 @@ export interface ApprovalLookups {
   /** Messages in the folder that match the call's filter, from the local index; no count when the index has nothing for the folder. */
   matches(name: string, args: Record<string, unknown>): Promise<{ count?: number; subjects: string[] } | undefined>;
   /** The files attachmentPaths names, checked by the same guards as the call itself but not read: real path, name and size, or why they are refused. */
-  attachmentFiles?(args: Record<string, unknown>): Promise<{ files: Array<{ path: string; filename: string; size: number }>; error?: string } | undefined>;
+  attachmentFiles?(args: Record<string, unknown>): Promise<{ files: Array<{ path: string; filename: string; size: number }>; error?: string; errorData?: unknown } | undefined>;
   unsubscribe(emailId: string): Promise<{ mailto?: string; host?: string; subject?: string; body?: string; warning?: string; unclear?: boolean } | undefined>;
   /** The headers of the message import_email would write into the mailbox. */
   imported?(args: Record<string, unknown>): Promise<{ folder: string; from?: string; to?: string; subject?: string; bytes: number } | undefined>;
@@ -222,6 +222,7 @@ async function within<T>(work: () => Promise<T>): Promise<T | undefined> {
 }
 
 const SHOWN_MESSAGES = 3;
+const SHOWN_DRIVE_LINKS = 5;
 const MAX_MESSAGE_CHARS = 1500;
 // A question about mail that goes out names every recipient: it is never cut, and a call that does not fit is refused.
 const SENDS = new Set(["send_email", "send_test_email", "reply_to_email", "reply_all_email", "forward_email", "send_draft", "schedule_draft"]);
@@ -234,9 +235,10 @@ const COMPLETE_QUESTIONS: Record<string, { cap: number; tooLong: string }> = {
   approve_plan: { cap: 16000, tooLong: "the plan has too many changes to show the person in full. Approve it in parts with `items`." },
   unsubscribe_sender: { cap: 8000, tooLong: "the unsubscribe mail the message asks for is too long to show the person in full." },
   apply_rules: { cap: 8000, tooLong: "too many rules to show the person in full. Run one rule at a time with `ruleId`." },
+  set_rule: { cap: 5000, tooLong: "the rule is too long to show the person in full. Use shorter conditions." },
 };
 // These carry a block (the reply text, a rule's conditions and actions) that the person needs to read in full.
-const LONG_QUESTIONS = new Set(["set_rule", "respond_to_invite", "bulk_move", "bulk_delete", "bulk_update_flags"]);
+const LONG_QUESTIONS = new Set(["respond_to_invite", "bulk_move", "bulk_delete", "bulk_update_flags"]);
 const MAX_LONG_MESSAGE_CHARS = 2500;
 // A question that lists files read from disk: every path must be on screen, so it is never cut; if it does not fit the call is refused.
 const MAX_FILES_MESSAGE_CHARS = 4000;
@@ -268,7 +270,7 @@ function whenText(when: unknown): string {
 function actionsText(actions: unknown): string {
   if (!isRecord(actions)) return "nothing";
   const parts: string[] = [];
-  if (strings(actions.forwardTo).length) parts.push(`forward to ${listed(strings(actions.forwardTo), 3)}`);
+  if (strings(actions.forwardTo).length) parts.push(`forward to ${listed(strings(actions.forwardTo), MAX_FORWARD_RECIPIENTS, ADDRESS_WIDTH)}`);
   if (actions.forwardNote !== undefined) parts.push(`note ${quoted(actions.forwardNote, 120)}`);
   if (actions.label !== undefined) parts.push(`label ${quoted(actions.label, 40)}`);
   if (actions.markRead === true) parts.push("mark read");
@@ -313,10 +315,11 @@ export async function buildApprovalMessage(name: string, args: Record<string, un
   return (await buildApproval(name, args, lookups)).message;
 }
 
-async function buildApproval(name: string, args: Record<string, unknown>, lookups: ApprovalLookups): Promise<{ message: string; bound?: Bound; refused?: string; refusedCap?: number }> {
+async function buildApproval(name: string, args: Record<string, unknown>, lookups: ApprovalLookups): Promise<{ message: string; bound?: Bound; refused?: string; refusedCap?: number; refusedData?: unknown }> {
   let bound: Bound | undefined;
   let refused: string | undefined;
   let refusedCap = MAX_REFUSAL_CHARS;
+  let refusedData: unknown;
   const lines: string[] = [`Approve ${name}?`, `Account: ${quoted(lookups.account(args))}`];
   const add = (label: string, text: string | undefined) => { if (text) lines.push(`${label}: ${text}`); };
   const recipients = (label: string, values: unknown) => { const list = addresses(values); if (list.length) add(label, listed(list)); };
@@ -355,9 +358,17 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
     filesShown = true;
     const found = await within(async () => lookups.attachmentFiles?.(args));
     if (!found) { refused = "the attached files could not be checked in time (or at all), so the person could not be shown what would be attached. Try again."; return; }
-    if (found.error) { refused = found.error; refusedCap = MAX_FILE_REFUSAL_CHARS; return; }
+    if (found.error) { refused = found.error; refusedCap = MAX_FILE_REFUSAL_CHARS; refusedData = found.errorData; return; }
     add("Files from this computer", `${found.files.length}, ${found.files.reduce((sum, file) => sum + file.size, 0)} bytes in total`);
     for (const file of found.files) add("File", `${whole(file.path, FILE_PATH_WIDTH)} sent as ${whole(file.filename, FILE_NAME_WIDTH)}, ${file.size} bytes`);
+  };
+  // Files given in the call itself (base64), each by name and size.
+  const inline = () => {
+    const list = (Array.isArray(args.attachments) ? args.attachments : []).filter(isRecord);
+    if (!list.length) return;
+    const size = (file: Record<string, unknown>) => (typeof file.content === "string" ? Buffer.byteLength(file.content.replace(/\s/g, ""), "base64") : 0);
+    add("Attachments", `${list.length}, ${list.reduce((sum, file) => sum + size(file), 0)} bytes in total`);
+    for (const file of list) add("Attachment", `${whole(String(file.filename ?? ""), FILE_NAME_WIDTH)}, ${size(file)} bytes`);
   };
   // What a stored draft carries when it goes out: names, sizes, and the file each one was read from, if any.
   const draftAttachments = (list: DigestableDraft["attachments"]) => {
@@ -396,7 +407,7 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
       everyone("Reply-To", addresses(args.replyTo));
       sending(args.from);
       add("Subject", quoted(args.subject));
-      if (Array.isArray(args.attachments) && args.attachments.length) add("Attachments", String(args.attachments.length));
+      inline();
       await files();
       excerpt(written());
       break;
@@ -416,6 +427,7 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
         refused = "the recipients of this reply could not be worked out (the message could not be read in time), so the person could not be shown who it would go to.";
       }
       sending(args.from);
+      inline();
       await files();
       excerpt(written());
       break;
@@ -425,6 +437,7 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
       const target = await within(() => lookups.target(name, args));
       everyone("To", target ? target.to : addresses(args.to)); everyone("Cc", target ? target.cc : addresses(args.cc)); everyone("Bcc", target ? target.bcc : addresses(args.bcc));
       sending(args.from);
+      inline();
       await files();
       excerpt(written());
       break;
@@ -441,6 +454,11 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
       else if (name === "create_thread_reply_draft") add("Reply to thread", quoted(args.threadId, 80));
       recipients("To", args.to); recipients("Cc", args.cc); recipients("Bcc", args.bcc);
       add("Subject", typeof args.subject === "string" ? quoted(args.subject) : undefined);
+      if (Array.isArray(args.driveLinks) && args.driveLinks.length > 0) {
+        const urls = args.driveLinks.slice(0, SHOWN_DRIVE_LINKS).map((link) => quoted((link as { url?: unknown } | null)?.url, 120));
+        const more = args.driveLinks.length - urls.length;
+        add("Drive links", `${urls.join(", ")}${more > 0 ? ` and ${more} more` : ""}`);
+      }
       if (!Array.isArray(args.attachmentPaths) || args.attachmentPaths.length === 0) excerpt(written());
       await files();
       break;
@@ -453,6 +471,7 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
       add("Draft", quoted(draftId, 80));
       // Before the attachment lines, so the length cap can never cut it off.
       if (name === "schedule_draft") add("Send at", quoted(args.sendAt, 40));
+      if (name === "delete_draft" && normalizeBoolean(args.deleteRemote, false) && (!draft || draft.remoteDraft?.emailId)) add("Also deletes", "its copy in the Proton Drafts folder");
       // Deleting is not sending: neither every recipient nor the files are listed, so a draft that cannot be shown whole
       // can still be deleted.
       if (draft && name === "delete_draft") { recipients("To", draft.to); recipients("Cc", draft.cc); recipients("Bcc", draft.bcc); add("Subject", quoted(draft.subject)); }
@@ -562,13 +581,24 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
       if (!rule) { add("Effect", "changes the automatic reply, which can send mail by itself (the result could not be worked out)"); break; }
       add("Automatic reply", rule.enabled ? "on" : "off"); add("Mode", rule.mode ?? "send");
       add("Answers people outside your contacts", answersStrangers(rule));
-      add("Reply subject", quoted(rule.subject, 120)); add("Reply text", rule.body ? quoted(rule.body, 300) : "none");
-      for (const [language, text] of Object.entries(rule.subjects ?? {})) add(`Subject in ${cleanForPrompt(language, 10)}`, quoted(text, 120));
-      for (const [language, text] of Object.entries(rule.bodies ?? {})) add(`Text in ${cleanForPrompt(language, 10)}`, quoted(text, 100));
+      // Which texts below are shown only in part.
+      const cut: string[] = [];
+      const shortened = (label: string, value: unknown, max: number): string => {
+        const length = [...String(value ?? "")].length;
+        if (length > max) cut.push(`${label} (${length} characters)`);
+        return quoted(value, max);
+      };
+      add("Reply subject", shortened("reply subject", rule.subject, 120)); add("Reply text", rule.body ? shortened("reply text", rule.body, 300) : "none");
+      for (const [language, text] of Object.entries(rule.subjects ?? {})) add(`Subject in ${cleanForPrompt(language, 10)}`, shortened(`subject in ${cleanForPrompt(language, 10)}`, text, 120));
+      for (const [language, text] of Object.entries(rule.bodies ?? {})) add(`Text in ${cleanForPrompt(language, 10)}`, shortened(`text in ${cleanForPrompt(language, 10)}`, text, 100));
+      // Both are written into the replies, and go to whoever writes in.
+      if (rule.returnDate) add("Return date", quoted(rule.returnDate, 100));
+      if (rule.backupContact) add("Backup contact", quoted(rule.backupContact, 200));
       if (rule.startsAt || rule.endsAt) add("Window", `from ${rule.startsAt ? quoted(rule.startsAt, 40) : "now"} to ${rule.endsAt ? quoted(rule.endsAt, 40) : "no end"}${rule.timezone ? ` (${quoted(rule.timezone, 40)})` : ""}`);
       if (rule.outsideHours) add("Only outside hours", `days ${strings(rule.outsideHours.days).join(",")}, ${quoted(rule.outsideHours.from, 10)} to ${quoted(rule.outsideHours.to, 10)}`);
       add("Limits", `each sender at most once in ${rule.replyEveryDays} days; at most ${rule.dailyLimit ?? 50} a day`);
-      if (rule.outgoingNote) add("Note added to every mail sent", quoted(rule.outgoingNote, 100));
+      if (rule.outgoingNote) add("Note added to every mail sent", shortened("note", rule.outgoingNote, 100));
+      if (cut.length) add("Shown only in part", cut.join(", "));
       const matchRules = rule.rules ?? [];
       if (matchRules.length) add("Rules", String(matchRules.length));
       matchRules.forEach((candidate, index) => {
@@ -752,15 +782,15 @@ async function buildApproval(name: string, args: Record<string, unknown>, lookup
       : "the attached file paths are too long to show the person in full. Attach fewer files, or use shorter paths.";
   }
   if (SENDS.has(name) && !refused && text.length > MAX_SEND_MESSAGE_CHARS) {
-    refused = "the recipients are too many to show the person in full, so the call cannot be approved. Send to fewer recipients at a time.";
+    refused = "the recipients and attachments are too many to show the person in full, so the call cannot be approved. Send to fewer recipients, or fewer files, at a time.";
   }
   const complete = COMPLETE_QUESTIONS[name];
   if (complete && !refused && text.length > complete.cap) refused = complete.tooLong;
   const cap = complete ? complete.cap : listsFiles || SENDS.has(name) ? MAX_FILES_MESSAGE_CHARS : name === "import_contacts" ? MAX_IMPORT_MESSAGE_CHARS : name === "set_contact" ? MAX_CONTACT_MESSAGE_CHARS : LONG_QUESTIONS.has(name) ? MAX_LONG_MESSAGE_CHARS : MAX_MESSAGE_CHARS;
-  return { message: text.length > cap ? `${text.slice(0, cap - 1)}…` : text, bound, refused, refusedCap };
+  return { message: text.length > cap ? `${text.slice(0, cap - 1)}…` : text, bound, refused, refusedCap, refusedData };
 }
 
-type ElicitingServer = Pick<Server, "elicitInput" | "getClientCapabilities">;
+export type ElicitingServer = Pick<Server, "elicitInput" | "getClientCapabilities">;
 
 export function clientCanElicit(server: Pick<Server, "getClientCapabilities">): boolean {
   const elicitation = server.getClientCapabilities()?.elicitation;
@@ -768,7 +798,7 @@ export function clientCanElicit(server: Pick<Server, "getClientCapabilities">): 
   return Boolean(elicitation) && (elicitation?.form !== undefined || elicitation?.url === undefined);
 }
 
-const refuse = (text: string) => new McpError(ErrorCode.InvalidRequest, `${text} Do not retry unless the user asks for it.`);
+const refuse = (text: string, data?: unknown) => new McpError(ErrorCode.InvalidRequest, `${text} Do not retry unless the user asks for it.`, data);
 
 /**
  * Called by a handler that acts on stored content (a draft, a plan) with the content as it reads it now. When the person was
@@ -823,9 +853,9 @@ export async function applyApprovalPolicy(options: {
     throw refuse(`${name} needs the user's approval and PROTONMAIL_APPROVAL=require, but this client does not support MCP elicitation, so the user cannot be asked. Use a client that supports it, or set PROTONMAIL_APPROVAL=elicit (or off) to go back to confirmed: true.`);
   }
   const seconds = options.timeoutSeconds ?? DEFAULT_APPROVAL_TIMEOUT_SECONDS;
-  const { message, bound, refused, refusedCap } = await buildApproval(name, args, options.lookups);
+  const { message, bound, refused, refusedCap, refusedData } = await buildApproval(name, args, options.lookups);
   // A call that would be refused anyway is not put to the person: a yes would change nothing.
-  if (refused) throw refuse(`${name} would be refused, so the user was not asked: ${cleanForPrompt(refused, refusedCap ?? MAX_REFUSAL_CHARS)}`);
+  if (refused) throw refuse(`${name} would be refused, so the user was not asked: ${cleanForPrompt(refused, refusedCap ?? MAX_REFUSAL_CHARS)}`, refusedData);
   let answer;
   try {
     answer = await server.elicitInput({ message, requestedSchema: { type: "object", properties: {} } }, { timeout: seconds * 1000 });

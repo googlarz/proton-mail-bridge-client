@@ -1,4 +1,4 @@
-import type { BackgroundSyncStatus, EmailSummary, ProtonMailConfig } from "../types/index.js";
+import type { BackgroundSyncStatus, EmailSummary, MailboxSyncCheckpoint, ProtonMailConfig } from "../types/index.js";
 import { logger, type Logger } from "../utils/logger.js";
 import { LocalIndexService } from "./local-index-service.js";
 import { AccountIdentityMismatchError } from "../utils/account-identity.js";
@@ -9,6 +9,8 @@ const AUTH_BACKOFF_MIN_MS = 5 * 60_000;
 const AUTH_BACKOFF_MAX_MS = 30 * 60_000;
 const TRANSIENT_BACKOFF_MIN_MS = 15_000;
 const TRANSIENT_BACKOFF_MAX_MS = 2 * 60_000;
+// A handler that always fails must not hold the automation checkpoint, and every later message, for good.
+const MAX_FAILED_HANDOFFS = 3;
 // Minimum wall-clock time a change-free IDLE watch iteration must occupy. Acts
 // as a hard floor so the idle loop can never busy-spin, independent of how the
 // underlying IMAP client behaves.
@@ -33,6 +35,8 @@ export class BackgroundSyncService {
   private readonly newMailHandlers: Array<(emails: EmailSummary[]) => Promise<void>> = [];
   private authFailureCount = 0;
   private transientFailureCount = 0;
+  // Failed runs per folder since its new mail was last taken as handled.
+  private readonly failedHandoffs = new Map<string, number>();
 
   constructor(
     private readonly config: ProtonMailConfig,
@@ -134,11 +138,13 @@ export class BackgroundSyncService {
       });
 
       try {
+        const generation = this.localIndexService.getGeneration?.();
+        const startedFrom = await this.automationCheckpoints();
         const snapshot = await this.imapService.collectEmailsForIndex({
           folder: this.status.folder,
           full: this.status.full,
           limitPerFolder: this.status.limitPerFolder,
-          checkpoints: await this.localIndexService.getSyncCheckpointMap(),
+          checkpoints: startedFrom,
         });
 
         await this.localIndexService.recordSnapshot({
@@ -147,14 +153,30 @@ export class BackgroundSyncService {
           emails: snapshot.emails,
           syncedAt: snapshot.syncedAt,
           folderStats: snapshot.folderStats,
+          generation,
         });
 
+        // An unchanged window is fetched without headers and has been handed over before. Passing it on again
+        // would let a handler judge those messages without knowing whether a person sent them.
+        const headerless = new Set(
+          snapshot.folderStats.filter((stat) => stat.strategy === "incremental_window").map((stat) => stat.folder),
+        );
+        const arrived = snapshot.emails.filter((email) => !headerless.has(email.folder));
+        let handled = true;
         for (const handler of this.newMailHandlers) {
           try {
-            await handler(snapshot.emails);
+            await handler(arrived);
           } catch (handlerError) {
+            handled = false;
             this.log.warn("Handling new mail failed", "BackgroundSyncService", { error: handlerError });
           }
+        }
+
+        if (handled) {
+          this.failedHandoffs.clear();
+          await this.localIndexService.recordAutomationCheckpoints?.(snapshot.folderStats, generation);
+        } else {
+          await this.holdAutomation(snapshot.folderStats, arrived, startedFrom, generation);
         }
 
         this.status.lastSuccessAt = snapshot.syncedAt;
@@ -198,6 +220,77 @@ export class BackgroundSyncService {
 
     await this.activeRun;
     return this.getStatus();
+  }
+
+  // After a failed handler the checkpoint stays where it was, so the next run hands the mail over again (a reply or
+  // forward already claimed is not sent twice). After MAX_FAILED_HANDOFFS runs a folder moves on regardless.
+  private async holdAutomation(
+    stats: MailboxSyncCheckpoint[],
+    arrived: EmailSummary[],
+    startedFrom: Record<string, MailboxSyncCheckpoint>,
+    generation: string | undefined,
+  ): Promise<void> {
+    const seen = await this.localIndexService.getAutomationCheckpoints?.();
+    const record: MailboxSyncCheckpoint[] = [];
+    for (const stat of stats) {
+      const mail = arrived.filter((email) => email.folder === stat.folder);
+      if (mail.length === 0) continue;
+      const runs = (this.failedHandoffs.get(stat.folder) ?? 0) + 1;
+      if (runs >= MAX_FAILED_HANDOFFS) {
+        this.failedHandoffs.delete(stat.folder);
+        record.push(stat);
+        this.log.warn(`Gave up handling new mail in ${stat.folder} after ${runs} failed runs`, "BackgroundSyncService", {
+          folder: stat.folder,
+          count: mail.length,
+        });
+        continue;
+      }
+      this.failedHandoffs.set(stat.folder, runs);
+      // Without an automation checkpoint the next run would start from the index, which has already moved past this
+      // mail, so where this run started is written down. A full sync may have been walking old history, which is not
+      // to be replayed: it goes back to the index position, not to the oldest message of the batch.
+      if (seen && !seen[stat.folder]) {
+        const start = startedFrom[stat.folder];
+        const beforeBatch = mail.reduce((lowest, email) => Math.min(lowest, email.uid), Number.MAX_SAFE_INTEGER) - 1;
+        record.push({
+          ...stat,
+          uidValidity: start?.uidValidity ?? stat.uidValidity,
+          uidNext: undefined,
+          total: undefined,
+          highestUid: this.status.full ? (start?.highestUid ?? beforeBatch) : beforeBatch,
+          incrementalResumeUid: this.status.full ? start?.incrementalResumeUid : undefined,
+        });
+      }
+    }
+    if (record.length > 0) await this.localIndexService.recordAutomationCheckpoints?.(record, generation);
+  }
+
+  // The index checkpoints, with the position moved back to where automation last got to: a search or a manual
+  // sync advances the index alone, and the mail it indexed still has to be fetched with its headers here.
+  private async automationCheckpoints(): Promise<Record<string, MailboxSyncCheckpoint>> {
+    const indexed = await this.localIndexService.getSyncCheckpointMap();
+    const seen = await this.localIndexService.getAutomationCheckpoints?.();
+    if (!seen) return indexed;
+    const result = { ...indexed };
+    for (const [folder, checkpoint] of Object.entries(indexed)) {
+      if (checkpoint.highestUid === undefined) continue;
+      const mine = seen[folder];
+      if (mine) {
+        result[folder] = {
+          ...checkpoint,
+          uidValidity: mine.uidValidity,
+          highestUid: mine.highestUid,
+          incrementalResumeUid: mine.incrementalResumeUid,
+          // A full sync reads a changed count as a reason to walk history again, which is the index's business.
+          ...(this.status.full ? {} : { uidNext: mine.uidNext, total: mine.total }),
+        };
+      } else if (!this.status.full) {
+        // Nothing handed over yet (first run, or an index from an older version): a total that cannot match
+        // makes the overlap window be fetched with headers once.
+        result[folder] = { ...checkpoint, total: -1 };
+      }
+    }
+    return result;
   }
 
   private scheduleNextRun(): void {

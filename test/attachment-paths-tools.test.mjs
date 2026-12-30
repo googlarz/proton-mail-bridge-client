@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -367,5 +368,82 @@ test("send_draft accepts legacy unpadded base64 while new input still requires p
     const draft = await bundle.draftStore.createDraft({ ...mail({ attachments }), mode: "compose", to: ["bob@example.com"], cc: [], bcc: [] });
     ok(await call("send_draft", { draftId: draft.id }));
     assert.equal(Buffer.from(sent[0].attachments[0].content, "base64").toString(), "Hello");
+  });
+});
+
+// ---------------------------------------------------------------- the Drive handoff plan of an over-limit refusal
+
+const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+const ACTIONS = ["ask_user", "check_not_shared", "create_folder", "upload", "create_link", "read_link", "draft_link", "send_password_separately"];
+const handoff = (result, name) => {
+  refused(result);
+  assert.ok(result.structuredContent?.driveHandoff, `${name}: ${text(result)}`);
+  const plan = result.structuredContent.driveHandoff;
+  assert.deepEqual(JSON.parse(result.content[1].text), { driveHandoff: plan }, "clients that read only the text get the plan too");
+  assert.equal(result.structuredContent.error, text(result));
+  assert.deepEqual(plan.steps.map((step) => step.action), ACTIONS);
+  return plan;
+};
+
+test("over the limit: every send, reply, forward and draft tool answers with a Drive handoff plan and nothing goes out", async () => {
+  await withServer({ maxAttachmentBytes: 1000 }, async ({ call, sent, file, bundle }) => {
+    const content = Buffer.alloc(1500, 7);
+    await file("big.zip", content);
+    const paths = { attachmentPaths: ["big.zip"] };
+    const emailId = DETAIL.id;
+    for (const [name, args] of [
+      ["send_email", mail(paths)], ["create_draft", mail(paths)],
+      ["reply_to_email", { emailId, body: "b", ...paths }], ["reply_all_email", { emailId, body: "b", ...paths }],
+      ["create_reply_draft", { emailId, body: "b", ...paths }], ["create_thread_reply_draft", { threadId: emailId, body: "b", ...paths }],
+      ["forward_email", { emailId, to: "bob@example.com", includeAttachments: false, ...paths }],
+    ]) {
+      if (name === "create_thread_reply_draft") {
+        bundle.imapService.getSyncFolderList = () => [];
+        bundle.localIndexService.getFreshness = async () => ({ storedMessageCount: 1, isStale: false });
+        bundle.localIndexService.getThreadById = async () => ({ id: emailId, messages: [{ primaryEmailId: emailId, emailId, from: DETAIL.from, to: DETAIL.to, date: DETAIL.date }] });
+      }
+      const plan = handoff(await call(name, args), name);
+      assert.equal(plan.files.length, 1, name);
+      assert.ok(plan.files[0].path.endsWith("big.zip"), name);
+      assert.deepEqual({ ...plan.files[0], path: undefined }, { path: undefined, name: "big.zip", bytes: 1500, sha256: sha256(content) }, name);
+      assert.equal(plan.totalBytes, 1500);
+      assert.equal(plan.limitBytes, 1000);
+      assert.match(plan.destinationFolder, /^\/my-files\/Mail\/\d{4}-\d{2}-\d{2}-[0-9a-f]{6}$/);
+    }
+    bundle.imapService.getEmailById = async () => ({ ...DETAIL, attachments: [{ id: "a1", filename: "original.bin" }] });
+    for (const name of ["forward_email", "create_forward_draft"]) {
+      const plan = handoff(await call(name, { emailId, to: "bob@example.com" }));
+      assert.equal(plan.totalBytes, 2000, name);
+      assert.ok(plan.files.every((entry) => entry.path === undefined && /^[0-9a-f]{64}$/.test(entry.sha256)), name);
+    }
+    assert.equal(sent.length, 0);
+    assert.deepEqual(await bundle.draftStore.listDrafts(), []);
+    assert.deepEqual(await bundle.deliveryQueueService.list(), []);
+    const stored = await bundle.draftStore.createDraft({ mode: "compose", to: ["bob@example.com"], cc: [], bcc: [], subject: "S", body: "b", attachments: [{ filename: "old.bin", content: b64(1500) }] });
+    for (const [name, args] of [["send_draft", { draftId: stored.id }], ["schedule_draft", { draftId: stored.id, sendAt: new Date(Date.now() + HOUR).toISOString() }]]) {
+      assert.equal(handoff(await call(name, args)).files[0].name, "old.bin", name);
+    }
+    assert.equal(sent.length, 0);
+  });
+});
+
+test("with approval the over-limit refusal still carries the plan, without reading the files", async () => {
+  await withServer({ approval: "require", maxAttachmentBytes: 1000 }, async ({ call, sent, asked, file }) => {
+    await file("big.zip", Buffer.alloc(1500));
+    const plan = handoff(await call("send_email", mail({ attachmentPaths: ["big.zip"] })));
+    assert.ok(plan.files[0].path.endsWith("big.zip"));
+    assert.equal(plan.files[0].sha256, undefined);
+    assert.deepEqual(asked, []);
+    assert.equal(sent.length, 0);
+  });
+});
+
+test("a file the guards reject gets no plan", async () => {
+  await withServer({ maxAttachmentBytes: 1000 }, async ({ call, file, dir }) => {
+    await file("big.zip", Buffer.alloc(1500));
+    await writeFile(join(dir, "secret.txt"), "x");
+    const result = await call("send_email", mail({ attachmentPaths: ["big.zip", join(dir, "secret.txt")] }));
+    refused(result, /outside PROTONMAIL_ALLOW_ATTACH_DIR/);
+    assert.equal(result.structuredContent, undefined);
   });
 });

@@ -19,6 +19,9 @@ export interface JournalItem {
   folder: string;
   /** The Message-ID header: finds the message again when a move gave it a new UID. */
   messageId?: string;
+  /** Kept by a move (RFC 3501): tell the message from another one with the same Message-ID. */
+  internalDate?: string;
+  size?: number;
   flagsBefore?: string[];
   /** Set when the operation finished. Absent: the outcome is unknown (the server stopped during the run). */
   ok?: boolean;
@@ -40,7 +43,10 @@ export interface UndoJournal {
   createdAt: string;
   /** pending: the operation was started, not finished. done: finished. undoing: an undo is running. undone: everything reversible was put back. */
   status: "pending" | "done" | "undoing" | "undone";
+  /** When the running undo last showed that it is alive. */
   undoStartedAt?: string;
+  /** Names the undo that owns the journal; only it may write progress or the outcome. */
+  undoToken?: string;
   undoneAt?: string;
   /** Set when the whole operation cannot be undone (a permanent delete). */
   irreversible?: string;
@@ -53,7 +59,7 @@ interface UndoState {
 
 export const DEFAULT_UNDO_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_UNDO_JOURNALS = 100;
-// An undo that has been "running" this long was cut short (the process stopped): it may be claimed again.
+// An undo that has not renewed its claim for this long was cut short (the process stopped): it may be claimed again.
 const STALE_UNDO_MS = 5 * 60 * 1000;
 
 /** Whether undo has something to put back for this item. */
@@ -122,15 +128,27 @@ export class UndoJournalService {
       if (journal.status === "undoing" && now.getTime() - Date.parse(journal.undoStartedAt ?? journal.createdAt) < STALE_UNDO_MS) throw new Error(`${id} is being undone right now.`);
       journal.status = "undoing";
       journal.undoStartedAt = now.toISOString();
+      journal.undoToken = randomUUID();
       await this.save(state);
       return journal;
     });
   }
 
-  async finishUndo(id: string, items: JournalItem[], now = new Date()): Promise<UndoJournal> {
+  /** Renews the running undo's claim, storing what it has done so far (`items`) if given. Throws when the claim was taken over. */
+  async saveUndoProgress(id: string, token: string | undefined, items?: JournalItem[], now = new Date()): Promise<void> {
+    await this.withLock(async () => {
+      const state = await this.load();
+      const journal = this.owned(state, id, token);
+      if (items) journal.items = items;
+      journal.undoStartedAt = now.toISOString();
+      await this.save(state);
+    });
+  }
+
+  async finishUndo(id: string, items: JournalItem[], token?: string, now = new Date()): Promise<UndoJournal> {
     return this.withLock(async () => {
       const state = await this.load();
-      const journal = this.find(state, id);
+      const journal = this.owned(state, id, token);
       journal.items = items;
       const allBack = !items.some(isReversible);
       journal.status = allBack ? "undone" : "done";
@@ -138,6 +156,12 @@ export class UndoJournalService {
       await this.save(state);
       return journal;
     });
+  }
+
+  private owned(state: UndoState, id: string, token: string | undefined): UndoJournal {
+    const journal = this.find(state, id);
+    if (journal.undoToken !== token) throw new Error(`Another undo of ${id} has taken over.`);
+    return journal;
   }
 
   private find(state: UndoState, id: string): UndoJournal {

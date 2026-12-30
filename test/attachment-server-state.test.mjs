@@ -35,8 +35,14 @@ async function withRoot(fn) {
   try { await fn({ root, dataDir }); } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 }
 
-const untouched = async (dataDir) => {
-  for (const name of STATE_FILES) assert.equal(await readFile(join(dataDir, name), "utf8"), `state of ${name}`, `${name} is unchanged`);
+// `audited`: the calls went through a server, which appends them to its own audit log.
+const untouched = async (dataDir, { audited = false } = {}) => {
+  for (const name of STATE_FILES) {
+    if (audited && name === "audit.head") continue;
+    const now = await readFile(join(dataDir, name), "utf8");
+    if (audited && name === "audit.log") assert.ok(now.startsWith(`state of ${name}`), `${name} is only appended to`);
+    else assert.equal(now, `state of ${name}`, `${name} is unchanged`);
+  }
 };
 
 test("outputPath onto a state file of the data directory is refused, though the download directory contains it", async () => {
@@ -198,7 +204,7 @@ test("through a server: save_attachment, save_attachments and get_attachment_con
       assert.equal(result.isError, true, `call ${index}: ${result.content[0].text}`);
       assert.match(result.content[0].text, /data directory/, `call ${index}`);
     });
-    await untouched(dataDir);
+    await untouched(dataDir, { audited: true });
   });
 });
 

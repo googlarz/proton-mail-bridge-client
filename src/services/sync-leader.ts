@@ -1,5 +1,6 @@
+import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { logger, type Logger } from "../utils/logger.js";
 
@@ -11,6 +12,7 @@ import { logger, type Logger } from "../utils/logger.js";
 
 const LEASE_STALE_MS = 2 * 60_000;
 const HEARTBEAT_MS = 30_000;
+const GUARD_WAIT_MS = 1_000;
 
 interface LeaseFile {
   token: string;
@@ -48,30 +50,9 @@ export class SyncLeader {
   /** True when this instance holds the lease (taking it if it is free or stale). Safe to call often. */
   tryAcquire(): boolean {
     try {
-      if (this.holding && this.readLease()?.token === this.token) {
-        this.writeLease();
-        return true;
-      }
-      this.holding = false;
       mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          writeFileSync(this.path, JSON.stringify(this.lease()), { flag: "wx", mode: 0o600 });
-          return this.becomeHolder();
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        }
-        const current = this.readLease();
-        if (current?.token === this.token) return this.becomeHolder();
-        const stale = !current || Date.now() - current.heartbeatAt > LEASE_STALE_MS || !processIsAlive(current.pid);
-        if (!stale) return false;
-        try {
-          unlinkSync(this.path);
-        } catch {
-          // another instance removed it first; the next attempt sorts out who wins
-        }
-      }
-      return false;
+      // Another instance is deciding right now: nothing changes for this one.
+      return this.guarded(() => this.takeLease()) ?? (this.holding && this.readLease()?.token === this.token);
     } catch (error) {
       this.log.warn("Background sync lock unavailable; running without it", "SyncLeader", { error });
       return true;
@@ -86,10 +67,55 @@ export class SyncLeader {
     if (!this.holding) return;
     this.holding = false;
     try {
-      if (this.readLease()?.token === this.token) unlinkSync(this.path);
+      this.guarded(() => {
+        if (this.readLease()?.token === this.token) unlinkSync(this.path);
+      });
     } catch {
       // best effort: a leftover file goes stale and is taken over
     }
+  }
+
+  // Reading the lease and replacing or removing it are separate file operations, so they run under an exclusive
+  // SQLite lock on a file beside it: an OS lock, dropped by the system if the process dies. Undefined: busy.
+  private guarded<T>(work: () => T): T | undefined {
+    const guard = new Database(`${this.path}.guard`, { timeout: GUARD_WAIT_MS });
+    try {
+      try {
+        guard.exec("BEGIN EXCLUSIVE");
+      } catch (error) {
+        if ((error as { code?: string }).code === "SQLITE_BUSY") return undefined;
+        throw error;
+      }
+      return work();
+    } finally {
+      guard.close();
+    }
+  }
+
+  private takeLease(): boolean {
+    if (this.holding && this.readLease()?.token === this.token) {
+      this.writeLease();
+      return true;
+    }
+    this.holding = false;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        writeFileSync(this.path, JSON.stringify(this.lease()), { flag: "wx", mode: 0o600 });
+        return this.becomeHolder();
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      const current = this.readLease();
+      if (current?.token === this.token) return this.becomeHolder();
+      const stale = !current || Date.now() - current.heartbeatAt > LEASE_STALE_MS || !processIsAlive(current.pid);
+      if (!stale) return false;
+      try {
+        unlinkSync(this.path);
+      } catch {
+        // an older version removed it first; the next attempt sorts out who wins
+      }
+    }
+    return false;
   }
 
   private becomeHolder(): boolean {
@@ -97,8 +123,10 @@ export class SyncLeader {
     if (!this.heartbeat) {
       this.heartbeat = setInterval(() => {
         try {
-          if (this.readLease()?.token === this.token) this.writeLease();
-          else this.holding = false;
+          this.guarded(() => {
+            if (this.readLease()?.token === this.token) this.writeLease();
+            else this.holding = false;
+          });
         } catch {
           // keep going; staleness handles a lock that cannot be refreshed
         }
@@ -112,8 +140,11 @@ export class SyncLeader {
     return { token: this.token, pid: process.pid, heartbeatAt: Date.now() };
   }
 
+  // Replaced by rename: a reader never sees a half-written lease and takes it for none.
   private writeLease(): void {
-    writeFileSync(this.path, JSON.stringify(this.lease()), { mode: 0o600 });
+    const next = `${this.path}.${this.token}.tmp`;
+    writeFileSync(next, JSON.stringify(this.lease()), { mode: 0o600 });
+    renameSync(next, this.path);
   }
 
   private readLease(): LeaseFile | undefined {
@@ -127,7 +158,7 @@ export class SyncLeader {
         return parsed as LeaseFile;
       }
     } catch {
-      // missing or half-written: treated as no lease
+      // missing or unreadable: treated as no lease
     } finally {
       if (fd !== undefined) closeSync(fd);
     }

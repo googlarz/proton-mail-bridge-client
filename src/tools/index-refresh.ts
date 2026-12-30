@@ -14,6 +14,7 @@ export async function ensureFreshLocalIndex(
     limitPerFolder?: number;
   } = {},
 ) {
+  const generation = localIndexService.getGeneration?.();
   const checkpoints = await localIndexService.getSyncCheckpointMap();
   const snapshot = await imapService.collectEmailsForIndex({
     folder: input.folder,
@@ -29,6 +30,7 @@ export async function ensureFreshLocalIndex(
     emails: snapshot.emails,
     syncedAt: snapshot.syncedAt,
     folderStats: snapshot.folderStats,
+    generation,
   });
 
   return {

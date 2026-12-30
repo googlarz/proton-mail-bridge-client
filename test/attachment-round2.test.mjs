@@ -52,7 +52,7 @@ async function withServer(options, fn) {
   bundle.smtpService.sendEmail = async (payload) => { sent.push(payload); return { messageId: "<sent@example.com>", accepted: payload.to, rejected: [], response: "250" }; };
   bundle.imapService.getEmailById = async () => ({ ...DETAIL });
   const client = new Client({ name: "t", version: "0" }, { capabilities: { elicitation: {} } });
-  client.setRequestHandler(ElicitRequestSchema, async () => ({ action: "accept" }));
+  client.setRequestHandler(ElicitRequestSchema, async () => ({ action: options.answer ?? "accept" }));
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(b), client.connect(a)]);
   const call = (name, args = {}) => client.callTool({ name, arguments: args });
@@ -228,13 +228,26 @@ test("without PROTONMAIL_ALLOW_ATTACH_DIR the error tells the model to ask the u
 });
 
 test("saving without a download folder gets the same ask-the-user text", async () => {
-  await withServer({ attach: false }, async ({ call }) => {
-    const result = await call("get_attachment_content", { emailId: DETAIL.id, attachmentId: "1", saveTo: "x.bin" });
-    assert.equal(result.isError, true);
-    assert.match(text(result), /PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR is not set/);
-    assert.match(text(result), /ASK THE USER/);
-    assert.match(text(result), /setup-attachments/);
-  });
+  // The user is asked for a folder here: a temporary HOME keeps the proposal away from the real home and Drive folder.
+  const home = await mkdtemp(join(tmpdir(), "no-download-dir-"));
+  const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  try {
+    await withServer({ attach: false, answer: "decline" }, async ({ call }) => {
+      const result = await call("get_attachment_content", { emailId: DETAIL.id, attachmentId: "1", saveTo: "x.bin" });
+      assert.equal(result.isError, true);
+      assert.match(text(result), /PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR is not set/);
+      assert.match(text(result), /ASK THE USER/);
+      assert.match(text(result), /setup-attachments/);
+    });
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(home, { recursive: true, force: true });
+  }
 });
 
 test("there is no MCP tool that sets or widens a folder the server may read or write", () => {

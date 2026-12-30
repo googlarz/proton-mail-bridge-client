@@ -2,15 +2,16 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, unlink } from "node:fs/promises";
 import { readRegularFile } from "../utils/regular-file.js";
 import { dirname, join } from "node:path";
-import type { DeliveryQueueKind, DeliveryQueueRecord, ProtonMailConfig, SendEmailInput } from "../types/index.js";
+import { isDeepStrictEqual } from "node:util";
+import type { DeliveryQueueKind, DeliveryQueueRecord, DraftRecord, ProtonMailConfig, SendEmailInput } from "../types/index.js";
 import { ensureAccountIdentityMatches } from "../utils/account-identity.js";
-import { isProcessAlive, withFileLock } from "../utils/file-lock.js";
+import { isFromEarlierRun, isProcessAlive, withFileLock } from "../utils/file-lock.js";
 import { ensureOutboundRecipientsAllowed, ensureSendAllowed } from "../utils/runtime-policy.js";
 import { writeFileAtomic } from "../utils/atomic-write.js";
 import { isFileNotFound, setAsideCorruptStore } from "../utils/corrupt-store.js";
 import { logger, type Logger } from "../utils/logger.js";
 import { withTimeout } from "../utils/helpers.js";
-import { SMTPService } from "./smtp-service.js";
+import { sendOutcomeIsUnknown, SMTPService } from "./smtp-service.js";
 import type { DraftStoreService } from "./draft-store-service.js";
 import { ownRecord } from "../utils/own-record.js";
 import type { EventSink } from "./event-log-service.js";
@@ -50,6 +51,25 @@ interface DeliveryQueueFile {
 
 function createEmptyStore(): DeliveryQueueFile {
   return { version: 1, items: {} };
+}
+
+// Whether the draft would still go out as the message queued from it (notes and sync bookkeeping do not count).
+function isSameMessage(draft: DraftRecord, payload: SendEmailInput): boolean {
+  const content = (message: DraftRecord | SendEmailInput) => [
+    message.to,
+    message.cc ?? [],
+    message.bcc ?? [],
+    message.subject,
+    message.body,
+    Boolean(message.isHtml),
+    message.priority,
+    message.replyTo || undefined,
+    message.from || undefined,
+    message.inReplyTo || undefined,
+    message.references ?? [],
+    message.attachments ?? [],
+  ];
+  return isDeepStrictEqual(content(draft), content(payload));
 }
 
 const CHECK_INTERVAL_MS = 15_000;
@@ -222,6 +242,7 @@ export class DeliveryQueueService {
         return { id, canceled: false, status: record.status };
       }
       record.status = "canceled";
+      record.closedAt = new Date().toISOString();
       await this.save(store);
       return { id, canceled: true, status: record.status };
     });
@@ -285,11 +306,13 @@ export class DeliveryQueueService {
       // exactly how send_draft's own handler in index.ts already does it —
       // claim, then send, with a revert on failure — so the two paths race
       // on the same lock instead of racing past each other.
-      let claimedDraft: Awaited<ReturnType<DraftStoreService["claimForSending"]>> | undefined;
+      // Stays undefined when the draft was edited after scheduling: the snapshot still goes out, the newer text stays an
+      // unsent draft.
+      let claimedDraft: Awaited<ReturnType<DraftStoreService["claimForScheduledSend"]>>;
       const draftStore = this.sourceDraftStoreFor(claimed);
       if (claimed.sourceDraftId && draftStore) {
         try {
-          claimedDraft = await draftStore.claimForSending(claimed.sourceDraftId);
+          claimedDraft = await draftStore.claimForScheduledSend(claimed.sourceDraftId, (draft) => isSameMessage(draft, claimed.payload));
         } catch (draftClaimError) {
           // Someone else — most likely a manual send_draft — already claimed
           // or sent this draft first. This scheduled fire lost the race:
@@ -328,6 +351,8 @@ export class DeliveryQueueService {
       // persistence, and a persistence failure must never be handled like a failed
       // send (which reverts the draft to resendable and marks the record "failed").
       let delivered = false;
+      // Only an error out of the SMTP call can leave the delivery in doubt; a policy refusal before it cannot.
+      let smtpStarted = false;
       try {
         // Runtime policy (allowSend/readOnly/restrictOutboundToSelf) is only
         // checked at enqueue time by the tool handler — re-check it here too,
@@ -345,6 +370,7 @@ export class DeliveryQueueService {
         // item indefinitely: checkDue() only reschedules its next tick
         // (scheduleNext()) after the whole pass settles, and this loop
         // wouldn't even reach later dueIds until the current send resolved.
+        smtpStarted = true;
         const result = await withTimeout(
           this.smtpService.sendEmail(claimed.payload),
           this.sendTimeoutMs,
@@ -431,26 +457,19 @@ export class DeliveryQueueService {
         }
       } catch (error) {
         const rawMessage = error instanceof Error ? error.message : String(error);
-        const timedOut = rawMessage.startsWith("Timed out after");
+        // A timeout (withTimeout cannot cancel sendMail, which may still complete) or a connection lost after the data
+        // was handed over: the server may have accepted the message. Same classifier as send_draft.
+        const unknownOutcome = smtpStarted && sendOutcomeIsUnknown(error);
         // SMTP failed after the draft claim succeeded above — revert it so the draft isn't stuck in
         // "sending" forever, exactly like send_draft's own catch handler does for the same failure.
-        // NOT after a timeout: the SMTP call cannot be cancelled and may still deliver, so the outcome
-        // is unknown. Reverting would make the draft sendable again and a later send_draft could
+        // NOT when the outcome is unknown: reverting would make the draft sendable again and a later send_draft could
         // deliver it twice. It stays locked in "sending" (listed as active, can be deleted) until the
         // user has checked the Sent folder.
-        if (claimedDraft && !delivered && !timedOut) {
+        if (claimedDraft && !delivered && !unknownOutcome) {
           await draftStore!.revertSending(claimedDraft.id);
         }
-        // withTimeout() races the send against a timer — it can't actually
-        // cancel sendMail() (SMTP over a network socket has no cancellation
-        // hook), so the real send keeps running in the background after the
-        // race "loses" and may still complete successfully moments later.
-        // A bare timeout message here reads as a definite failure, but the
-        // true outcome is exactly as unknown as recoverInterruptedSends'
-        // restart-recovery case (see its comment) — say so explicitly
-        // instead of implying delivery didn't happen.
-        const message = timedOut
-          ? `${rawMessage} — delivery outcome is unknown, the send may still complete in the background. Check the mailbox's Sent folder to confirm before resending.${claimedDraft ? " The source draft is left locked in \"sending\" so it cannot be sent twice; delete it, or recreate it, once you have checked." : ""}`
+        const message = unknownOutcome
+          ? `${rawMessage} — delivery outcome is unknown, the message may have been sent, or may still be sent in the background. Check the mailbox's Sent folder to confirm before resending.${claimedDraft ? " The source draft is left locked in \"sending\" so it cannot be sent twice; delete it, or recreate it, once you have checked." : ""}`
           : rawMessage;
         this.log.warn("Delivery queue item failed to send", "DeliveryQueueService", { id, error });
         await this.withLock(async () => {
@@ -459,6 +478,7 @@ export class DeliveryQueueService {
           if (record && record.status === "sending") {
             record.status = "failed";
             record.failureReason = message;
+            if (unknownOutcome) record.outcomeUnknown = true;
             await this.save(store);
             this.emitEvent({ type: "send.failed", refId: id, subject: record.payload.subject, detail: message, key: `send.failed:${id}` });
           }
@@ -484,10 +504,10 @@ export class DeliveryQueueService {
     const cutoff = Date.now() - TERMINAL_RECORD_RETENTION_MS;
     let changed = false;
     for (const [id, record] of Object.entries(store.items)) {
-      if (record.status !== "sent" && record.status !== "failed") continue;
-      // "failed" records have no dedicated completion timestamp — fall back
-      // to createdAt, which is an earlier (more conservative) bound anyway.
-      const timestamp = record.status === "sent" ? record.sentAt ?? record.createdAt : record.createdAt;
+      if (record.status !== "sent" && record.status !== "failed" && record.status !== "canceled") continue;
+      // Age counts from when the record ended, not from when it was queued (which may be long before it was due).
+      // A record that failed before closedAt was kept is dated from when it was due.
+      const timestamp = record.sentAt ?? record.closedAt ?? (record.status === "failed" ? record.sendAt : record.createdAt);
       if (new Date(timestamp).getTime() < cutoff) {
         delete store.items[id];
         changed = true;
@@ -547,7 +567,7 @@ export class DeliveryQueueService {
     if (ownerPid === undefined) {
       return true;
     }
-    if (isProcessAlive(ownerPid) === false) {
+    if (isProcessAlive(ownerPid) === false || isFromEarlierRun(ownerPid, Date.parse(referenceTimestamp))) {
       return true;
     }
     const ageMs = now - new Date(referenceTimestamp).getTime();
@@ -624,6 +644,9 @@ export class DeliveryQueueService {
   // withLock() above (via withFileLock) — see its comment for why that
   // matters here (a CLI `cancel-send` racing this server's own checkDue()).
   private async save(store: DeliveryQueueFile): Promise<void> {
+    for (const record of Object.values(store.items)) {
+      if (record.status === "failed") record.closedAt ??= new Date().toISOString();
+    }
     await mkdir(dirname(this.queuePath), { recursive: true, mode: 0o700 });
     await writeFileAtomic(this.queuePath, JSON.stringify(store, null, 2));
   }

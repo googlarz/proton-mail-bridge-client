@@ -301,7 +301,8 @@ test("bulkDelete bounds its wait", async () => {
     service.withTimeout = (work, ms, message) => { bounded.push(message); return withTimeout(work, ms, message); };
     for (const permanent of [false, true]) {
       bounded.length = 0;
-      await service.bulkDelete({ folder: "INBOX", emailIds: [id("INBOX", 7, 2)], permanent });
+      // Each round needs a message that is still there: a UID the look-up does not find is not sent a delete.
+      await service.bulkDelete({ folder: "INBOX", emailIds: [id("INBOX", 7, permanent ? 1 : 2)], permanent });
       assert.ok(bounded.some((message) => /deleting uid set|moving uid set/.test(message)), `permanent: ${permanent}`);
     }
   });

@@ -67,6 +67,17 @@ export function sanitizeAuditValue(value: unknown, depth = 0, seen: WeakSet<obje
           return [key, "[account bundle]"];
         }
 
+        // The part after "#" of a Drive public link is what decrypts the file.
+        if (key === "driveLinks" && Array.isArray(entryValue)) {
+          return [
+            key,
+            entryValue.map((link) => {
+              const { url, ...rest } = asObject(link);
+              return sanitizeAuditValue({ ...rest, url: typeof url === "string" ? url.replace(/#.*$/s, "#[redacted]") : url }, depth + 1, seen);
+            }),
+          ];
+        }
+
         if (key === "attachments" && Array.isArray(entryValue)) {
           return [
             key,

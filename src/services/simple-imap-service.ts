@@ -214,6 +214,10 @@ const MIN_HEALTHY_IDLE_MS = 500;
 // does not release the lock within IDLE_YIELD_FORCE_MS it drops the connection instead.
 const IDLE_YIELD_POLL_MS = 50;
 const IDLE_YIELD_FORCE_MS = 3_000;
+// A command the server never answers keeps the mailbox lock: reads have no time limit of their own, and a write waiting
+// for its turn fails without dropping anything until imapflow's five minute socket timeout. Judged by silence on the
+// connection, not by duration, so a long sync is not cut off.
+const HOLDER_SILENCE_LIMIT_MS = 120_000;
 // A fast, event-less idle() return isn't on its own proof of a stuck connection —
 // imapflow's preCheck/DONE mechanism is *designed* to interrupt an active IDLE the
 // instant any other command needs the same shared connection (a foreground tool
@@ -290,6 +294,11 @@ const LOCATE_BUDGET_MS = 20_000;
 // two subtly different phrasings for what is the same underlying failure.
 export const UID_VALIDITY_MISMATCH_ERROR =
   "This email reference is from before the mailbox changed (folder was recreated or migrated) and no longer points to a valid message. Re-fetch the email (e.g. via search_emails or get_emails) to get a current reference.";
+
+function isoDate(value: Date | string | undefined): string | undefined {
+  const at = value === undefined ? NaN : new Date(value).getTime();
+  return Number.isNaN(at) ? undefined : new Date(at).toISOString();
+}
 
 // Proton Bridge exposes "views" over mail that already lives in a real folder: All Mail
 // (every message), Labels/* (a message per label it carries) and Starred. A search over
@@ -443,10 +452,13 @@ interface LostMove {
   client: ImapFlow;
 }
 
-/** A call that stops waiting at some point; a move it has not sent by then must not be sent later. */
+/** A call that stops waiting at some point; a change it has not sent by then must not be sent later. */
 interface CallScope {
   expired: boolean;
   outer?: CallScope;
+  /** The connection the call's mailbox operation is queued for, or (`holding`) running on. */
+  client?: ImapFlow;
+  holding?: boolean;
 }
 
 const normalizeFolderPath = (path: string): string => trimSlashes(path.trim()).trim().toLowerCase();
@@ -945,10 +957,15 @@ export class SimpleIMAPService {
   // Operations currently waiting for the mailbox lock (see withMailbox); the IDLE watcher
   // yields while this is non-zero.
   private _pendingMailboxOps = 0;
+  // Connections whose mailbox lock is held right now, by an operation or the IDLE watcher.
+  private readonly lockedClients = new WeakSet<ImapFlow>();
   private consecutiveFastIdleReturns = 0;
   private identityChecked = false;
   // How export_email starts the browser for a PDF; replaced in tests.
   private pdfRenderDeps: PdfRenderDeps = {};
+
+  // Lowered in tests.
+  private holderSilenceMs = HOLDER_SILENCE_LIMIT_MS;
 
   constructor(
     private readonly config: ProtonMailConfig,
@@ -1034,6 +1051,11 @@ export class SimpleIMAPService {
       this.log.warn("IMAP disconnect failed", "IMAPService", error);
       client.close();
     }
+  }
+
+  // Drops `client` only while it is still the current connection: one opened since is healthy and in use.
+  private async dropClient(client: ImapFlow): Promise<void> {
+    if (this.client === client) await this.disconnect().catch(() => {});
   }
 
   isConnected(): boolean {
@@ -1178,16 +1200,23 @@ export class SimpleIMAPService {
       }
     };
 
-    const onExists = (event: { count?: number; exists?: number }) => {
+    // Operations queued ahead of the watcher run on this connection, in whatever folder they need.
+    const watched = normalizeFolderPath(folder);
+    const elsewhere = (event: { path?: string }) => event.path !== undefined && normalizeFolderPath(event.path) !== watched;
+
+    const onExists = (event: { path?: string; count?: number; exists?: number }) => {
+      if (elsewhere(event)) return;
       const mailbox = client.mailbox || undefined;
       events.push({ type: "exists", count: event.count ?? event.exists ?? mailbox?.exists });
       requestIdleBreak();
     };
-    const onExpunge = (event: { seq?: number }) => {
+    const onExpunge = (event: { path?: string; seq?: number }) => {
+      if (elsewhere(event)) return;
       events.push({ type: "expunge", seq: event.seq });
       requestIdleBreak();
     };
-    const onFlags = (event: { seq?: number; uid?: number }) => {
+    const onFlags = (event: { path?: string; seq?: number; uid?: number }) => {
+      if (elsewhere(event)) return;
       events.push({ type: "flags", seq: event.seq, uid: event.uid });
       requestIdleBreak();
     };
@@ -1206,29 +1235,33 @@ export class SimpleIMAPService {
       client.off("flags", onFlags);
       throw error;
     }
+    this.lockedClients.add(client);
 
     // Yield to operations waiting for the lock (see IDLE_YIELD_* above). The graceful
     // break is retried on every poll because preCheck only exists once IDLE has actually
     // started; if the lock is still held IDLE_YIELD_FORCE_MS after the first waiter was
     // seen, `yieldForced` resolves and the race below drops the connection.
     let idleBrokenForOps = false;
-    let waiterSeenAt: number | undefined;
+    let waiterTicks = 0;
     let resolveYieldForced: (() => void) | undefined;
     const yieldForced = new Promise<"yield-forced">((resolve) => {
       resolveYieldForced = () => resolve("yield-forced");
     });
     const opWatchdog = setInterval(() => {
-      if (this._pendingMailboxOps === 0) {
-        waiterSeenAt = undefined;
+      const waiting = this._pendingMailboxOps > 0;
+      // Also delivers a break asked for before IDLE had started, when there was nothing to call yet.
+      const breaker = idleClient.preCheck;
+      if ((waiting || idleBreakRequested) && typeof breaker === "function") {
+        breaker().catch(() => {});
+      }
+      if (!waiting) {
+        waiterTicks = 0;
         return;
       }
       idleBrokenForOps = true;
-      waiterSeenAt ??= Date.now();
-      const breaker = idleClient.preCheck;
-      if (typeof breaker === "function") {
-        breaker().catch(() => {});
-      }
-      if (Date.now() - waiterSeenAt >= IDLE_YIELD_FORCE_MS) {
+      // Counted in ticks, not clock time: after a sleep or a stalled event loop the clock is past the limit
+      // before the server's answer to DONE has been read.
+      if (++waiterTicks > IDLE_YIELD_FORCE_MS / IDLE_YIELD_POLL_MS) {
         resolveYieldForced?.();
       }
     }, IDLE_YIELD_POLL_MS);
@@ -1237,15 +1270,22 @@ export class SimpleIMAPService {
     // it — an unref'd timer lets the process/test runner declare the event loop finished
     // while that operation is still pending.
 
-    // Best-effort graceful break — NOT what enforces the timeout (see the
-    // Promise.race below for why this alone isn't trustworthy).
-    const timeout = setTimeout(() => {
-      requestIdleBreak();
-    }, timeoutMs);
-    timeout.unref?.();
-
     let timedOutHard = false;
     let hardTimeoutTimer: NodeJS.Timeout | undefined;
+    let resolveHardTimeout: (() => void) | undefined;
+    const hardTimeout = new Promise<"hard-timeout">((resolve) => {
+      resolveHardTimeout = () => resolve("hard-timeout");
+    });
+
+    // Best-effort graceful break — NOT what enforces the timeout (see the
+    // Promise.race below for why this alone isn't trustworthy). The grace runs from the moment DONE is
+    // asked for: timed from the start of IDLE, a sleep or a stalled event loop left both overdue at once.
+    const timeout = setTimeout(() => {
+      requestIdleBreak();
+      hardTimeoutTimer = setTimeout(() => resolveHardTimeout?.(), HARD_IDLE_TIMEOUT_GRACE_MS);
+      hardTimeoutTimer.unref?.();
+    }, timeoutMs);
+    timeout.unref?.();
 
     try {
       idleClient.maxIdleTime = timeoutMs;
@@ -1286,11 +1326,6 @@ export class SimpleIMAPService {
       // gets force-disconnected below and this promise may later reject on
       // the now-closed socket — that must not become an unhandled rejection.
       idlePromise.catch(() => {});
-      const hardTimeout = new Promise<"hard-timeout">((resolve) => {
-        hardTimeoutTimer = setTimeout(() => resolve("hard-timeout"), timeoutMs + HARD_IDLE_TIMEOUT_GRACE_MS);
-        hardTimeoutTimer.unref?.();
-      });
-
       const outcome = await Promise.race([idlePromise, hardTimeout, yieldForced]);
 
       if (outcome === "hard-timeout" || outcome === "yield-forced") {
@@ -1311,7 +1346,7 @@ export class SimpleIMAPService {
         // connection is unambiguous where imapflow's own break mechanism just
         // proved it wasn't. This is also what prevents the stuck-IDLE busy-spin
         // described above from surviving into the caller's next attempt.
-        await this.disconnect().catch(() => {});
+        await this.dropClient(client);
         this.consecutiveFastIdleReturns = 0;
         const checkedAt = new Date().toISOString();
         const changed = events.length > 0;
@@ -1342,7 +1377,7 @@ export class SimpleIMAPService {
             "IMAPService",
             { folder, idleElapsedMs, consecutiveFastIdleReturns: this.consecutiveFastIdleReturns },
           );
-          await this.disconnect();
+          await this.dropClient(client);
           this.consecutiveFastIdleReturns = 0;
         }
       }
@@ -1362,7 +1397,7 @@ export class SimpleIMAPService {
     } catch (error) {
       this.lastIdleError = error instanceof Error ? error.message : String(error);
       if (allowReconnectRetry && !isLikelyAuthenticationError(error)) {
-        await this.disconnect();
+        await this.dropClient(client);
         const freshClient = await this.ensureConnected();
         return this.waitForMailboxChangesWithClient(freshClient, folder, timeoutMs, false);
       }
@@ -1374,6 +1409,7 @@ export class SimpleIMAPService {
       client.off("exists", onExists);
       client.off("expunge", onExpunge);
       client.off("flags", onFlags);
+      this.lockedClients.delete(client);
       if (!timedOutHard) {
         // On the hard-timeout path the client was already force-disconnected
         // above — its lock and maxIdleTime belong to a now-closed socket, and
@@ -1410,7 +1446,7 @@ export class SimpleIMAPService {
       if ((error as { code?: string } | undefined)?.code !== "NoConnection") {
         throw error;
       }
-      await this.disconnect().catch(() => {});
+      await this.dropClient(client);
       client = await this.ensureConnected();
       folders = await client.list({
         statusQuery: { messages: true, unseen: true, uidNext: true },
@@ -1719,7 +1755,7 @@ export class SimpleIMAPService {
     // offset's max (10_000) + outer limit's max (250) + 1, one past the cap
     // above. Bumped by that same 1.
     const limit = normalizeLimit(input.limit, 50, 1, 10_251);
-    const offset = normalizeLimit(input.offset, 0, 0, 10_000);
+    const offset = normalizeLimit(input.offset, 0, 0, 1_000_000);
 
     return this.withMailbox(folder, true, async (client) => {
       // biome-ignore lint/complexity/useOptionalChain: ImapFlow returns `false`, not undefined; `?.` does not type-check on it
@@ -2441,7 +2477,7 @@ export class SimpleIMAPService {
     let notApplied: string[] = [];
 
     await this.withTimeout(
-      this.withMailbox(folder, false, async (client) => {
+      () => this.withMailbox(folder, false, async (client) => {
         this.assertMailboxUidValidity(client, expectedUidValidity);
         if (isRead) {
           await client.messageFlagsAdd(String(uid), ["\\Seen"], { uid: true });
@@ -2486,7 +2522,7 @@ export class SimpleIMAPService {
     let notApplied: string[] = [];
 
     await this.withTimeout(
-      this.withMailbox(folder, false, async (client) => {
+      () => this.withMailbox(folder, false, async (client) => {
         this.assertMailboxUidValidity(client, expectedUidValidity);
         if (isStarred) {
           await client.messageFlagsAdd(String(uid), ["\\Flagged"], { uid: true });
@@ -2610,7 +2646,7 @@ export class SimpleIMAPService {
   /** Throws when the call this runs for has already stopped waiting. */
   private assertStillWanted(): void {
     for (let scope = this.callScope.getStore(); scope; scope = scope.outer) {
-      if (scope.expired) throw new Error("Not moved: the call had already timed out before this move's turn came.");
+      if (scope.expired) throw new Error("Not done: the call had already timed out before its turn came.");
     }
   }
 
@@ -2807,7 +2843,7 @@ export class SimpleIMAPService {
     const expectedUidValidity = uidValidity ?? idUidValidity;
 
     await this.withTimeout(
-      this.withMailbox(folder, false, async (client) => {
+      () => this.withMailbox(folder, false, async (client) => {
         this.assertMailboxUidValidity(client, expectedUidValidity);
         // messageDelete's own truthy/falsy result only reflects whether the
         // server accepted the EXPUNGE command, not whether any message
@@ -2822,6 +2858,7 @@ export class SimpleIMAPService {
         if (!exists) {
           throw new Error(`Email not found for id ${emailId}`);
         }
+        this.assertStillWanted();
         const deleted = await client.messageDelete(String(uid), { uid: true });
         if (!deleted) {
           throw new Error(`Server did not delete email ${emailId}`);
@@ -2876,7 +2913,7 @@ export class SimpleIMAPService {
     let messageId: string | undefined;
     let sourceExists = false;
     await this.withTimeout(
-      this.withMailbox(folder, true, async (client) => {
+      () => this.withMailbox(folder, true, async (client) => {
         this.assertMailboxUidValidity(client, expectedUidValidity);
         expectedUidValidity ??= (client.mailbox || undefined)?.uidValidity?.toString();
         const msg = await client.fetchOne(String(uid), { uid: true, envelope: true }, { uid: true });
@@ -2897,7 +2934,7 @@ export class SimpleIMAPService {
       const labelFolder = label.startsWith("Labels/") ? label : `Labels/${label}`;
       try {
         await this.withTimeout(
-          this.withMailbox(folder, false, async (client) => {
+          () => this.withMailbox(folder, false, async (client) => {
             this.assertMailboxUidValidity(client, expectedUidValidity);
             const result = await client.messageCopy(String(uid), labelFolder, { uid: true });
             if (result === false) {
@@ -2921,7 +2958,7 @@ export class SimpleIMAPService {
       try {
         if (messageId) {
           const deleted = await this.withTimeout(
-            this.withMailbox(labelFolder, false, async (client) => {
+            () => this.withMailbox(labelFolder, false, async (client) => {
               const uids = await client.search({ header: { "Message-ID": messageId! } }, { uid: true });
               if (!Array.isArray(uids)) throw new Error("Label search failed");
               if (uids.length > 1) return "ambiguous";
@@ -2975,7 +3012,7 @@ export class SimpleIMAPService {
     let notApplied: string[] = [];
 
     await this.withTimeout(
-      this.withMailbox(folder, false, async (client) => {
+      () => this.withMailbox(folder, false, async (client) => {
         this.assertMailboxUidValidity(client, expectedUidValidity);
         if (flagsToAdd.length > 0) {
           await client.messageFlagsAdd(String(uid), flagsToAdd, { uid: true });
@@ -3142,7 +3179,7 @@ export class SimpleIMAPService {
 
     let folderUidValidity: string | undefined;
     const uids: number[] = await this.withTimeout(
-      this.withMailbox(folder, true, async (client) => {
+      () => this.withMailbox(folder, true, async (client) => {
         folderUidValidity = (client.mailbox || undefined)?.uidValidity?.toString();
         const found = await client.search({ all: true }, { uid: true });
         return Array.isArray(found) ? found : [];
@@ -3157,7 +3194,7 @@ export class SimpleIMAPService {
 
     const uidSet = uids.join(",");
     await this.withTimeout(
-      this.withMailbox(folder, false, async (client) => {
+      () => this.withMailbox(folder, false, async (client) => {
         // The UIDs above were listed under one lock and are deleted under another. If the folder was
         // recreated in between, those numbers now belong to other messages.
         this.assertMailboxUidValidity(client, folderUidValidity);
@@ -3410,14 +3447,14 @@ export class SimpleIMAPService {
 
   // What undo needs before a bulk operation touches anything: each message's flags and Message-ID as they are now.
   // A UID that is not in the answer was not found.
-  async snapshotMessages(folder: string, uids: number[], uidValidity?: string): Promise<Map<number, { flags: string[]; messageId?: string }>> {
-    const snapshot = new Map<number, { flags: string[]; messageId?: string }>();
+  async snapshotMessages(folder: string, uids: number[], uidValidity?: string): Promise<Map<number, { flags: string[]; messageId?: string; internalDate?: string; size?: number }>> {
+    const snapshot = new Map<number, { flags: string[]; messageId?: string; internalDate?: string; size?: number }>();
     if (uids.length === 0) return snapshot;
     await this.withTimeout(
-      this.withMailbox(folder, true, async (client) => {
+      () => this.withMailbox(folder, true, async (client) => {
         this.assertMailboxUidValidity(client, uidValidity);
-        for await (const message of client.fetch(uids.join(","), { uid: true, flags: true, envelope: true }, { uid: true })) {
-          snapshot.set(message.uid, { flags: Array.from(message.flags ?? []), messageId: message.envelope?.messageId });
+        for await (const message of client.fetch(uids.join(","), { uid: true, flags: true, envelope: true, internalDate: true, size: true }, { uid: true })) {
+          snapshot.set(message.uid, { flags: Array.from(message.flags ?? []), messageId: message.envelope?.messageId, internalDate: isoDate(message.internalDate), size: message.size });
         }
       }),
       BULK_BATCH_TIMEOUT_MS,
@@ -3438,7 +3475,7 @@ export class SimpleIMAPService {
     const set = (addresses: Array<{ address?: string }> | undefined): string =>
       [...new Set((addresses ?? []).map((entry) => (entry.address ?? "").trim().toLowerCase()).filter(Boolean))].sort().join(",");
     return this.withTimeout(
-      this.withMailbox(sent, true, async (client) => {
+      () => this.withMailbox(sent, true, async (client) => {
         // The header search matches substrings, so each hit is compared in full.
         const uids = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
         if (!Array.isArray(uids) || uids.length === 0) return false;
@@ -3450,10 +3487,26 @@ export class SimpleIMAPService {
     );
   }
 
-  // UIDs in `folder` whose Message-ID header is `messageId`: how undo finds a message again after a move gave it a new UID.
+  // The messages of `folder` carrying `messageId`, with what tells two of them apart and the generation their UIDs belong to,
+  // all read under one lock: how undo finds a message again after a move gave it a new UID.
+  async findByMessageId(folder: string, messageId: string): Promise<{ uidValidity?: string; matches: Array<{ uid: number; internalDate?: string; size?: number }> }> {
+    return this.withTimeout(
+      () => this.withMailbox(folder, true, async (client) => {
+        const uidValidity = (client.mailbox || undefined)?.uidValidity?.toString();
+        const found = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
+        if (!Array.isArray(found) || found.length === 0) return { uidValidity, matches: [] };
+        const messages = await client.fetchAll(found, { uid: true, internalDate: true, size: true }, { uid: true });
+        return { uidValidity, matches: messages.map((message) => ({ uid: message.uid, internalDate: isoDate(message.internalDate), size: message.size })) };
+      }),
+      BULK_ITEM_TIMEOUT_MS,
+      `Timed out after ${BULK_ITEM_TIMEOUT_MS}ms looking for a message in ${folder}`,
+    );
+  }
+
+  // UIDs in `folder` whose Message-ID header is `messageId`.
   async findUidsByMessageId(folder: string, messageId: string): Promise<number[]> {
     return this.withTimeout(
-      this.withMailbox(folder, true, async (client) => {
+      () => this.withMailbox(folder, true, async (client) => {
         const found = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
         return Array.isArray(found) ? found : [];
       }),
@@ -3525,17 +3578,20 @@ export class SimpleIMAPService {
           existingUids = await this.withTimeout(() => this.withMailbox(folder, true, async (client) => {
             folderUidValidity = (client.mailbox || undefined)?.uidValidity?.toString();
             const found = await client.search({ uid: uidSet }, { uid: true });
-            return new Set(Array.isArray(found) ? found : []);
+            if (!Array.isArray(found)) throw new Error(`Could not look up uid set ${uidSet}. Nothing was deleted.`);
+            return new Set(found);
           }), BULK_BATCH_TIMEOUT_MS, `Timed out after ${BULK_BATCH_TIMEOUT_MS}ms looking up uid set ${uidSet}. Nothing was deleted.`);
-          await this.withTimeout(() => this.withMailbox(folder, false, async (client) => {
+          // Only what was seen is deleted: a UID that did not exist then may belong to mail that has arrived since.
+          const confirmed = uids.filter((uid) => existingUids.has(uid));
+          if (confirmed.length > 0) await this.withTimeout(() => this.withMailbox(folder, false, async (client) => {
             // Re-verify the generation resolvedUids was resolved under,
             // inside the same lock the actual delete runs under — the
             // filtering in resolveUidsForBulkOp only caught a stale id at
             // resolution time, not a mailbox change in the gap between then
             // and this lock being acquired.
-            this.assertMailboxUidValidity(client, input.uidValidity);
+            this.assertMailboxUidValidity(client, input.uidValidity ?? folderUidValidity);
             this.assertStillWanted();
-            const deleted = await client.messageDelete(uidSet, { uid: true });
+            const deleted = await client.messageDelete(confirmed.join(","), { uid: true });
             if (!deleted) throw new Error(`Server did not delete uid set ${uidSet}`);
           }), BULK_BATCH_TIMEOUT_MS, timedOut("deleting"));
         } else {
@@ -3775,7 +3831,7 @@ export class SimpleIMAPService {
         // folder was never actually created — get_folders afterward showed
         // no such folder at all.
         const result = await this.withTimeout(
-          this.updateMessageLabels(emailId, labelsToAdd, labelsToRemove, folderUidValidity),
+          () => this.updateMessageLabels(emailId, labelsToAdd, labelsToRemove, folderUidValidity),
           BULK_ITEM_TIMEOUT_MS,
           `Timed out after ${BULK_ITEM_TIMEOUT_MS}ms updating labels for ${emailId}`,
         );
@@ -4187,7 +4243,7 @@ export class SimpleIMAPService {
       try {
         checkThreadDeadline(writeDeadline);
         await this.withTimeout(
-          this.withMailbox(folder, false, async (client) => {
+          () => this.withMailbox(folder, false, async (client) => {
             // Re-verify the generation this match was resolved under — see
             // moveThread's identical check for the full rationale.
             checkThreadDeadline(writeDeadline);
@@ -4262,8 +4318,8 @@ export class SimpleIMAPService {
       folders = folders.filter((folder) => existing.has(folder));
       if (folders.length === 0) throw new Error(`None of the folders exist: ${skippedFolders.join(", ")}`);
     }
-    if (!input.folder?.trim() && input.checkpoints) {
-      // All-folders sync under a time budget: visit never-synced / least-recently-synced
+    if ((!input.folder?.trim() || input.deadlineAt !== undefined) && input.checkpoints) {
+      // All folders, or a list under a time budget: visit never-synced / least-recently-synced
       // folders first so a follow-up call after a deadline continues where the last one
       // stopped instead of re-syncing the same leading folders forever.
       const checkpoints = input.checkpoints;
@@ -4340,9 +4396,11 @@ export class SimpleIMAPService {
   }> {
     return this.withMailbox(folder, true, async (client) => {
       const mailbox = client.mailbox || undefined;
-      const uidNext = mailbox?.uidNext;
+      // The selected mailbox keeps the UIDNEXT of its SELECT (EXISTS announces new mail without one), so ask.
+      const status = (await client.status(folder, { messages: true, uidNext: true })) || undefined;
+      const uidNext = status?.uidNext ?? mailbox?.uidNext;
       const uidValidity = mailbox?.uidValidity?.toString();
-      const exists = mailbox?.exists ?? 0;
+      const exists = status?.messages ?? mailbox?.exists ?? 0;
       const flagSweep = await this.maybeSweepFlags(client, folder, exists);
       const plan = planFolderSync({
         folder,
@@ -4641,24 +4699,71 @@ export class SimpleIMAPService {
     let lock;
     try {
       try {
+        this.markCallScopes(client);
         lock = await client.getMailboxLock(folder, { readOnly });
       } catch (error) {
         // Bridge closes a connection whose selected folder another client deletes, and the client only finds out
         // when the next command fails with NoConnection. Nothing has been sent yet, so open a new connection and
         // take the lock once more instead of failing this call and succeeding on the one after.
         if ((error as { code?: string } | undefined)?.code !== "NoConnection") throw error;
-        await this.disconnect().catch(() => {});
+        await this.dropClient(client);
         client = await this.ensureConnected();
+        this.markCallScopes(client);
         lock = await client.getMailboxLock(folder, { readOnly });
       }
+    } catch (error) {
+      this.markCallScopes(undefined);
+      throw error;
     } finally {
       this._pendingMailboxOps -= 1;
     }
 
+    this.lockedClients.add(client);
+    this.markCallScopes(client, true);
+    const stopWatching = this.dropWhenSilent(client);
     try {
+      // A call that gave up while waiting for its turn must not be carried out now.
+      this.assertStillWanted();
       return await action(client);
     } finally {
+      stopWatching();
+      this.markCallScopes(undefined);
+      this.lockedClients.delete(client);
       lock.release();
+    }
+  }
+
+  // Closes a lock holder's connection once nothing has gone over it for holderSilenceMs. Closed outright: a LOGOUT
+  // would queue behind the command that is not being answered.
+  private dropWhenSilent(client: ImapFlow): () => void {
+    if (typeof client.stats !== "function") return () => {};
+    const traffic = () => {
+      const { sent, received } = client.stats();
+      return sent + received;
+    };
+    let last = traffic();
+    let heardAt = Date.now();
+    const timer = setInterval(() => {
+      const now = traffic();
+      if (now !== last) {
+        last = now;
+        heardAt = Date.now();
+        return;
+      }
+      if (Date.now() - heardAt < this.holderSilenceMs) return;
+      clearInterval(timer);
+      this.log.warn("IMAP server stopped answering; closing the connection", "IMAPService");
+      if (this.client === client) this.client = undefined;
+      client.close();
+    }, Math.min(5_000, this.holderSilenceMs / 4));
+    timer.unref?.();
+    return () => clearInterval(timer);
+  }
+
+  private markCallScopes(client: ImapFlow | undefined, holding = false): void {
+    for (let scope = this.callScope.getStore(); scope; scope = scope.outer) {
+      scope.client = client;
+      scope.holding = holding;
     }
   }
 
@@ -5049,7 +5154,7 @@ export class SimpleIMAPService {
     const { folder, uid, uidValidity: expectedUidValidity } = parseEmailId(emailId);
 
     const { enriched, parsed } = await this.withTimeout(
-      this.withMailbox(folder, true, async (client) => {
+      () => this.withMailbox(folder, true, async (client) => {
         // UIDs can be reused after mailbox recreation (UIDVALIDITY change).
         // This backs content reads used for quoting/forwarding/replying, so a
         // stale id here isn't just a failed fetch — it silently returns a
@@ -5122,7 +5227,7 @@ export class SimpleIMAPService {
       const path = checkLabel.startsWith("Labels/") ? checkLabel : `Labels/${checkLabel}`;
       if (path === ownFolder) return [path];
       if (!messageId) throw new Error("Cannot verify label membership without a Message-ID");
-      return this.withTimeout(this.withMailbox(path, true, async (client) => {
+      return this.withTimeout(() => this.withMailbox(path, true, async (client) => {
         const found = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
         if (!found) throw new Error(`Cannot verify label ${path}`);
         return found.length ? [path] : [];
@@ -5156,7 +5261,7 @@ export class SimpleIMAPService {
       }
       try {
         const found = await this.withTimeout(
-          this.withMailbox(labelFolder, true, async (client) => {
+          () => this.withMailbox(labelFolder, true, async (client) => {
             const uids = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
             return Array.isArray(uids) && uids.length > 0;
           }),
@@ -5487,7 +5592,7 @@ export class SimpleIMAPService {
   // Given a function, what it starts is told when the wait is over (assertStillWanted), so it sends no move afterwards.
   async withTimeout<T>(work: Promise<T> | (() => Promise<T>), ms: number, message: string): Promise<T> {
     let timer: NodeJS.Timeout | undefined;
-    let timedOut = false;
+    let stuck: ImapFlow | undefined;
     const scope: CallScope = { expired: false, outer: this.callScope.getStore() };
     const promise = typeof work === "function" ? this.callScope.run(scope, work) : work;
     try {
@@ -5495,7 +5600,10 @@ export class SimpleIMAPService {
         promise,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
-            timedOut = true;
+            // Queued behind another operation says nothing about the connection. Queued with the lock free means
+            // the SELECT itself is not answered.
+            const { client, holding } = scope;
+            if (client && (holding || !this.lockedClients.has(client))) stuck = client;
             scope.expired = true;
             reject(new Error(message));
           }, ms);
@@ -5503,9 +5611,7 @@ export class SimpleIMAPService {
         }),
       ]);
     } catch (error) {
-      if (timedOut) {
-        await this.disconnect().catch(() => {});
-      }
+      if (stuck) await this.dropClient(stuck);
       throw error;
     } finally {
       clearTimeout(timer);
@@ -5822,7 +5928,7 @@ export class SimpleIMAPService {
       let emailIds: string[];
       try {
         emailIds = await this.withTimeout(
-          this.withMailbox(path, true, async (client) => {
+          () => this.withMailbox(path, true, async (client) => {
             const found = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
             const uidValidity = (client.mailbox || undefined)?.uidValidity?.toString();
             return (Array.isArray(found) ? found : []).slice(-5).map((uid) => createEmailId(path, uid, uidValidity));
@@ -5915,7 +6021,7 @@ export class SimpleIMAPService {
     if (messageId) {
       let existingFolderUidValidity: string | undefined;
       const existingUid = await this.withTimeout(
-        this.withMailbox(folder, true, async (client) => {
+        () => this.withMailbox(folder, true, async (client) => {
           existingFolderUidValidity = (client.mailbox || undefined)?.uidValidity?.toString();
           const uids = await client.search({ header: { "Message-ID": messageId! } }, { uid: true });
           return Array.isArray(uids) && uids.length > 0 ? uids[uids.length - 1] : undefined;

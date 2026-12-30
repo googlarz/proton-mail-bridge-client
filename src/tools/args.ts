@@ -91,6 +91,10 @@ export function parseToolArguments(name: string, args: Record<string, unknown>):
   if (!properties) return args;
   const parsed: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(args)) {
+    // Not left to the "ignored" note: a send that silently went out without the links could not be taken back.
+    if (key === "driveLinks" && !Object.hasOwn(properties, key) && value !== undefined && value !== null) {
+      throw new InvalidArgumentError(`${name} does not take driveLinks. Make a draft with them, let the user review it, then send that draft.`);
+    }
     if (!Object.hasOwn(properties, key) || value === undefined) continue;
     const schema = properties[key];
     // On update_draft, to/cc/bcc: null clears the field, so it is not "nothing given" there.

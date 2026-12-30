@@ -118,7 +118,8 @@ export class Delegation {
     switch (name) {
       case "send_email": {
         const from = optionalString(args, "from");
-        return { bundle: sendingAs(from, accountManager.primary()), recipients: [...list("to"), ...list("cc"), ...list("bcc")] };
+        // Reply-To counts too: the answers, quoting this message, go there.
+        return { bundle: sendingAs(from, accountManager.primary()), recipients: [...list("to"), ...list("cc"), ...list("bcc"), ...parseEmails(optionalString(args, "replyTo"))] };
       }
       case "forward_email": {
         const emailId = optionalString(args, "emailId");
@@ -153,7 +154,7 @@ export class Delegation {
         const draft = await stored.draftStore.getDraft(rest);
         // A draft holding files read from disk needs the person, as attachmentPaths does on a send tool.
         if (draft.attachments.some((attachment) => attachment.sourcePath)) return undefined;
-        return { bundle: sendingAs(draft.from, stored), recipients: [...draft.to, ...draft.cc, ...draft.bcc] };
+        return { bundle: sendingAs(draft.from, stored), recipients: [...draft.to, ...draft.cc, ...draft.bcc, ...parseEmails(draft.replyTo)] };
       }
       default:
         return undefined;

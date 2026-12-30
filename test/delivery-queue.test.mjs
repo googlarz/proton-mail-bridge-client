@@ -287,8 +287,8 @@ test("a 'sending' record left over from a crashed process is never auto-resent o
 test("startup recovery leaves a 'sending' record alone when its owner PID is still alive (second instance, same dataDir)", async () => {
   // Regression for: a second server process starting against a shared
   // dataDir must not stomp on a first process's live, in-flight send just
-  // because it finds a "sending" record — that record's owner (this test
-  // process itself, via process.pid) is demonstrably alive.
+  // because it finds a "sending" record — that record's owner (another
+  // process: the test runner's parent) is demonstrably alive.
   await withTempDir(async (dataDir) => {
     await mkdir(dataDir, { recursive: true });
     const liveId = "live-owner-item-1";
@@ -303,7 +303,7 @@ test("startup recovery leaves a 'sending' record alone when its owner PID is sti
             createdAt: new Date(Date.now() - 5_000).toISOString(),
             sendAt: new Date(Date.now() - 1_000).toISOString(),
             status: "sending",
-            ownerPid: process.pid,
+            ownerPid: process.ppid,
             claimedAt: new Date(Date.now() - 5_000).toISOString(),
             payload,
           },

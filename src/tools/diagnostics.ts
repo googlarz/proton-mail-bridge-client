@@ -1,4 +1,5 @@
 import { detectDriveMcp } from "../utils/drive-mcp-detect.js";
+import { describeDownloadFolder } from "./download-folder.js";
 import { PACKAGE_VERSION } from "../package-info.js";
 import { paginateRecentRecords } from "./merge.js";
 import { parseBooleanEnv } from "../config-env.js";
@@ -318,6 +319,7 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
         version: PACKAGE_VERSION,
         entrypoint: fileURLToPath(import.meta.url),
         runtime: sanitizeRuntimeConfig(config.runtime),
+        downloadFolder: await describeDownloadFolder(config),
         smtp: {
           ok: smtpStatus.status === "fulfilled",
           enabled: includeSmtp,
@@ -479,7 +481,11 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
       // not add an Archive entry to get_index_status's syncCheckpoints.
       // When the caller supplies any of these, run a one-off sync with
       // their actual parameters instead.
-      if (folder !== undefined || full !== undefined || limitPerFolder !== undefined || includeAttachmentText !== undefined) {
+      // A time budget is an override too, and with automatic sync off runNow() would not sync at all.
+      if (
+        folder !== undefined || full !== undefined || limitPerFolder !== undefined || includeAttachmentText !== undefined ||
+        args.timeBudgetSeconds !== undefined || !target.backgroundSyncService.getStatus().enabled
+      ) {
         // Commit each folder to the index as soon as it is fetched (rather than one
         // recordSnapshot after ALL folders), and stop starting new folders once the time
         // budget is spent. Before this, a full sync over many folders that hit the
@@ -488,6 +494,8 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
         // 60s MCP client timeouts; a single folder in flight still runs to completion.
         const budgetMs = normalizeLimit(args.timeBudgetSeconds, 45, 1, 300) * 1000;
         const startedAtMs = Date.now();
+        // Taken before the fetch: clear_index during it discards everything this call would commit.
+        const generation = target.localIndexService.getGeneration?.();
         const snapshot = await target.imapService.collectEmailsForIndex({
           folder,
           full,
@@ -501,6 +509,7 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
               emails: batch.emails,
               syncedAt: batch.checkpoint.lastSyncAt ?? new Date().toISOString(),
               folderStats: [batch.checkpoint],
+              generation,
             });
           },
         });
@@ -512,6 +521,7 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
           emails: [],
           syncedAt: snapshot.syncedAt,
           folderStats: [],
+          generation,
         });
         return createTextResult({
           checkedAt: new Date().toISOString(),
@@ -551,7 +561,7 @@ export async function handleDiagnosticTool(name: string, args: Record<string, un
         });
       }
 
-      const syncStatus = await target.backgroundSyncService.runNow("sync_emails");
+      const syncStatus = await target.backgroundSyncService.runNow("manual");
       const indexStatus = await target.localIndexService.getStatus();
       return createTextResult({
         checkedAt: new Date().toISOString(),

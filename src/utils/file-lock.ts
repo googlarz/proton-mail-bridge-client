@@ -100,6 +100,14 @@ export function isProcessAlive(pid: number): boolean | undefined {
   }
 }
 
+const PROCESS_STARTED_AT = Date.now() - process.uptime() * 1000;
+
+// Our own PID on something written before this process started: an earlier run had the same PID (in a container
+// the server is PID 1 every time), so the liveness probe would find "it" alive for ever.
+export function isFromEarlierRun(pid: number, writtenAtMs: number): boolean {
+  return pid === process.pid && writtenAtMs < PROCESS_STARTED_AT;
+}
+
 async function isStale(lockPath: string, maxHeldMs: number): Promise<boolean> {
   try {
     const info = await stat(lockPath);
@@ -119,6 +127,7 @@ async function isStale(lockPath: string, maxHeldMs: number): Promise<boolean> {
     const pidMatch = content?.match(/^(\d+)-/);
     if (pidMatch) {
       const pid = Number(pidMatch[1]);
+      if (isFromEarlierRun(pid, info.mtimeMs)) return true;
       const alive = isProcessAlive(pid);
       if (alive === false) {
         return true;

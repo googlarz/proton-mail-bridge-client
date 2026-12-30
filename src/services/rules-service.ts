@@ -92,6 +92,17 @@ export interface RuleLogEntry {
   error?: string;
 }
 
+/** A message a rule still owes work: an action failed, the day's forward limit was reached, or a run was full. */
+export interface DeferredChange {
+  key: string;
+  email: EmailSummary;
+  ruleIds: string[];
+  /** Failed tries so far; waiting for room or for the next day does not count. */
+  attempts: number;
+  since: string;
+  waiting?: "forward_limit";
+}
+
 interface RulesState {
   version: number;
   rules: MailRule[];
@@ -101,6 +112,7 @@ interface RulesState {
   handled: Record<string, string[]>;
   forwarded: DayCount;
   log: RuleLogEntry[];
+  deferred: DeferredChange[];
 }
 
 export const MAX_RULES = 50;
@@ -108,10 +120,12 @@ export const MAX_FORWARD_RECIPIENTS = 3;
 export const FORWARD_DAILY_LIMIT = 50;
 const HANDLED_LIMIT = 2000;
 const LOG_LIMIT = 300;
+const DEFERRED_LIMIT = 2000;
+const DEFERRED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_PROPOSALS = 20;
 
 function emptyState(): RulesState {
-  return { version: 1, rules: [], proposals: [], dismissed: [], handled: {}, forwarded: { date: "", count: 0 }, log: [] };
+  return { version: 1, rules: [], proposals: [], dismissed: [], handled: {}, forwarded: { date: "", count: 0 }, log: [], deferred: [] };
 }
 
 // ---- matching -------------------------------------------------------------------------------------------------
@@ -540,8 +554,18 @@ export class RulesService {
     return (await this.load()).handled;
   }
 
-  /** Record what was done: the messages each rule has handled, the forwards counted against the day, the log. */
-  async record(entries: RuleLogEntry[], handled: Array<{ ruleId: string; messageId: string }>, forwards: number, now = Date.now()): Promise<void> {
+  async deferredChanges(now = Date.now()): Promise<DeferredChange[]> {
+    return (await this.load()).deferred.filter((entry) => now - Date.parse(entry.since) < DEFERRED_TTL_MS);
+  }
+
+  /** Record what was done: the messages each rule has handled, the forwards counted against the day, the log, what is still owed. */
+  async record(
+    entries: RuleLogEntry[],
+    handled: Array<{ ruleId: string; messageId: string }>,
+    forwards: number,
+    now = Date.now(),
+    deferred: { keep?: DeferredChange[]; remove?: string[] } = {},
+  ): Promise<void> {
     await this.withLock(async () => {
       const state = await this.loadUnlocked();
       for (const { ruleId, messageId } of handled) {
@@ -551,6 +575,10 @@ export class RulesService {
       }
       state.forwarded = addToday(state.forwarded, forwards, now);
       state.log = [...state.log, ...entries].slice(-LOG_LIMIT);
+      const replaced = new Set([...(deferred.remove ?? []), ...(deferred.keep ?? []).map((entry) => entry.key)]);
+      state.deferred = [...state.deferred.filter((entry) => !replaced.has(entry.key)), ...(deferred.keep ?? [])]
+        .filter((entry) => now - Date.parse(entry.since) < DEFERRED_TTL_MS)
+        .slice(-DEFERRED_LIMIT);
       await this.save(state);
     });
   }
@@ -611,6 +639,7 @@ export class RulesService {
         handled: parsed.handled && typeof parsed.handled === "object" ? parsed.handled : {},
         forwarded: parsed.forwarded && typeof parsed.forwarded.date === "string" ? parsed.forwarded : { date: "", count: 0 },
         log: Array.isArray(parsed.log) ? parsed.log : [],
+        deferred: Array.isArray(parsed.deferred) ? parsed.deferred : [],
       };
     } catch (error) {
       if (isFileNotFound(error)) return emptyState();

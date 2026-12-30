@@ -471,6 +471,8 @@ export const normalizeFlag = (flag: unknown): string => {
 };
 export const addsDeletedFlag = (flags: unknown): boolean => Array.isArray(flags) && flags.some((flag) => normalizeFlag(flag) === "\\Deleted");
 
+const SWITCH_OFF_ARGS = new Set(["account", "enabled", "confirmed"]);
+
 /**
  * Whether this call is one the confirmation gate applies to after a high-risk message was read. A preview or a switch-off
  * passes, but only through an argument the tool really declares: an undeclared `dryRun` is ignored by the tool, and honouring
@@ -489,7 +491,9 @@ export function isGatedAction(name: string, args: Record<string, unknown>, decla
   if (FILE_ATTACHING_DRAFT_TOOLS.has(name)) return hasAttachmentPaths(args);
   if (!TAINT_GATED_TOOLS.has(name)) return false;
   if (declared.has("dryRun") && normalizeBoolean(args.dryRun, false)) return false;
-  if (declared.has("enabled") && optionalBoolean(args.enabled) === false) return false;
+  // For the automatic reply only a pure switch-off passes: the text that comes with one is stored and used once it is on. A
+  // rule saved switched off shows all it does when it is switched on.
+  if (declared.has("enabled") && optionalBoolean(args.enabled) === false && (name !== "set_autoresponder" || Object.keys(args).every((key) => SWITCH_OFF_ARGS.has(key)))) return false;
   if (declared.has("active") && optionalBoolean(args.active) === false) return false;
   return true;
 }
@@ -655,6 +659,8 @@ function visitNode(node: Node, depth: number, ctx: ScanContext, taint: MailTaint
   const text = fields.join(" ");
   let changed = false;
   let flagged = false;
+  // A listing that carries the verdict of the full read taints the session like the read itself did.
+  if (node.securityLevel === "high") taint.mark(id ?? UNIDENTIFIED, { level: "high", reasons: ["The message was assessed as high risk."] });
   if (text) {
     const hit = check(text, ctx, node, id);
     if (hit) {

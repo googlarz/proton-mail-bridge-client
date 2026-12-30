@@ -10,7 +10,7 @@ import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { assessMail } from "../utils/mail-security.js";
 import { assessSavedFile } from "../utils/payload-scan.js";
 import { formatEmailDetailOutput, extractUnsubscribeInfo } from "./compose.js";
-import { describeAccountFailure, accountSlugForTag, sortByDateDesc, paginateMergedAccountResults, trimThreadsToBudget, paginationFields, tagAccountIds, THREAD_LIST_RESPONSE_BUDGET_CHARS, mergeCountedEntries, mergeContactStats, mergeVolumeTrends } from "./merge.js";
+import { describeAccountFailure, accountSlugForTag, mergeInListOrder, sortByDateDesc, paginateMergedAccountResults, trimThreadsToBudget, paginationFields, tagAccountIds, THREAD_LIST_RESPONSE_BUDGET_CHARS, mergeCountedEntries, mergeContactStats, mergeVolumeTrends } from "./merge.js";
 import { emailSource, attachmentSource, threadSource } from "./resources.js";
 import { createTextResult } from "./results.js";
 import { optionalString, parseFieldsArg, requireString, parseStringListArg } from "./args.js";
@@ -76,6 +76,9 @@ async function rankSemantically(
   }
 }
 
+// The most a merged page may skip: what one account is asked for stays within what getEmails fetches at once.
+const MAX_MERGED_OFFSET = 10_000;
+
 export async function handleReadingTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
   const { config, accountManager, imapService, analyticsService, localIndexService, resolveAccountArg, resolveFolderTarget, selectedBundles, evaluateReminders, resolveAccountForEmailId, prefixedIdFor, slugForBundle, taint } = ctx;
   switch (name) {
@@ -95,21 +98,24 @@ export async function handleReadingTool(name: string, args: Record<string, unkno
         sortByUid: (args?.sortByUid === "asc" || args?.sortByUid === "desc" ? args.sortByUid : undefined) as "asc" | "desc" | undefined,
         includeSnippet: normalizeBoolean(args.includeSnippet, false),
       };
-      if (accountManager.all().length === 1) {
-        resolveAccountArg(args);
-        const result = await imapService.getEmails(getEmailsInput);
+      // One account is paged by the server itself; only a merge of several has to fetch every page before this one.
+      const single = accountManager.all().length === 1 ? accountManager.primary() : namedAccount;
+      if (single) {
+        const result = await single.imapService.getEmails(getEmailsInput);
+        const slug = accountSlugForTag(single, accountManager.primary().account.slug);
+        const emails = result.emails.map((email) => ({ ...email, id: withAccountPrefix(slug, email.id) }));
         return createTextResult(
           {
             ...result,
-            emails: projectFields(result.emails, parseFieldsArg(args.fields)),
-            returned: result.emails.length,
-            hasMore: result.emails.length === effectiveLimit,
+            emails: projectFields(emails, parseFieldsArg(args.fields)),
+            returned: emails.length,
+            hasMore: emails.length === effectiveLimit,
           },
           false,
-          result.emails.map(emailSource),
+          emails.map(emailSource),
         );
       }
-      const getEmailsBundles = namedAccount ? [namedAccount] : accountManager.all();
+      const getEmailsBundles = accountManager.all();
       // Merge strategy: an `offset` applied separately to each account's own page
       // BEFORE merging is wrong — e.g. offset=25,limit=25 (page 2) would skip each
       // account's own first 25 messages independently, then concatenate their
@@ -123,6 +129,9 @@ export async function handleReadingTool(name: string, args: Record<string, unkno
       // requested offset/limit to that merged superset instead of per account.
       const primarySlug = accountManager.primary().account.slug;
       const requestedOffset = getEmailsInput.offset ?? 0;
+      if (requestedOffset > MAX_MERGED_OFFSET) {
+        throw new McpError(ErrorCode.InvalidParams, `offset over ${MAX_MERGED_OFFSET} cannot be merged across accounts. Pass account to page one account.`);
+      }
       // +1 beyond what's strictly needed to fill the page: whether that extra
       // item actually comes back is what tells us hasMore, independent of any
       // filter (beforeUid etc.) or of how the raw mailbox total compares to the
@@ -158,10 +167,10 @@ export async function handleReadingTool(name: string, args: Record<string, unkno
           ? [{ account: getEmailsBundles[index].account.slug, error: describeAccountFailure(entry.reason) }]
           : [],
       );
-      const taggedEmails = perAccount.flatMap(({ bundle, result }) =>
+      const taggedLists = perAccount.map(({ bundle, result }) =>
         result.emails.map((email) => ({ ...email, id: withAccountPrefix(accountSlugForTag(bundle, primarySlug), email.id) })),
       );
-      const mergedAll = sortByDateDesc(taggedEmails, (email) => email.internalDate || email.date);
+      const mergedAll = mergeInListOrder(taggedLists, (email) => email.internalDate || email.date, getEmailsInput.sortByUid === "asc");
       const { page: merged, hasMore } = paginateMergedAccountResults(mergedAll, requestedOffset, effectiveLimit);
       const total = perAccount.reduce((sum, { result }) => sum + result.total, 0);
       return createTextResult(
@@ -371,7 +380,15 @@ export async function handleReadingTool(name: string, args: Record<string, unkno
         dateTo: optionalString(args, "dateTo"),
         limit: optionalInteger(args.limit, 1, 1000),
       };
-      const indexedAccount = resolveAccountArg(args);
+      let indexedAccount = resolveAccountArg(args);
+      // A thread id of another account carries its prefix (get_threads): that account is searched, for its own id.
+      const threadSlug = searchIndexedInput.threadId ? splitAccountPrefix(searchIndexedInput.threadId, accountManager.additionalSlugs()) : undefined;
+      if (threadSlug?.accountSlug) {
+        const owner = accountManager.bySlugOrPrimary(threadSlug.accountSlug);
+        if (indexedAccount && indexedAccount !== owner) throw new McpError(ErrorCode.InvalidParams, "threadId belongs to a different account than account names.");
+        indexedAccount = owner;
+        searchIndexedInput.threadId = threadSlug.rest;
+      }
       const requestedMode = optionalString(args, "mode");
       if (requestedMode !== undefined && !SEARCH_MODES.includes(requestedMode)) {
         throw new McpError(ErrorCode.InvalidParams, "mode must be lexical, semantic or hybrid.");

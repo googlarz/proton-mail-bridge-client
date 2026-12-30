@@ -236,7 +236,8 @@ test("batch saves keep the download-directory guards", async () => {
       assert.equal(result.isError, true, outputPath);
       assert.match(result.content[0].text, /escapes the allowed directory/);
     }
-    assert.deepEqual(await readdir(dir).catch(() => []), []);
+    // Only the refused calls' own audit record (and the account marker it comes with) is new.
+    assert.deepEqual((await readdir(dir).catch(() => [])).filter((name) => !/^(audit\.|account\.json$)/.test(name)), []);
   });
 });
 

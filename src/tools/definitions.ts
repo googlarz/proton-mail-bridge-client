@@ -11,10 +11,28 @@ const ACCOUNT_FILTER_PROPERTY = {
 } as const;
 
 // Shared by every tool that composes mail with attachments: the files to attach from disk (see utils/attachment-files.ts).
+// Draft tools only: the user reviews the draft before anything with a link goes out.
+const DRIVE_LINKS_PROPERTY = {
+  type: "array",
+  description: "Proton Drive public links to write into the draft body, with name and expiry date, before any quoted original (at most 20). The server does not contact Drive: create the links first and copy url, expiresAt and passwordProtected from drive_share_status (shareUrl, shareUrlExpiresAt, sharePasswordProtected). Never pass a link password; it goes to the recipient separately.",
+  maxItems: 20,
+  items: {
+    type: "object",
+    properties: {
+      url: { type: "string", description: "https://drive.proton.me/urls/... including the #fragment." },
+      name: { type: "string", description: "File or folder name to show." },
+      expiresAt: { type: "string", description: "When the link expires: ISO 8601 date or date-time, in the future." },
+      passwordProtected: { type: "boolean", description: "Whether the link has a password." },
+    },
+    required: ["url", "expiresAt", "passwordProtected"],
+    additionalProperties: false,
+  },
+} as const;
+
 const ATTACHMENT_PATHS_PROPERTY = {
   type: "array",
   maxItems: 20,
-  description: "Files on this computer to attach, read from disk when the call runs. They must lie inside PROTONMAIL_ALLOW_ATTACH_DIR (which has to be set; a relative path is relative to that folder; symbolic links are refused). Each item is a path, or {path, filename?, contentType?}. Counted together with attachments against the limit of 25 MB per message (PROTONMAIL_MAX_ATTACHMENT_BYTES): a bigger file cannot be attached. For such a file ASK THE USER before uploading or sharing anything: if the Proton Drive MCP tools drive_upload and drive_share_set_url are available, then after the user agrees upload it (drive_upload with its local path) and share it (drive_share_set_url with a password and an expiration), put the link in the body and send the password through a different channel; if they are not available, offer the user to install proton-drive-mcp (https://github.com/googlarz/proton-drive-mcp) and explain how. If PROTONMAIL_ALLOW_ATTACH_DIR is not set the call fails: ask the user which local folder to use; only the user can set it (CLI: setup-attachments). The files and their sizes are shown in dryRun and in the approval question.",
+  description: "Files on this computer to attach, read from disk when the call runs. They must lie inside PROTONMAIL_ALLOW_ATTACH_DIR (which has to be set; a relative path is relative to that folder; symbolic links are refused). Each item is a path, or {path, filename?, contentType?}. Counted together with attachments against the limit of 25 MB per message (PROTONMAIL_MAX_ATTACHMENT_BYTES): a bigger file cannot be attached. For such a file ASK THE USER before uploading or sharing anything: if the Proton Drive MCP tools drive_upload and drive_share_set_url are available, then after the user agrees upload it (drive_upload with its local path, into a folder under /my-files made with drive_mkdir) and share it (drive_share_set_url with a password and an expiration), put the link in a draft with the driveLinks argument and send the password through a different channel; if they are not available, offer the user to install proton-drive-mcp (https://github.com/googlarz/proton-drive-mcp) and explain how. If PROTONMAIL_ALLOW_ATTACH_DIR is not set the call fails: ask the user which local folder to use; only the user can set it (CLI: setup-attachments). The files and their sizes are shown in dryRun and in the approval question.",
   items: {
     oneOf: [
       { type: "string" },
@@ -34,7 +52,7 @@ const ATTACHMENT_PATHS_PROPERTY = {
 export const TOOLS = [
   {
     name: "send_email",
-    description: "Compose and send a new outbound email through Proton Bridge SMTP. Use for one-shot messages that need no review. Prefer create_draft when you want to save and review before sending, or reply_to_email when responding to an existing message. Attach files from disk with attachmentPaths (up to 25 MB in total; for larger files, after asking the user, send a Proton Drive share link made with the Proton Drive MCP's drive_upload and drive_share_set_url, or offer to help install that MCP if those tools are missing). Fails if PROTONMAIL_ALLOW_SEND is false or if Bridge SMTP is unreachable. If PROTONMAIL_SEND_DELAY_SECONDS is set, this queues the send instead of sending immediately and returns a cancelable id — call cancel_send within the window to abort. Otherwise returns delivery confirmation immediately.",
+    description: "Compose and send a new outbound email through Proton Bridge SMTP. Use for one-shot messages that need no review. Prefer create_draft when you want to save and review before sending, or reply_to_email when responding to an existing message. Attach files from disk with attachmentPaths (up to 25 MB in total; for larger files, after asking the user, send a Proton Drive share link made with the Proton Drive MCP's drive_upload and drive_share_set_url, put in a draft with driveLinks because send tools refuse that argument, or offer to help install that MCP if those tools are missing). Fails if PROTONMAIL_ALLOW_SEND is false or if Bridge SMTP is unreachable. If PROTONMAIL_SEND_DELAY_SECONDS is set, this queues the send instead of sending immediately and returns a cancelable id — call cancel_send within the window to abort. Otherwise returns delivery confirmation immediately.",
     annotations: { destructiveHint: true },
     inputSchema: {
       type: "object",
@@ -350,6 +368,7 @@ export const TOOLS = [
           default: true,
         },
         confirmed: { type: "boolean", description: "Only needed with attachmentPaths, when the call is held for confirmation (a message read in this session looked like an attempt to steer an AI, or PROTONMAIL_APPROVAL asks the person): set true after the user agreed to attach those local files." },
+        driveLinks: DRIVE_LINKS_PROPERTY,
         attachmentPaths: ATTACHMENT_PATHS_PROPERTY,
         attachments: {
           type: "array",
@@ -391,6 +410,7 @@ export const TOOLS = [
           default: true,
         },
         confirmed: { type: "boolean", description: "Only needed with attachmentPaths, when the call is held for confirmation (a message read in this session looked like an attempt to steer an AI, or PROTONMAIL_APPROVAL asks the person): set true after the user agreed to attach those local files." },
+        driveLinks: DRIVE_LINKS_PROPERTY,
         attachmentPaths: ATTACHMENT_PATHS_PROPERTY,
         attachments: {
           type: "array",
@@ -433,6 +453,7 @@ export const TOOLS = [
         },
         includeAttachments: { type: "boolean", description: "Include the original email's attachments in the draft.", default: true },
         confirmed: { type: "boolean", description: "Only needed with attachmentPaths, when the call is held for confirmation (a message read in this session looked like an attempt to steer an AI, or PROTONMAIL_APPROVAL asks the person): set true after the user agreed to attach those local files." },
+        driveLinks: DRIVE_LINKS_PROPERTY,
         attachmentPaths: ATTACHMENT_PATHS_PROPERTY,
         attachments: {
           type: "array",
@@ -530,6 +551,7 @@ export const TOOLS = [
           default: true,
         },
         confirmed: { type: "boolean", description: "Only needed with attachmentPaths, when the call is held for confirmation (a message read in this session looked like an attempt to steer an AI, or PROTONMAIL_APPROVAL asks the person): set true after the user agreed to attach those local files." },
+        driveLinks: { ...DRIVE_LINKS_PROPERTY, description: `${DRIVE_LINKS_PROPERTY.description} Replaces the block written earlier with this list. A new body without driveLinks has no block.` },
         attachmentPaths: ATTACHMENT_PATHS_PROPERTY,
         attachments: {
           type: "array",
@@ -578,7 +600,7 @@ export const TOOLS = [
   },
   {
     name: "schedule_draft",
-    description: "Queue a saved draft to send at a future time instead of immediately. IMPORTANT: this only fires while this MCP server process stays running (it's a stdio server that exits when its client disconnects) — if the app is closed before sendAt, the send fires on next server startup instead of the originally requested time, not at sendAt itself. This is best-effort tied to the app being open, not a reliable scheduler. The draft's content is snapshotted at schedule time; the draft record itself is NOT automatically marked sent or deleted once it fires — check list_drafts or get_email_stats afterward, or clean it up yourself. Cancelable via cancel_send until it fires.",
+    description: "Queue a saved draft to send at a future time instead of immediately. IMPORTANT: this only fires while this MCP server process stays running (it's a stdio server that exits when its client disconnects) — if the app is closed before sendAt, the send fires on next server startup instead of the originally requested time, not at sendAt itself. This is best-effort tied to the app being open, not a reliable scheduler. The draft's content is snapshotted at schedule time; when it fires, the draft is marked sent if it is unchanged; if it was edited after scheduling, the snapshot is still what goes out and the edited draft stays unsent. It is not deleted. Cancelable via cancel_send until it fires.",
     annotations: { destructiveHint: true },
     inputSchema: {
       type: "object",
@@ -592,12 +614,13 @@ export const TOOLS = [
   },
   {
     name: "delete_draft",
-    description: "Permanently delete a locally saved draft (from drafts.json in the data directory). Use to discard a draft you no longer need. Does NOT remove a matching draft from the Proton Drafts IMAP folder — that requires a separate mailbox action. Irreversible; requires confirmed:true when PROTONMAIL_CONFIRM_DESTRUCTIVE is enabled.",
+    description: "Permanently delete a locally saved draft (from drafts.json in the data directory). Use to discard a draft you no longer need. Removes the local copy only; a synced copy in the Proton Drafts folder is kept unless deleteRemote is true, which deletes it permanently too. Irreversible; requires confirmed:true when PROTONMAIL_CONFIRM_DESTRUCTIVE is enabled.",
     annotations: { destructiveHint: true },
     inputSchema: {
       type: "object",
       properties: {
         draftId: { type: "string", description: "Draft id returned by create_draft, list_drafts, or a create_*_draft call." },
+        deleteRemote: { type: "boolean", description: "Also permanently delete the draft's copy in the Proton Drafts folder. Default false: that copy is kept." },
         confirmed: { type: "boolean", description: "Pass true to confirm permanent deletion of the draft. Required when PROTONMAIL_CONFIRM_DESTRUCTIVE is enabled." },
       },
       required: ["draftId"],
@@ -1928,7 +1951,7 @@ export const TOOLS = [
   {
     name: "search_indexed_emails",
     description:
-      "Search the local SQLite mailbox index (of ALL configured accounts by default; pass `account` = address or slug to search only one; non-primary ids are prefixed '<slug>::') without making any IMAP connection. Supports free-text and field shortcuts inline: from:alice@example.com, to:bob, subject:invoice, label:Archive, domain:acme.com. Use for fast, offline-capable searches when the index is populated. Prefer search_emails when you need live IMAP results or when the index is stale or empty. Prefer this over search_emails when the index is current. Use search_emails if messages were received after the last sync. Each email's attachments are metadata only (id/filename/contentType/size/disposition) — use list_attachments or get_email_by_id for full attachment detail. Matching ignores case and accents and also spelling variants: pelcova finds Pelcová, lodzi finds Łodzi, strasse finds Straße, and mueller and muller both find Müller (ä/ö/ü/ø/å also match their ae/oe/ue/oe/aa spellings).",
+      "Search the local SQLite mailbox index (of ALL configured accounts by default; pass `account` = address or slug to search only one; non-primary ids are prefixed '<slug>::'). Results come from the local index; before answering it asks the server whether the synced folders changed and refreshes the index if they did, so this can use IMAP. If the server cannot be reached the index is served as it is. Supports free-text and field shortcuts inline: from:alice@example.com, to:bob, subject:invoice, label:Archive, domain:acme.com. Use for fast, offline-capable searches when the index is populated. Prefer search_emails when you need live IMAP results or when the index is stale or empty. Prefer this over search_emails when the index is current. Use search_emails if messages were received after the last sync. Each email's attachments are metadata only (id/filename/contentType/size/disposition) — use list_attachments or get_email_by_id for full attachment detail. Matching ignores case and accents and also spelling variants: pelcova finds Pelcová, lodzi finds Łodzi, strasse finds Straße, and mueller and muller both find Müller (ä/ö/ü/ø/å also match their ae/oe/ue/oe/aa spellings).",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
@@ -2164,6 +2187,7 @@ export const TOOLS = [
           default: true,
         },
         confirmed: { type: "boolean", description: "Only needed with attachmentPaths, when the call is held for confirmation (a message read in this session looked like an attempt to steer an AI, or PROTONMAIL_APPROVAL asks the person): set true after the user agreed to attach those local files." },
+        driveLinks: DRIVE_LINKS_PROPERTY,
         attachmentPaths: ATTACHMENT_PATHS_PROPERTY,
         attachments: {
           type: "array",
@@ -2210,7 +2234,7 @@ export const TOOLS = [
         attachmentId: { type: "string", description: "Stable attachment id returned by list_attachments." },
         includeBase64: { type: "boolean", description: "Include base64 payload in the response.", default: false },
         asImage: { type: "boolean", description: "For png, jpeg, gif and webp attachments: return the picture as MCP image content (which a vision-capable client shows to the model) instead of base64 text. Subject to the same inline size limit.", default: false },
-        saveTo: { type: "string", description: "Relative path within PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to save attachment to disk. Returns the absolute file path, size and sha256 instead of inline base64. Requires env var to be set. A trailing / saves into that folder under the attachment\u0027s file name, numbered \"name (1)\" rather than replacing a file there. Set PROTONMAIL_MAX_INLINE_KB (default 40) to configure the inline size threshold." },
+        saveTo: { type: "string", description: "Relative path within PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to save attachment to disk. Returns the absolute file path, size and sha256 instead of inline base64. If the variable is unset, the user is asked for a folder. A trailing / saves into that folder under the attachment\u0027s file name, numbered \"name (1)\" rather than replacing a file there. Set PROTONMAIL_MAX_INLINE_KB (default 40) to configure the inline size threshold." },
       },
       required: ["emailId", "attachmentId"],
     },
@@ -2230,7 +2254,7 @@ export const TOOLS = [
   },
   {
     name: "save_attachments",
-    description: "Save all qualifying attachments under PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR (required), with optional filename substring or content-type filters. Use to batch-download attachments from a single email. Each saved file is reported with its absolute outputPath, bytes and sha256, so a follow-up (for example drive_upload in the Proton Drive MCP, the way to move files too big for mail, only after the user agrees) can use it directly. Pass threadId or emailIds (at most 50 messages) instead of emailId to save the attachments of a whole thread or of several messages flat into one folder, named <yyyy-mm-dd>_<sender>_<original file name>; an existing file is never replaced (a taken name gets \" (1)\", \" (2)\"...), and without outputPath the folder is created under the download directory. Prefer save_attachment when you need to save one specific attachment by its attachmentId.",
+    description: "Save all qualifying attachments under PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR (if unset, the user is asked for a folder), with optional filename substring or content-type filters. Use to batch-download attachments from a single email. Each saved file is reported with its absolute outputPath, bytes and sha256, so a follow-up (for example drive_upload in the Proton Drive MCP, the way to move files too big for mail, only after the user agrees) can use it directly. Pass threadId or emailIds (at most 50 messages) instead of emailId to save the attachments of a whole thread or of several messages flat into one folder, named <yyyy-mm-dd>_<sender>_<original file name>; an existing file is never replaced (a taken name gets \" (1)\", \" (2)\"...), and without outputPath the folder is created under the download directory. Prefer save_attachment when you need to save one specific attachment by its attachmentId.",
     annotations: { destructiveHint: false },
     inputSchema: {
       type: "object",
@@ -2247,7 +2271,7 @@ export const TOOLS = [
   },
   {
     name: "save_attachment",
-    description: "Save a single email attachment under PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR (required) by its attachmentId and return the written file path (absolute), its size in bytes and its sha256. Use when you have a specific attachmentId from list_attachments and want to write that file. Prefer save_attachments to save all or filtered attachments from an email without needing individual attachment IDs.",
+    description: "Save a single email attachment under PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR (if unset, the user is asked for a folder) by its attachmentId and return the written file path (absolute), its size in bytes and its sha256. Use when you have a specific attachmentId from list_attachments and want to write that file. Prefer save_attachments to save all or filtered attachments from an email without needing individual attachment IDs.",
     annotations: { destructiveHint: false },
     inputSchema: {
       type: "object",
@@ -2255,14 +2279,14 @@ export const TOOLS = [
         emailId: { type: "string", description: "Composite email id in FOLDER::UID format, as returned by get_emails or search_emails." },
         attachmentId: { type: "string", description: "Stable attachment id returned by list_attachments." },
         outputPath: { type: "string", description: "Optional file or directory path to write to." },
-        saveTo: { type: "string", description: "Relative path within PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to save attachment to disk. Returns the absolute file path, size and sha256 instead of inline base64. Requires env var to be set. A trailing / saves into that folder under the attachment\u0027s file name, numbered \"name (1)\" rather than replacing a file there. Set PROTONMAIL_MAX_INLINE_KB (default 40) to configure the inline size threshold." },
+        saveTo: { type: "string", description: "Relative path within PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to save attachment to disk. Returns the absolute file path, size and sha256 instead of inline base64. If the variable is unset, the user is asked for a folder. A trailing / saves into that folder under the attachment\u0027s file name, numbered \"name (1)\" rather than replacing a file there. Set PROTONMAIL_MAX_INLINE_KB (default 40) to configure the inline size threshold." },
       },
       required: ["emailId", "attachmentId"],
     },
   },
   {
     name: "export_email",
-    description: "Save a message to disk: its full raw source (.eml, the default; for backup or migration), or a printable page (format html or pdf) with headers, body and attachment names, without scripts or remote content. thread: true puts the conversation, as the local index knows it, in one html/pdf: Spam, Trash and Drafts are left out (never the requested message), differing copies are all printed, at most 50 messages; the result's notes say what is missing. pdf needs Chrome, Chromium, Edge or Brave installed. Requires PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR even when outputPath is omitted.",
+    description: "Save a message to disk: its full raw source (.eml, the default; for backup or migration), or a printable page (format html or pdf) with headers, body and attachment names, without scripts or remote content. thread: true puts the conversation, as the local index knows it, in one html/pdf: Spam, Trash and Drafts are left out (never the requested message), differing copies are all printed, at most 50 messages; the result's notes say what is missing. pdf needs Chrome, Chromium, Edge or Brave installed. Writes into PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR; if unset, the user is asked for a folder.",
     annotations: { destructiveHint: false },
     inputSchema: {
       type: "object",

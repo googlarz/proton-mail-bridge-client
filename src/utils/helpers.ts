@@ -1681,7 +1681,8 @@ export function projectFields<T extends { id: string }>(
   const keep = new Set(["id", ...fields]);
   return items.map(trimAttachmentsForListing).map((item) =>
     Object.fromEntries(
-      Object.entries(item).filter(([key]) => keep.has(key)),
+      // A high-risk verdict is never projected away: the session scan has to see it.
+      Object.entries(item).filter(([key, value]) => keep.has(key) || (key === "securityLevel" && value === "high")),
     ) as Partial<T>,
   );
 }

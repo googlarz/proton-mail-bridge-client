@@ -518,14 +518,20 @@ export class SMTPService {
   }
 }
 
+// Timers nodemailer runs only until the session is set up, so no message data can have gone out when one fires.
+const SETUP_TIMEOUTS = new Set(["CONNECT_TIMEOUT", "GREETING_TIMEOUT", "UPGRADE_TIMEOUT"]);
+
 // Whether a failed send may still have been delivered. An error that came back from the server as a rejection (a
 // response code), or before the message was handed over (login, recipients, connecting), means it was not. A timeout,
 // a dropped connection or a reset after the data command means nobody knows: sending again could deliver twice.
 export function sendOutcomeIsUnknown(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  const details = error as Error & { code?: string; command?: string; responseCode?: number };
+  const details = error as Error & { code?: string; command?: string; responseCode?: number; syscall?: string; timeoutType?: string };
   if (typeof details.responseCode === "number" && details.responseCode >= 400) return false;
   if (details.code === "EAUTH" || details.code === "EENVELOPE" || details.code === "EDNS") return false;
+  // nodemailer also reports a socket timeout or reset in the middle of DATA as command "CONN", so that alone proves
+  // nothing: only a failed connect() or a set-up timer does.
+  if (details.command === "CONN" && (details.syscall === "connect" || SETUP_TIMEOUTS.has(details.timeoutType ?? ""))) return false;
   if (error.message.startsWith("Timed out after")) return true;
   const afterData = typeof details.command === "string" && /^DATA/i.test(details.command);
   return afterData || /closed unexpectedly|socket|ETIMEDOUT|ECONNRESET|EPIPE|timed? ?out|reset/i.test(`${details.code ?? ""} ${error.message}`);

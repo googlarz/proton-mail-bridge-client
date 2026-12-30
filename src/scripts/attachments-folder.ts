@@ -57,8 +57,8 @@ export async function validateAttachmentsFolder(input: string, context: FolderCo
   return { path, created: true };
 }
 
-/** Folders worth suggesting: Mail and Shared inside a Proton Drive sync folder if one is found, and a dedicated plain folder. Never "Public". */
-export function suggestFolders(context: Pick<FolderContext, "home" | "platform" | "driveFolder">): string[] {
+/** The Proton Drive sync folders found on this computer. */
+export function protonDriveRoots(context: Pick<FolderContext, "home" | "platform">): string[] {
   const home = context.home ?? homedir();
   const platform = context.platform ?? process.platform;
   const roots: string[] = [join(home, "Proton Drive"), join(home, "ProtonDrive")];
@@ -69,8 +69,14 @@ export function suggestFolders(context: Pick<FolderContext, "home" | "platform" 
       // no CloudStorage folder
     }
   }
+  return roots.filter((candidate) => existsSync(candidate));
+}
+
+/** Folders worth suggesting: Mail and Shared inside a Proton Drive sync folder if one is found, and a dedicated plain folder. Never "Public". */
+export function suggestFolders(context: Pick<FolderContext, "home" | "platform" | "driveFolder">): string[] {
+  const home = context.home ?? homedir();
   const suggestions: string[] = [];
-  for (const root of roots.filter((candidate) => existsSync(candidate))) {
+  for (const root of protonDriveRoots(context)) {
     suggestions.push(join(root, context.driveFolder ?? DEFAULT_DRIVE_FOLDER), join(root, "Shared"));
   }
   suggestions.push(join(home, "Mail attachments"));

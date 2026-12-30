@@ -315,3 +315,15 @@ test("setup-attachments reads PROTONMAIL_DRIVE_FOLDER like the server: placehold
     assert.ok(suggestFolders({ home, platform: "linux", driveFolder: driveFolderOrDefault("../x") }).includes(join(home, "Proton Drive", "Mail")));
   } finally { await cleanup(); }
 });
+
+test("server start holds PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR to the same rules", async () => {
+  const { home, data, cleanup } = await bare();
+  try {
+    const base = { PROTONMAIL_USERNAME: "a@example.com", PROTONMAIL_PASSWORD: "x", PROTONMAIL_DATA_DIR: data, PROTONMAIL_ALLOW_ATTACH_DIR: undefined };
+    const start = (dir) => withEnv({ ...base, PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR: dir }, () => buildConfigFromEnv());
+    for (const dir of ["relative/dir", homedir(), dirname(homedir()), "/", join(homedir(), ".ssh"), join(homedir(), ".config", "x")]) {
+      await assert.rejects(start(dir), /PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR/, dir);
+    }
+    for (const dir of [join(home, "Incoming"), join(data, "attachments")]) assert.equal((await start(dir)).runtime.allowFileDownloadDir, dir);
+  } finally { await cleanup(); }
+});

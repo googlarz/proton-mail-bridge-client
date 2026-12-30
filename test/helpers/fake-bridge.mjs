@@ -59,6 +59,12 @@ function envelope(message) {
   return `(${quote(message.internalDate.toUTCString())} ${quote(message.subject)} ${address(message.from)} ${address(message.from)} ${address(message.from)} ((NIL NIL ${quote(to[0])} ${quote(to[1])})) NIL NIL NIL ${quote(message.messageId)})`;
 }
 
+// A server never hands a UID out twice, so UIDNEXT stays when the newest message is deleted.
+function uidNext(folder, maxUid) {
+  folder.uidNext = Math.max(folder.uidNext ?? 1, maxUid + 1);
+  return folder.uidNext;
+}
+
 function parseSet(set, maxUid) {
   const ranges = set.split(",").map((part) => {
     const [a, b = a] = part.split(":");
@@ -133,6 +139,8 @@ export async function startFakeBridge(options) {
 
     const run = (tag, command, rest) => {
       state.commands.push(`${command} ${rest}`.trim());
+      // A command Bridge takes and never answers.
+      if (options.stall?.(`${command} ${rest}`)) return undefined;
       switch (command) {
         case "CAPABILITY":
           return write(`* CAPABILITY ${capability()}\r\n${tag} OK CAPABILITY completed\r\n`);
@@ -188,7 +196,7 @@ export async function startFakeBridge(options) {
           if (!f) return write(`${tag} NO [NONEXISTENT] Mailbox does not exist\r\n`);
           const messages = sorted(name);
           const maxUid = messages.at(-1)?.uid ?? 0;
-          return write(`* STATUS ${quote(name)} (MESSAGES ${messages.length} UIDNEXT ${maxUid + 1} UIDVALIDITY ${f.uidValidity ?? 1} UNSEEN ${messages.filter((m) => !m.flags.has("\\Seen")).length})\r\n${tag} OK STATUS completed\r\n`);
+          return write(`* STATUS ${quote(name)} (MESSAGES ${messages.length} UIDNEXT ${uidNext(f, maxUid)} UIDVALIDITY ${f.uidValidity ?? 1} UNSEEN ${messages.filter((m) => !m.flags.has("\\Seen")).length})\r\n${tag} OK STATUS completed\r\n`);
         }
         case "SELECT":
         case "EXAMINE": {
@@ -199,7 +207,7 @@ export async function startFakeBridge(options) {
           const messages = sorted(name);
           const maxUid = messages.at(-1)?.uid ?? 0;
           return write(
-            `* ${messages.length} EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)\r\n* OK [PERMANENTFLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft \\*)] \r\n* OK [UIDVALIDITY ${f.uidValidity ?? 1}] \r\n* OK [UIDNEXT ${maxUid + 1}] \r\n${tag} OK [${command === "EXAMINE" ? "READ-ONLY" : "READ-WRITE"}] ${command} completed\r\n`,
+            `* ${messages.length} EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)\r\n* OK [PERMANENTFLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft \\*)] \r\n* OK [UIDVALIDITY ${f.uidValidity ?? 1}] \r\n* OK [UIDNEXT ${uidNext(f, maxUid)}] \r\n${tag} OK [${command === "EXAMINE" ? "READ-ONLY" : "READ-WRITE"}] ${command} completed\r\n`,
           );
         }
         case "CLOSE":

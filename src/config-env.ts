@@ -451,6 +451,12 @@ export function buildConfigFromEnv(): ProtonMailConfig {
     const problem = attachFolderProblem(allowAttachDir, { dataDirs: [dataDir], claudeConfigFiles: process.env.CLAUDE_DESKTOP_CONFIG_PATH?.trim() ? [process.env.CLAUDE_DESKTOP_CONFIG_PATH.trim()] : [] });
     if (problem) throw new Error(`PROTONMAIL_ALLOW_ATTACH_DIR ${allowAttachDir} ${problem} Choose a dedicated folder (proton-mail-bridge-client setup-attachments does this for you).`);
   }
+  // Saving may replace a file that is named, so the download folder is held to the same rules. The data directory is left to
+  // the write itself, which refuses it and allows its attachments folder.
+  if (allowFileDownloadDir) {
+    const problem = attachFolderProblem(allowFileDownloadDir, { use: "save", dataDirs: [], claudeConfigFiles: process.env.CLAUDE_DESKTOP_CONFIG_PATH?.trim() ? [process.env.CLAUDE_DESKTOP_CONFIG_PATH.trim()] : [] });
+    if (problem) throw new Error(`PROTONMAIL_ALLOW_FILE_DOWNLOAD_DIR ${allowFileDownloadDir} ${problem} Choose a dedicated folder for received files.`);
+  }
   const embeddings = parseEmbeddingsEnv();
 
   logger.setDebugMode(debug);

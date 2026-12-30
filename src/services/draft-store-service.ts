@@ -18,6 +18,7 @@ import { writeFileAtomic } from "../utils/atomic-write.js";
 import { isFileNotFound, setAsideCorruptStore } from "../utils/corrupt-store.js";
 import { logger, type Logger } from "../utils/logger.js";
 import { ownRecord } from "../utils/own-record.js";
+import { placeDriveLinks, type DriveLink } from "../utils/drive-links.js";
 
 interface DraftStoreFile {
   version: number;
@@ -198,6 +199,8 @@ export class DraftStoreService {
       attachmentAdditions?: DraftRecord["attachments"];
       attachments?: DraftRecord["attachments"];
       notes?: string;
+      // Written into the body after the edits above, replacing an earlier block (see placeDriveLinks).
+      driveLinks?: DriveLink[];
     },
   ): Promise<DraftRecord> {
     return this.withLock(async () => {
@@ -222,6 +225,8 @@ export class DraftStoreService {
       }
 
       const updatedAt = new Date().toISOString();
+      const edited = patch.bodyEdits ? applyBodyEdits(existing.body, patch.bodyEdits).body : patch.body ?? existing.body;
+      const isHtml = typeof patch.isHtml === "boolean" ? patch.isHtml : existing.isHtml;
       const nextDraft: DraftRecord = {
         ...existing,
         updatedAt,
@@ -229,8 +234,8 @@ export class DraftStoreService {
         cc: patch.cc ? [...patch.cc] : existing.cc,
         bcc: patch.bcc ? [...patch.bcc] : existing.bcc,
         subject: patch.subject ?? existing.subject,
-        body: patch.bodyEdits ? applyBodyEdits(existing.body, patch.bodyEdits).body : patch.body ?? existing.body,
-        isHtml: typeof patch.isHtml === "boolean" ? patch.isHtml : existing.isHtml,
+        body: placeDriveLinks(edited, patch.driveLinks ?? [], { isHtml, mode: existing.mode }),
+        isHtml,
         priority: patch.priority ?? existing.priority,
         replyTo: patch.replyTo ?? existing.replyTo,
         from: patch.from ?? existing.from,
@@ -288,32 +293,61 @@ export class DraftStoreService {
   // send_draft, an already-completed send, or a scheduled send that already
   // fired via DeliveryQueueService.checkDue() — sees a non-"draft" status
   // and is rejected before ever reaching SMTP.
-  async claimForSending(id: string, expectedDraft?: DraftRecord): Promise<DraftRecord> {
+  // beforeClaim runs under the store lock, after the draft was found sendable; it throws to refuse the claim.
+  async claimForSending(id: string, expectedDraft?: DraftRecord, beforeClaim?: () => Promise<void>): Promise<DraftRecord> {
     return this.withLock(async () => {
       const store = await this.loadUnlocked();
-      const existing = ownRecord(store.drafts, id);
-      if (!existing) {
-        throw new Error(`Draft not found for id ${id}`);
-      }
-      if (existing.status !== "draft") {
-        throw new Error(`Draft ${id} is not sendable (status: ${existing.status})`);
-      }
-
-      if (expectedDraft && !isDeepStrictEqual(existing, expectedDraft)) {
-        throw new Error(`Draft ${id} changed before sending. Review it again.`);
-      }
-      const updatedAt = new Date().toISOString();
-      const nextDraft: DraftRecord = {
-        ...existing,
-        status: "sending",
-        updatedAt,
-      };
-
-      store.updatedAt = updatedAt;
-      store.drafts[id] = nextDraft;
-      await this.save(store);
-      return nextDraft;
+      const existing = this.sendableDraft(store, id, expectedDraft);
+      await beforeClaim?.();
+      return this.saveSending(store, existing);
     });
+  }
+
+  // For a scheduled send of an earlier snapshot: claims the draft only while it still is that message. A draft edited
+  // since is left alone (undefined), so that sending the snapshot never marks unsent text as sent.
+  async claimForScheduledSend(id: string, isSnapshot: (draft: DraftRecord) => boolean): Promise<DraftRecord | undefined> {
+    return this.withLock(async () => {
+      const store = await this.loadUnlocked();
+      const existing = this.sendableDraft(store, id);
+      return isSnapshot(existing) ? this.saveSending(store, existing) : undefined;
+    });
+  }
+
+  // Runs fn while the draft is unclaimed and unchanged, so no send or edit can slip between the check and what fn
+  // writes (a scheduled send). fn must not call back into this store: the lock is not reentrant.
+  async whileSendable<T>(id: string, expectedDraft: DraftRecord, fn: () => Promise<T>): Promise<T> {
+    return this.withLock(async () => {
+      this.sendableDraft(await this.loadUnlocked(), id, expectedDraft);
+      return fn();
+    });
+  }
+
+  private sendableDraft(store: DraftStoreFile, id: string, expectedDraft?: DraftRecord): DraftRecord {
+    const existing = ownRecord(store.drafts, id);
+    if (!existing) {
+      throw new Error(`Draft not found for id ${id}`);
+    }
+    if (existing.status !== "draft") {
+      throw new Error(`Draft ${id} is not sendable (status: ${existing.status})`);
+    }
+    if (expectedDraft && !isDeepStrictEqual(existing, expectedDraft)) {
+      throw new Error(`Draft ${id} changed before sending. Review it again.`);
+    }
+    return existing;
+  }
+
+  private async saveSending(store: DraftStoreFile, existing: DraftRecord): Promise<DraftRecord> {
+    const updatedAt = new Date().toISOString();
+    const nextDraft: DraftRecord = {
+      ...existing,
+      status: "sending",
+      updatedAt,
+    };
+
+    store.updatedAt = updatedAt;
+    store.drafts[existing.id] = nextDraft;
+    await this.save(store);
+    return nextDraft;
   }
 
   // Reverts a failed send's claim back to "draft" so the draft can be
@@ -412,11 +446,17 @@ export class DraftStoreService {
     });
   }
 
-  async deleteDraft(id: string): Promise<{ id: string; removed: boolean }> {
+  // With expectedDraft, only that revision is removed: an edit saved since the caller read it survives.
+  async deleteDraft(id: string, expectedDraft?: DraftRecord): Promise<{ id: string; removed: boolean }> {
     return this.withLock(async () => {
       const store = await this.loadUnlocked();
-      if (!ownRecord(store.drafts, id)) {
+      const existing = ownRecord(store.drafts, id);
+      if (!existing) {
         return { id, removed: false };
+      }
+      // draftMessageId is left out: a record stored without one gets a new value on every load.
+      if (expectedDraft && !isDeepStrictEqual({ ...existing, draftMessageId: "" }, { ...expectedDraft, draftMessageId: "" })) {
+        throw new Error(`Draft ${id} changed before it could be deleted. Nothing was removed; review it again.`);
       }
 
       delete store.drafts[id];
