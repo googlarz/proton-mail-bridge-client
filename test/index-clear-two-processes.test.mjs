@@ -3,7 +3,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
-import fsPromises, { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import fsPromises, { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,8 +37,41 @@ if (process.env.INDEX_CHILD_DIR) {
   });
   process.send({ ok: true });
 } else {
+  // What Windows answers when a file is open elsewhere, simulated so that it is checked on every system.
+  for (const [suffix, clears] of [["-wal", true], ["-shm", true], ["", false]]) {
+    test(`clear() when Windows reports mail-index.sqlite${suffix} busy ${clears ? "still removes the rest" : "fails"}`, async (t) => {
+      const dir = await mkdtemp(join(tmpdir(), "clear-busy-"));
+      const service = open(dir);
+      const original = fsPromises.rm;
+      t.after(async () => {
+        fsPromises.rm = original;
+        syncBuiltinESMExports();
+        await service.close();
+        await rm(dir, { recursive: true, force: true });
+      });
+      await put(service, "mail");
+      const embeddings = join(dir, "mail-embeddings.bin");
+      await writeFile(embeddings, "vectors");
+      fsPromises.rm = async (path, options) => {
+        if (String(path).endsWith(`.sqlite${suffix}`)) throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+        await original(path, options);
+      };
+      syncBuiltinESMExports();
+      if (clears) {
+        await service.clear();
+        assert.equal(existsSync(embeddings), false);
+      } else {
+        await assert.rejects(service.clear(), /EBUSY/);
+        assert.equal((await service.search({})).total, 1);
+      }
+    });
+  }
+
   for (const first of ["child", "parent"]) {
-    test(`a second process that opens the index in the middle of clear() loses nothing (${first} writes first)`, async (t) => {
+    // Windows cannot delete a database that another process has open, so clear() fails there with EBUSY before
+    // anything is removed (as it did in 2.25.4) and there is no "middle of clear()" for the child to open in.
+    const skip = process.platform === "win32" && "Windows refuses to delete a database another process has open";
+    test(`a second process that opens the index in the middle of clear() loses nothing (${first} writes first)`, { skip }, async (t) => {
       const dir = await mkdtemp(join(tmpdir(), "clear-two-processes-"));
       const parent = open(dir);
       const child = fork(fileURLToPath(import.meta.url), [], { env: { ...process.env, INDEX_CHILD_DIR: dir, NODE_TEST_CONTEXT: undefined } });

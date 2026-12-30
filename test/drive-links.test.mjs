@@ -117,10 +117,13 @@ test("expiry and passwordProtected are required, and no password is ever taken",
   for (const expiresAt of [undefined, "", "tomorrow", "March 5 2099", "2099-02-30", "2099-13-01", 4102444800000]) {
     assert.throws(() => parse({ expiresAt }), /expiresAt is required/, String(expiresAt));
   }
-  for (const expiresAt of ["2020-01-01", "2026-12-30T11:59:59Z", "2026-12-30T12:00:00Z", "2026-12-30"]) {
+  for (const expiresAt of ["2020-01-01", "2026-12-30T11:59:59Z", "2026-12-30T12:00:00Z"]) {
     assert.throws(() => parse({ expiresAt }), /must be in the future/, expiresAt);
   }
-  assert.equal(parse({ expiresAt: "2026-12-31" }).length, 1);
+  // A date without a time is a day of this computer: today has already begun, so only a later day is in the future.
+  const noon = new Date(2026, 11, 30, 12).getTime();
+  assert.throws(() => parseDriveLinks([link({ expiresAt: "2026-12-30" })], noon), /must be in the future/);
+  assert.equal(parseDriveLinks([link({ expiresAt: "2026-12-31" })], noon).length, 1);
   for (const passwordProtected of [undefined, "true", 1, null]) {
     assert.throws(() => parse({ passwordProtected }), /passwordProtected is required/);
   }

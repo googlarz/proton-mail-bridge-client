@@ -269,6 +269,12 @@ test("12: another process sharing the data directory stops serving cleared mail"
     const second = open();
     await commit(first, [mail(1)]);
     assert.equal((await second.search({})).total, 1);
+    // Windows cannot delete a database another process has open: clear() says so and nothing is removed, as in 2.25.4.
+    if (process.platform === "win32") {
+      await assert.rejects(first.clear(), /EBUSY/);
+      assert.equal((await second.search({})).total, 1);
+      return;
+    }
     await first.clear();
     assert.equal((await second.search({})).total, 0);
   });

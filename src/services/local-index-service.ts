@@ -1187,14 +1187,11 @@ export class LocalIndexService {
           await rm(path);
           removed = true;
         } catch (error) {
-          if (
-            !(
-              error &&
-              typeof error === "object" &&
-              "code" in error &&
-              (error as { code?: string }).code === "ENOENT"
-            )
-          ) {
+          const code = error && typeof error === "object" && "code" in error ? (error as { code?: string }).code : undefined;
+          // Windows refuses to delete an open file. The database goes first, so a busy -wal or -shm after it
+          // belongs to a new database another process has just opened, and holds no cleared mail.
+          const newSidecar = code === "EBUSY" && (path === `${this.dbPath}-wal` || path === `${this.dbPath}-shm`);
+          if (code !== "ENOENT" && !newSidecar) {
             throw error;
           }
         }
