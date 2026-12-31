@@ -57,6 +57,7 @@ Let Claude Desktop (or Cline, or any MCP client) work with your Proton Mail, wit
 - **Your approval, not the model's** — with `PROTONMAIL_APPROVAL`, sends and deletes need your answer through the client (MCP elicitation); a mail that tells the model to "pass confirmed" cannot give it. A mail firewall flags text that reads like an instruction to an AI
 - **Tamper-evident audit log** — tool calls that change something are hash-chained in `audit.log`; `verify_audit_log` detects edited, deleted or reordered entries (it is evidence, not a defence against someone with the same file access; see [Audit log](#audit-log-tamper-evident))
 - **Local only** — Proton Mail, Proton Bridge, this server, your AI client; no third-party relay, and the search index, drafts and audit log live in your data directory
+- **Works with Proton Drive** — with the companion [proton-drive-mcp](https://github.com/googlarz/proton-drive-mcp), one request moves attachments from mail into Drive, or sends a big file as a share link in a draft you review; see [Large files and Proton Drive](#large-files-and-proton-drive)
 - **Claude reads and manages your Proton Mail** — triage, reply, draft, archive, search, move, batch-act on threads, pull attachments (PDF text and pictures included), answer calendar invitations, all within the mode you chose
 - **Several addresses at once** — each Proton login (or each address Bridge exposes) is its own isolated account with its own index, drafts and settings
 - **Fast local search** — full-text search across your inbox from a local index that keeps its read state in step with the server
@@ -611,6 +612,23 @@ Output:
 ## Large files and Proton Drive
 
 Proton Mail caps the attachments of one message at **25 MB in total** (Proton's own limit; it is a constant here, `PROTONMAIL_MAX_ATTACHMENT_BYTES`, not something this server can check on Proton's side). Bigger files go as a **Proton Drive share link** made with the separate [proton-drive-mcp](https://github.com/googlarz/proton-drive-mcp). This server never calls that one: the assistant works with both, and you see each step.
+
+**Two servers, one conversation.** This server handles mail, [proton-drive-mcp](https://github.com/googlarz/proton-drive-mcp) handles Drive, and the assistant passes results from one to the other. Neither calls the other, so you see every step.
+
+You can ask, for example:
+
+- "Save all attachments from the thread with the accountant and put them in Drive under Mail."
+- "Send this 80 MB video to Anna." The file is too big to attach, so the assistant asks you first, uploads it, makes a link with an expiry date and prepares a draft for you to review.
+
+What fits together:
+
+| Drive returns | Mail uses it as |
+| --- | --- |
+| the public link from `drive_share_set_url` | `driveLinks[].url`, unchanged |
+| the link's expiry date | `driveLinks[].expiresAt` |
+| whether the link has a password | `driveLinks[].passwordProtected` |
+
+Checked end to end on 2026-12-31 (this server 2.26.0, proton-drive-mcp 1.15.1): upload, link with an expiry date, draft with `driveLinks` synced to Proton, then removal of the link and the draft. Nothing was sent. A password-protected link and the over-25 MB handoff were not part of that live check.
 
 **Receiving: mail attachments into Drive**
 
