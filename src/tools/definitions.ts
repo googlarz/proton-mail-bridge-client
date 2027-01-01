@@ -1920,7 +1920,7 @@ export const TOOLS = [
   },
   {
     name: "sync_emails",
-    description: "Incrementally sync email metadata from IMAP into the local SQLite index, using stored checkpoints to avoid re-fetching already-indexed messages. Use before calling search_indexed_emails or get_threads when the index may be stale. The default incremental sync only ever adds/updates recent messages — it never notices a message that was archived, trashed, or moved out of the synced folder by any client, so search/thread/digest tools can keep showing a message as still present indefinitely. Set full:true (per folder — sync each folder you want cleaned up) to also detect and prune those, in addition to fetching a larger sample. Prefer run_background_sync to trigger the scheduled sync cycle (also incremental-only by default; see PROTONMAIL_AUTO_SYNC_FULL).",
+    description: "Incrementally sync email metadata from IMAP into the local SQLite index, using stored checkpoints to avoid re-fetching already-indexed messages. Use before calling search_indexed_emails or get_threads when the index may be stale. The default incremental sync only ever adds/updates recent messages — it never notices a message that was archived, trashed, or moved out of the synced folder by another mail client (what this server changes itself is in the index at once), so search/thread/digest tools can keep showing a message as still present indefinitely. Set full:true (per folder — sync each folder you want cleaned up) to also detect and prune those, in addition to fetching a larger sample. Prefer run_background_sync to trigger the scheduled sync cycle (also incremental-only by default; see PROTONMAIL_AUTO_SYNC_FULL).",
     annotations: { destructiveHint: false },
     inputSchema: {
       type: "object",
@@ -1932,7 +1932,7 @@ export const TOOLS = [
           description: "Wall-clock budget for a per-call sync (default 45, max 300). Each folder is committed to the index as soon as it is fetched; when the budget is reached no further folder is started and the response reports complete:false with remainingFolders. Call again to continue (least-recently-synced folders go first).",
           default: 45,
         },
-        full: { type: "boolean", description: "Fetch a larger per-folder sample, and detect/prune messages no longer present in this folder (moved, archived, trashed, or deleted by any client) that the default incremental sync would otherwise leave stale in the index forever.", default: false },
+        full: { type: "boolean", description: "Fetch a larger per-folder sample, and detect/prune messages no longer present in this folder (moved, archived, trashed, or deleted by another mail client) that the default incremental sync would otherwise leave stale in the index forever.", default: false },
         limitPerFolder: { type: "number", description: "Override the per-folder fetch limit." },
         includeAttachmentText: {
           type: "boolean",

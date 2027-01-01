@@ -4,6 +4,10 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **What the server itself changed stayed wrong in the local index until a later sync.** A message marked read, starred, moved or deleted through a tool kept its old state in `get_inbox_digest`, `get_threads` and `search_indexed_emails`, and the id of a moved message no longer opened. The index now takes over these changes as soon as the IMAP server has confirmed them, without another sync. A message moved to a folder that was never synced leaves the index. Label changes, and copies of the message in All Mail or a label folder, still wait for a sync of that folder.
+
 ## [2.26.0] — 2026-12-30
 
 ### Added

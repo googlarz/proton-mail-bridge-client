@@ -151,7 +151,7 @@ export async function maybeRefreshLocalIndex(
 // lazy way via maybeRefreshLocalIndex) is a single fast SQL query regardless
 // of folder count. Trade-off: results now reflect the last sync, not live
 // IMAP state — same staleness characteristics as every other local-index tool
-// (see sync_emails' own description for why that can lag behind trash/move).
+// (see sync_emails' own description for why that can lag behind other mail clients).
 export async function getAnalyticsSampleFromIndex(
   imapService: SimpleIMAPService,
   localIndexService: LocalIndexService,

@@ -529,6 +529,17 @@ export interface SyncEmailsInput {
   onFolderCollected?: (batch: { folder: string; checkpoint: MailboxSyncCheckpoint; emails: EmailSummary[] }) => Promise<void>;
 }
 
+// What this server changed in one folder, as the IMAP server confirmed it. Handed from the IMAP service to the local index.
+export interface MailboxChange {
+  folder: string;
+  uidValidity?: string;
+  // The flags these messages have now.
+  flags?: Array<{ uid: number; flags: string[] }>;
+  // Messages that are no longer in the folder, and where they went if they were moved and the new UIDs are known.
+  removed?: number[];
+  movedTo?: { folder: string; uidValidity?: string; uids?: Map<number, number> };
+}
+
 export interface MailboxSyncCheckpoint {
   folder: string;
   uidValidity?: string;
@@ -568,6 +579,9 @@ export interface MailboxSyncCheckpoint {
   // state stays accurate for old mail and messages removed on the server are dropped. Carried in memory from
   // the IMAP service to recordSnapshot; never persisted.
   flagSweep?: { present: number[]; unseen: number[]; flagged: number[] };
+  // When reading the folder began (ms), so that the index can tell which of the server's own changes came later.
+  // In memory only, like flagSweep.
+  readAt?: number;
 }
 
 export interface LocalIndexStatus {
