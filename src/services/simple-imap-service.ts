@@ -5,6 +5,7 @@ import { assertAttachmentBudget, attachmentLimit, attachFolderHelp } from "../ut
 import { optionalEnv } from "../utils/env.js";
 import { existsSync, mkdirSync, realpathSync, lstatSync } from "node:fs";
 import { mkdir, stat } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep as pathSeparatorOfSystem } from "node:path";
 import { ImapFlow, type FetchMessageObject, type ListResponse, type SearchObject } from "imapflow";
 import type { ParsedMail } from "mailparser";
@@ -22,6 +23,7 @@ import type {
   EmailSummary,
   FolderInfo,
   GetEmailsInput,
+  MailboxChange,
   MailboxSyncCheckpoint,
   ProtonMailConfig,
   RemoteDraftRef,
@@ -92,7 +94,8 @@ const FETCH_DETAIL_QUERY = {
 } as const;
 
 // Non-enumerable, so the (large) sweep never shows up in a tool's JSON output or in a persisted checkpoint.
-function attachFlagSweep(checkpoint: MailboxSyncCheckpoint, sweep: MailboxSyncCheckpoint["flagSweep"]): void {
+function attachFlagSweep(checkpoint: MailboxSyncCheckpoint, sweep: MailboxSyncCheckpoint["flagSweep"], readAt: number): void {
+  Object.defineProperty(checkpoint, "readAt", { value: readAt, enumerable: false });
   if (sweep) Object.defineProperty(checkpoint, "flagSweep", { value: sweep, enumerable: false });
 }
 
@@ -266,6 +269,8 @@ const FOLDER_CACHE_TTL_MS = 5 * 60_000;
 // legitimate call covering many messages can reasonably take longer than a
 // single-email round trip.
 const BULK_BATCH_TIMEOUT_MS = 60_000;
+// How long an operation waits for its changes to reach the local index.
+const INDEX_WAIT_MS = 5_000;
 /** How long a move with an unknown outcome is still distrusted after its connection closed. */
 const LOST_MOVE_EXPIRY_MS = 5 * 60_000;
 /** A turn is bounded by its own timeouts, so a move-guard lock this old belongs to a stuck or unrelated process. */
@@ -941,6 +946,8 @@ export class SimpleIMAPService {
   private folderStructureCache?: FolderInfo[];
   private folderStructureAt?: number;
   private readonly messageCache = new Map<string, EmailSummary>();
+  private changeSink?: (change: MailboxChange) => Promise<void>;
+  private changesRecorded: Promise<void> = Promise.resolve();
   private lastSyncAt?: string;
   private lastIdleAt?: string;
   private lastIdleChangeAt?: string;
@@ -972,6 +979,17 @@ export class SimpleIMAPService {
     private readonly log: Logger = logger,
     private readonly opDelayMs = 0,
   ) {}
+
+  /** Called with every change the server confirmed, in order and while the folder is still locked. Must not reject. */
+  setMailboxChangeSink(sink: (change: MailboxChange) => Promise<void>): void {
+    this.changeSink = sink;
+  }
+
+  private reportChange(client: ImapFlow, change: Omit<MailboxChange, "folder" | "uidValidity">): void {
+    const mailbox = client.mailbox || undefined;
+    if (!this.changeSink || !mailbox) return;
+    this.changesRecorded = this.changeSink({ folder: mailbox.path, uidValidity: mailbox.uidValidity?.toString(), ...change });
+  }
 
   async connect(): Promise<void> {
     if (this.client?.usable) {
@@ -2448,6 +2466,7 @@ export class SimpleIMAPService {
       // deliberately-fake UID.
       throw new Error(`Email not found for uid ${uid} in ${client.mailbox && "path" in client.mailbox ? client.mailbox.path : "mailbox"}`);
     }
+    if (msg.flags) this.reportChange(client, { flags: [{ uid, flags: [...msg.flags] }] });
     const actual = new Set(Array.from(msg.flags ?? []).map((f: string) => f.toLowerCase()));
     for (const flag of expectedFlags) {
       const present = actual.has(flag.toLowerCase());
@@ -2707,6 +2726,10 @@ export class SimpleIMAPService {
     if (guard.held) this.heldCache.delete(key);
     const moved = (await client.messageMove(sending.join(","), guard.target, { uid: true })) ?? false;
     if (moved !== false) {
+      // A UID missing from the map was not moved. Only a server without UIDPLUS sends no map.
+      const { uidMap } = moved;
+      const removed = uidMap ? sending.filter((uid) => uidMap.has(uid)) : client.capabilities?.has("UIDPLUS") ? [] : sending;
+      this.reportChange(client, { removed, movedTo: { folder: moved.destination, uidValidity: moved.uidValidity?.toString(), uids: uidMap } });
       for (const key of claimed.keys()) guard.unsure.delete(key);
       for (const message of taken) {
         guard.sent.add(message);
@@ -2830,6 +2853,12 @@ export class SimpleIMAPService {
     };
   }
 
+  private async deleteUids(client: ImapFlow, uids: number[]): Promise<boolean> {
+    const deleted = await client.messageDelete(uids.join(","), { uid: true });
+    if (deleted) this.reportChange(client, { removed: uids });
+    return deleted;
+  }
+
   async deleteEmail(emailId: string, uidValidity?: string): Promise<{
     emailId: string;
     folder: string;
@@ -2859,7 +2888,7 @@ export class SimpleIMAPService {
           throw new Error(`Email not found for id ${emailId}`);
         }
         this.assertStillWanted();
-        const deleted = await client.messageDelete(String(uid), { uid: true });
+        const deleted = await this.deleteUids(client, [uid]);
         if (!deleted) {
           throw new Error(`Server did not delete email ${emailId}`);
         }
@@ -3192,13 +3221,12 @@ export class SimpleIMAPService {
       return { folder, deleted: 0 };
     }
 
-    const uidSet = uids.join(",");
     await this.withTimeout(
       () => this.withMailbox(folder, false, async (client) => {
         // The UIDs above were listed under one lock and are deleted under another. If the folder was
         // recreated in between, those numbers now belong to other messages.
         this.assertMailboxUidValidity(client, folderUidValidity);
-        if (await client.messageDelete(uidSet, { uid: true }) === false) throw new Error(`Server did not delete messages in ${folder}`);
+        if (await this.deleteUids(client, uids) === false) throw new Error(`Server did not delete messages in ${folder}`);
       }),
       BULK_ITEM_TIMEOUT_MS,
       `Timed out after ${BULK_ITEM_TIMEOUT_MS}ms emptying folder ${folder}`,
@@ -3591,7 +3619,7 @@ export class SimpleIMAPService {
             // and this lock being acquired.
             this.assertMailboxUidValidity(client, input.uidValidity ?? folderUidValidity);
             this.assertStillWanted();
-            const deleted = await client.messageDelete(confirmed.join(","), { uid: true });
+            const deleted = await this.deleteUids(client, confirmed);
             if (!deleted) throw new Error(`Server did not delete uid set ${uidSet}`);
           }), BULK_BATCH_TIMEOUT_MS, timedOut("deleting"));
         } else {
@@ -3696,6 +3724,7 @@ export class SimpleIMAPService {
       let folderUidValidity: string | undefined;
       try {
         const notAppliedByUid = new Map<number, string[]>();
+        const flagsNow: NonNullable<MailboxChange["flags"]> = [];
         await this.withMailbox(folder, false, async (client) => {
           folderUidValidity = (client.mailbox || undefined)?.uidValidity?.toString();
           // Re-verify the generation resolvedUids was resolved under,
@@ -3715,7 +3744,9 @@ export class SimpleIMAPService {
               ...flagsToRemove.filter((flag) => actual.has(flag.toLowerCase())),
             ];
             notAppliedByUid.set(message.uid, notApplied);
+            if (message.flags) flagsNow.push({ uid: message.uid, flags: [...message.flags] });
           }
+          this.reportChange(client, { flags: flagsNow });
         });
         for (const uid of uids) {
           const emailId = createEmailId(folder, uid, folderUidValidity);
@@ -4173,7 +4204,7 @@ export class SimpleIMAPService {
               checkThreadDeadline(writeDeadline);
               this.assertMailboxUidValidity(client, uidValidity);
               this.assertStillWanted();
-              if (await client.messageDelete(String(uid), { uid: true }) === false) throw new Error(`Server did not delete uid ${uid}`);
+              if (await this.deleteUids(client, [uid]) === false) throw new Error(`Server did not delete uid ${uid}`);
             })
           : this.withMailbox(folder, false, async (client) => {
               checkThreadDeadline(writeDeadline);
@@ -4395,6 +4426,7 @@ export class SimpleIMAPService {
     emails: EmailSummary[];
   }> {
     return this.withMailbox(folder, true, async (client) => {
+      const readAt = Date.now();
       const mailbox = client.mailbox || undefined;
       // The selected mailbox keeps the UIDNEXT of its SELECT (EXISTS announces new mail without one), so ask.
       const status = (await client.status(folder, { messages: true, uidNext: true })) || undefined;
@@ -4431,7 +4463,7 @@ export class SimpleIMAPService {
           },
           emails: [],
         };
-        attachFlagSweep(result.checkpoint, flagSweep);
+        attachFlagSweep(result.checkpoint, flagSweep, readAt);
         return result;
       }
 
@@ -4497,7 +4529,7 @@ export class SimpleIMAPService {
         },
         emails,
       };
-      attachFlagSweep(done.checkpoint, flagSweep);
+      attachFlagSweep(done.checkpoint, flagSweep, readAt);
       return done;
     });
   }
@@ -4721,6 +4753,7 @@ export class SimpleIMAPService {
     this.lockedClients.add(client);
     this.markCallScopes(client, true);
     const stopWatching = this.dropWhenSilent(client);
+    const recordedBefore = this.changesRecorded;
     try {
       // A call that gave up while waiting for its turn must not be carried out now.
       this.assertStillWanted();
@@ -4730,6 +4763,8 @@ export class SimpleIMAPService {
       this.markCallScopes(undefined);
       this.lockedClients.delete(client);
       lock.release();
+      // So that whoever reads the index next sees what this call changed. A busy index must not fail the call, though.
+      if (this.changesRecorded !== recordedBefore) await Promise.race([this.changesRecorded, delay(INDEX_WAIT_MS, undefined, { ref: false })]);
     }
   }
 

@@ -114,6 +114,7 @@ function buildAccountBundle(
   const imapService = new SimpleIMAPService(config, log, config.runtime.opDelayMs);
   const auditService = new AuditService(config);
   const localIndexService = new LocalIndexService(config, log);
+  imapService.setMailboxChangeSink((change) => localIndexService.recordMailboxChange(change));
   const draftStore = new DraftStoreService(config, log);
   const deliveryQueueService = new DeliveryQueueService(config, smtpService, log);
   deliveryQueueService.setDraftStore(draftStore);

@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { chmodSync, closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { readRegularFile } from "../utils/regular-file.js";
 import { dirname, join } from "node:path";
@@ -9,6 +9,7 @@ import type {
   EmailAddress,
   EmailSummary,
   FolderInfo,
+  MailboxChange,
   MailboxLabel,
   MailboxMessage,
   MailboxMessageLocation,
@@ -194,6 +195,10 @@ const GENERATION_CHECK_VERSION = "1";
 // How far background automation (new-mail handlers) has got in a folder. Kept apart from sync_state, which
 // every index refresh advances, so mail that a search indexed first is still fetched with its headers.
 export type AutomationCheckpoint = Pick<MailboxSyncCheckpoint, "uidValidity" | "uidNext" | "total" | "highestUid" | "incrementalResumeUid">;
+
+// How long a change is kept for a sync that is still running. One that takes longer may bring an old state back until
+// the next sync.
+const RECENT_CHANGE_MS = 60 * 60 * 1000;
 
 // The UIDVALIDITY an index row was stored under, when its id carries one.
 function idGeneration(emailId: string): string | undefined {
@@ -806,6 +811,9 @@ export class LocalIndexService {
   // so it is kept until the index changes: by this process (writeVersion) or by another one sharing the file
   // (SQLite's data_version).
   private writeVersion = 0;
+  // What this process changed on the server lately. A sync that read a folder before such a change may be recorded
+  // after it; applySnapshot then applies the change once more.
+  private recentChanges: Array<{ at: number; change: MailboxChange }> = [];
   private threadMapCache?: { version: string; map: ThreadMap; stats?: ThreadStat[] };
 
   constructor(
@@ -886,6 +894,59 @@ export class LocalIndexService {
     // the original rejection via the returned/awaited `run` promise.
     this.snapshotQueue = run.catch(() => undefined);
     return run;
+  }
+
+  /**
+   * Brings the index in line with a change this server made on the mailbox. Never rejects: the change itself is done,
+   * and a later sync corrects what could not be written.
+   */
+  async recordMailboxChange(change: MailboxChange): Promise<void> {
+    const at = Date.now();
+    this.recentChanges = this.recentChanges.filter((entry) => at - entry.at < RECENT_CHANGE_MS);
+    this.recentChanges.push({ at, change });
+    const run = this.snapshotQueue
+      .then(async () => {
+        // No index yet: nothing to correct, and no reason to create one.
+        if (this.db || existsSync(this.dbPath)) this.applyMailboxChange(await this.ensureDb(), change);
+      })
+      .catch((error) => this.log.warn("A mailbox change could not be written to the local index", "LocalIndexService", error));
+    this.snapshotQueue = run;
+    return run;
+  }
+
+  private applyMailboxChange(db: Database.Database, { folder, uidValidity, flags = [], removed = [], movedTo }: MailboxChange): void {
+    // Rows that still have an id without UIDVALIDITY are left to the next sync: nothing says which message they mean.
+    const idOf = (uid: number) => createEmailId(folder, uid, uidValidity);
+    const setFlags = db.prepare(`UPDATE messages SET is_read = ?, is_starred = ?, flags_json = ? WHERE email_id = ?`);
+    const findRow = db.prepare(`SELECT * FROM messages WHERE email_id = ?`);
+    const readBody = db.prepare(`SELECT body FROM message_bodies WHERE email_id = ?`);
+    const exists = db.prepare(`SELECT 1 FROM messages WHERE email_id = ?`);
+    const remove = db.prepare(`DELETE FROM messages WHERE email_id = ?`);
+    db.transaction(() => {
+      for (const { uid, flags: now } of flags) {
+        setFlags.run(now.includes("\\Seen") ? 1 : 0, now.includes("\\Flagged") ? 1 : 0, JSON.stringify(now), idOf(uid));
+      }
+      // A moved message keeps its row only in a folder that syncs have read: nothing would ever correct it elsewhere.
+      const target = movedTo && (db.prepare(`SELECT uid_validity FROM sync_state WHERE folder = ?`).get(movedTo.folder) as { uid_validity: string | null } | undefined);
+      const followed = movedTo?.uidValidity !== undefined && target?.uid_validity === movedTo.uidValidity;
+      const moved: EmailSummary[] = [];
+      for (const uid of removed) {
+        const newUid = followed ? movedTo.uids?.get(uid) : undefined;
+        const row = newUid === undefined ? undefined : (findRow.get(idOf(uid)) as MessageRow | undefined);
+        if (row && movedTo && newUid !== undefined) {
+          const id = createEmailId(movedTo.folder, newUid, movedTo.uidValidity);
+          const indexText = (readBody.get(row.email_id) as { body: string } | undefined)?.body;
+          if (!exists.get(id)) moved.push({ ...this.rowToEmailSummary(row), id, folder: movedTo.folder, uid: newUid, indexText });
+        }
+        remove.run(idOf(uid));
+      }
+      // Written like synced mail, without claiming that a sync took place.
+      if (moved.length > 0) {
+        this.applySnapshot(db, { folders: [], folderStats: [], emails: moved, syncedAt: this.readLastSyncAt(db) ?? "" }, lowerCaseAddress(this.config.smtp.username));
+      }
+    }).immediate();
+    this.writeVersion += 1;
+    this.threadMapCache = undefined;
   }
 
   // Messages per day for the last `days` days, counted in SQL over the whole index: one point per day (zero
@@ -2348,9 +2409,11 @@ export class LocalIndexService {
       // server reported exists === 0 on a successful SELECT, never on a
       // failed/interrupted fetch, so this purge only fires on a real
       // observation. Scoped strictly to that one folder.
+      // UIDs from uidNext on did not exist yet: such a message was moved there since.
+      const deleteUidsBelow = db.prepare(`DELETE FROM messages WHERE folder = ? AND uid < ?`);
       for (const folderStat of input.folderStats) {
         if (folderStat.folderObservedEmpty) {
-          deleteMessagesForFolder.run(folderStat.folder);
+          deleteUidsBelow.run(folderStat.folder, folderStat.uidNext ?? Number.MAX_SAFE_INTEGER);
         }
       }
 
@@ -2640,6 +2703,13 @@ export class LocalIndexService {
           deleteExpungedMessages.run(folder, range.rangeStartUid, range.rangeEndUid);
         }
         clearSnapshotUidTable.run();
+      }
+
+      for (const folderStat of input.folderStats) {
+        const readAt = folderStat.readAt ?? Date.parse(input.syncedAt);
+        for (const { at, change } of this.recentChanges) {
+          if (change.folder === folderStat.folder && at >= readAt) this.applyMailboxChange(db, change);
+        }
       }
     });
 
